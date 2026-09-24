@@ -1,0 +1,12 @@
+[package]
+name = "tiger-ast"
+version = "0.1.0"
+authors = ["Pusen Yi"]
+edition = "2024"
+
+[build-dependencies]
+lalrpop = "0.23.1"
+
+[dependencies]
+lalrpop-util = { version = "0.23.1", features = ["lexer", "unicode"] }
+logos = "0.16.1"

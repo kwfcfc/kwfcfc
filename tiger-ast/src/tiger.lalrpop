@@ -1,0 +1,65 @@
+use crate::ast::{Expr, Opcode};
+use crate::lexer::LexicalError;
+use crate::token::Token;
+
+// Tiger is lexed by Logos (see src/lexer.rs), not by LALRPOP: comments nest,
+// which no regular expression can match, and a grammar cannot mix its own
+// tokenizer with an external one. Whitespace and comments are dropped by the
+// lexer, so no token below stands for them -- a comment is simply absent from
+// the stream this grammar sees.
+grammar<'input>;
+
+extern {
+    type Location = usize;
+    type Error = LexicalError;
+
+    // One terminal per token the lexer produces. The name on the left is only
+    // a name -- with a custom lexer LALRPOP matches nothing itself, and the
+    // pattern on the right is what a token is tested against. A token whose
+    // spelling is fixed is named after the source text it stands for, so that
+    // a production reads like Tiger; one whose text varies is named for its
+    // kind, `<kind>_lit` for a literal, keeping it clear of the source word
+    // `string`, which is a predefined type name and so an identifier.
+    enum Token<'input> {
+        "string_lit" => Token::Str(<Vec<u8>>),
+        "+" => Token::Plus,
+        "-" => Token::Minus,
+    }
+}
+
+// Comma-separated items, allowing an empty list but no trailing comma.
+// useful comma separated macro for function call arguments and records
+Comma<T>: Vec<T> = {
+    => Vec::new(),
+    <mut v:(<T> ",")*> <e:T> => {
+        v.push(e);
+        v
+    },
+};
+
+Semi<T>: Vec<T> = {
+    => Vec::new(),
+    <mut v:(<T> ";")*> <e:T> => {
+        v.push(e);
+        v
+    },
+};
+
+// useful tier to rank precedence of arithmetic operations
+Tier<Op,NextTier>: Box<Expr> = {
+    Tier<Op,NextTier> Op NextTier => Box::new(Expr::Op(<>)),
+    NextTier
+};
+
+// Additive operators, the loosest-binding tier so far. `Tier` recurses on its
+// left, so `a - b + c` is `(a - b) + c`.
+AddOp: Opcode = {
+    "+" => Opcode::Add,
+    "-" => Opcode::Sub,
+};
+
+pub Exp = Tier<AddOp, Term>;
+
+Term: Box<Expr> = {
+    "string_lit" => Box::new(Expr::Str(<>)),
+};
