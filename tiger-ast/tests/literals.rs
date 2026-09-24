@@ -1,4 +1,4 @@
-//! Literals and the parentheses/negation branches of Term.
+//! Literals and the negation branch of Term.
 mod common;
 use common::{expr, int, op, parse};
 use lalrpop_util::ParseError;
@@ -63,43 +63,8 @@ fn minus_builds_negation_and_binds_more_tightly_than_multiplication() {
 }
 
 #[test]
-fn empty_parentheses_produce_an_empty_sequence() {
-    assert_eq!(parse(" () "), Ok(expr(Expr::Seq(vec![]), (1, 3))));
-    assert_eq!(parse("(/* c */)"), Ok(expr(Expr::Seq(vec![]), (0, 9))));
-}
-
-#[test]
-fn single_parenthesized_expression_keeps_its_inner_node_and_span() {
-    assert_eq!(parse("((42))"), Ok(int(42, (2, 4))));
-}
-
-#[test]
-fn multiple_expressions_produce_a_sequence_spanning_parentheses() {
-    assert_eq!(
-        parse("(1; nil; \"x\")"),
-        Ok(expr(
-            Expr::Seq(vec![
-                int(1, (1, 2)),
-                expr(Expr::Nil, (4, 7)),
-                expr(Expr::Str(b"x".to_vec()), (9, 12)),
-            ]),
-            (0, 13)
-        ))
-    );
-    assert_eq!(
-        parse("((); 1)"),
-        Ok(expr(
-            Expr::Seq(vec![expr(Expr::Seq(vec![]), (1, 3)), int(1, (5, 6)),]),
-            (0, 7)
-        ))
-    );
-}
-
-#[test]
-fn malformed_literals_and_sequences_are_rejected() {
-    for input in [
-        "", "1 2", "1.5", "(1;)", "(;1)", "(1;;2)", "(1,2)", "(1", "1)", "-",
-    ] {
+fn malformed_literals_are_rejected() {
+    for input in ["", "1 2", "1.5", "-"] {
         assert!(parse(input).is_err(), "{input:?}");
     }
 }

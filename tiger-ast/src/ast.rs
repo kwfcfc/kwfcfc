@@ -51,7 +51,7 @@ pub enum Expr {
         iter_end: Box<ExprAnnotated>,
         body: Box<ExprAnnotated>,
     },
-    Break(Pos),
+    Break,
     Let {
         decs: Vec<Declaration>,
         body: Box<ExprAnnotated>,

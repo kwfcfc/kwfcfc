@@ -1,4 +1,4 @@
-use crate::ast::{Expr, ExprAnnotated, Opcode, Var, VarAnnotated};
+use crate::ast::{Entry, Expr, ExprAnnotated, Opcode, Var, VarAnnotated};
 use crate::lexer::LexicalError;
 use crate::token::Token;
 
@@ -169,6 +169,14 @@ VarExp: VarAnnotated = {
    },
 };
 
+// Record construction initializes fields with expressions
+RecordEntry: Entry = {
+    <name:"id"> "=" <value:Exp> => Entry {
+        id: name.to_owned(),
+        value,
+    },
+};
+
 // general primary term
 Term: ExprAnnotated = {
     // use this Located macro to simplify the location tracking mechanism
@@ -194,12 +202,24 @@ Term: ExprAnnotated = {
 
     // var itself is also an expression
     <v:VarExp> => ExprAnnotated { pos: v.pos, node: Expr::Var(Box::new(v)) },
+
+    // record expressions
+    <l:@L> <name:"id"> "{" <entries:Comma<RecordEntry>> "}" <r:@R> =>
+        ExprAnnotated {
+            node: Expr::Record {
+               type_id: name.to_owned(),
+               fields: entries,
+            }
+            pos: (l, r),
+        },
+
 };
 
 Literal: Expr = {
     "int_lit"    => Expr::Int(<>),
     "string_lit" => Expr::Str(<>),
     "nil"        => Expr::Nil,
+    "break"      => Expr::Break,
 };
 
 Call: Expr = {
