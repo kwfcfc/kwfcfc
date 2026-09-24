@@ -1,4 +1,4 @@
-use crate::ast::{Expr, Opcode};
+use crate::ast::{Expr, ExprAnnotated, Opcode, Var, VarAnnotated};
 use crate::lexer::LexicalError;
 use crate::token::Token;
 
@@ -21,9 +21,56 @@ extern {
     // kind, `<kind>_lit` for a literal, keeping it clear of the source word
     // `string`, which is a predefined type name and so an identifier.
     enum Token<'input> {
+        // Literals and identifiers: the text varies, so the token carries it.
         "string_lit" => Token::Str(<Vec<u8>>),
-        "+" => Token::Plus,
-        "-" => Token::Minus,
+        "int_lit"    => Token::Int(<i64>),
+        "id"         => Token::ID(<&'input str>),
+
+        // Keywords.
+        "array"    => Token::Array,
+        "break"    => Token::Break,
+        "do"       => Token::Do,
+        "else"     => Token::Else,
+        "end"      => Token::End,
+        "for"      => Token::For,
+        "function" => Token::Function,
+        "if"       => Token::If,
+        "in"       => Token::In,
+        "let"      => Token::Let,
+        "nil"      => Token::Nil,
+        "of"       => Token::Of,
+        "then"     => Token::Then,
+        "to"       => Token::To,
+        "type"     => Token::Type,
+        "var"      => Token::Var,
+        "while"    => Token::While,
+
+        // Operators.
+        "+"  => Token::Plus,
+        "-"  => Token::Minus,
+        "*"  => Token::Mul,
+        "/"  => Token::Divide,
+        "="  => Token::Eq,
+        "<>" => Token::Neq,
+        "<"  => Token::Lt,
+        "<=" => Token::Le,
+        ">"  => Token::Gt,
+        ">=" => Token::Ge,
+        "&"  => Token::And,
+        "|"  => Token::Or,
+        ":=" => Token::Assign,
+
+        // Punctuation.
+        "(" => Token::LParen,
+        ")" => Token::RParen,
+        "[" => Token::LBracket,
+        "]" => Token::RBracket,
+        "{" => Token::LBrace,
+        "}" => Token::RBrace,
+        "," => Token::Comma,
+        ";" => Token::Semicolon,
+        ":" => Token::Colon,
+        "." => Token::Dot,
     }
 }
 
@@ -45,10 +92,23 @@ Semi<T>: Vec<T> = {
     },
 };
 
+// useful macro to wrap around left and right position to the expr type
+Located<K>: ExprAnnotated = <l:@L> <node:K> <r:@R> =>
+    ExprAnnotated { node, pos: (l, r) };
+
 // useful tier to rank precedence of arithmetic operations
-Tier<Op,NextTier>: Box<Expr> = {
-    Tier<Op,NextTier> Op NextTier => Box::new(Expr::Op(<>)),
+Tier<Op,NextTier>: ExprAnnotated = {
+    <l:@L> <a:Tier<Op,NextTier>> <o:Op> <b:NextTier> <r:@R> =>
+          ExprAnnotated {
+              node: Expr::Op(Box::new(a), o, Box::new(b)),
+              pos: (l, r),
+          },
     NextTier
+};
+
+MulOp: Opcode = {
+    "*" => Opcode::Mul,
+    "/" => Opcode::Div,
 };
 
 // Additive operators, the loosest-binding tier so far. `Tier` recurses on its
@@ -58,8 +118,99 @@ AddOp: Opcode = {
     "-" => Opcode::Sub,
 };
 
-pub Exp = Tier<AddOp, Term>;
+CompareOp: Opcode = {
+    "="  =>  Opcode::Eq,
+    "<>" =>  Opcode::Neq,
+    ">"  =>  Opcode::Gt,
+    "<"  =>  Opcode::Lt,
+    ">=" =>  Opcode::Ge,
+    "<=" =>  Opcode::Le,
+};
 
-Term: Box<Expr> = {
-    "string_lit" => Box::new(Expr::Str(<>)),
+AndOp: Opcode = { "&" => Opcode::And };
+OrOp: Opcode = { "|" => Opcode::Or };
+
+MulExp = Tier<MulOp, Term>;
+AddExp = Tier<AddOp, MulExp>;
+CompareExp: ExprAnnotated = {
+    <l:@L> <a:AddExp> <o:CompareOp> <b:AddExp> <r:@R> =>
+        ExprAnnotated {
+            node: Expr::Op(Box::new(a), o, Box::new(b)),
+            pos: (l, r),
+        },
+    AddExp,
+};
+
+AndExp = Tier<AndOp, CompareExp>;
+
+// the lowest level of expression
+OrExp = Tier<OrOp, AndExp>;
+
+pub Exp: ExprAnnotated = {
+    Located<Assign>,
+    OrExp,
+};
+
+// left values definition
+VarExp: VarAnnotated = {
+   <l:@L> <name:"id"> <r:@R> => VarAnnotated {
+       node: Var::Name(name.to_owned()),
+       pos: (l, r),
+   },
+   <l:@L> <ptr:VarExp> "." <name:"id"> <r:@R> => VarAnnotated {
+       node: Var::Ref(Box::new(ptr), name.to_owned()),
+       pos: (l, r),
+   },
+   // remember that assignment has low precedence over all these binary
+   // operations
+   <l:@L> <arr:VarExp> "[" <e:OrExp> "]" <r:@R> => VarAnnotated {
+       node: Var::Subscript(Box::new(arr), Box::new(e)),
+       pos: (l, r),
+   },
+};
+
+// general primary term
+Term: ExprAnnotated = {
+    // use this Located macro to simplify the location tracking mechanism
+    Located<Literal>,
+
+    // using the Semi Macro to test whether it is just an expression or can be
+    // expressed as a sequence of expressions or an empty expression
+    <l:@L> "(" <mut exprs:Semi<Exp>> ")" <r:@R> =>
+        if exprs.len() == 1 {
+           exprs.pop().unwrap()
+        } else {
+           ExprAnnotated { node: Expr::Seq(exprs), pos: (l, r) }
+        },
+
+    // negative of an expression
+    <l:@L> "-" <e:Term> <r:@R> =>
+        ExprAnnotated {
+           node: Expr::Neg(Box::new(e)),
+           pos: (l, r),
+        },
+
+    Located<Call>,
+
+    // var itself is also an expression
+    <v:VarExp> => ExprAnnotated { pos: v.pos, node: Expr::Var(Box::new(v)) },
+};
+
+Literal: Expr = {
+    "int_lit"    => Expr::Int(<>),
+    "string_lit" => Expr::Str(<>),
+    "nil"        => Expr::Nil,
+};
+
+Call: Expr = {
+    <name:"id"> "(" <args:Comma<Exp>> ")" =>
+        Expr::Call { function: name.to_owned(), args },
+};
+
+Assign: Expr = {
+    <name:VarExp> ":=" <val:Exp> =>
+        Expr::Assign {
+           var: Box::new(name),
+           value: Box::new(val),
+        },
 };

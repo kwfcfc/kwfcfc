@@ -17,44 +17,44 @@ pub enum Expr {
     Str(Vec<u8>),
     Call {
         function: Symbol,
-        args: Vec<Expr>,
+        args: Vec<ExprAnnotated>,
     },
     Var(Box<VarAnnotated>),
     Assign {
-        var: Box<Var>,
-        value: Box<Expr>,
+        var: Box<VarAnnotated>,
+        value: Box<ExprAnnotated>,
     },
     Record {
         type_id: Symbol,
         fields: Vec<Entry>,
     },
-    Seq(Vec<Expr>),
+    Seq(Vec<ExprAnnotated>),
     Array {
         type_id: Symbol,
-        size: Box<Expr>,
-        init: Box<Expr>,
+        size: Box<ExprAnnotated>,
+        init: Box<ExprAnnotated>,
     },
-    Op(Box<Expr>, Opcode, Box<Expr>),
-    Neg(Box<Expr>),
+    Op(Box<ExprAnnotated>, Opcode, Box<ExprAnnotated>),
+    Neg(Box<ExprAnnotated>),
     If {
         test: Box<Expr>,
-        then_clause: Box<Expr>,
-        else_clause: Option<Box<Expr>>,
+        then_clause: Box<ExprAnnotated>,
+        else_clause: Option<Box<ExprAnnotated>>,
     },
     While {
-        test: Box<Expr>,
-        body: Box<Expr>,
+        test: Box<ExprAnnotated>,
+        body: Box<ExprAnnotated>,
     },
     For {
         iter_id: Symbol,
-        iter_init: Box<Expr>,
-        iter_end: Box<Expr>,
-        body: Box<Expr>,
+        iter_init: Box<ExprAnnotated>,
+        iter_end: Box<ExprAnnotated>,
+        body: Box<ExprAnnotated>,
     },
     Break(Pos),
     Let {
         decs: Vec<Declaration>,
-        body: Box<Expr>,
+        body: Box<ExprAnnotated>,
     },
 }
 
@@ -83,8 +83,8 @@ pub struct VarAnnotated {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Var {
     Name(Symbol),
-    Ref(Box<Var>, Symbol),
-    Subscript(Box<Var>, Box<Expr>),
+    Ref(Box<VarAnnotated>, Symbol),
+    Subscript(Box<VarAnnotated>, Box<ExprAnnotated>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,7 +103,7 @@ pub struct NameTypePair {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub id: Symbol,
-    pub value: Expr,
+    pub value: ExprAnnotated,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,7 +119,7 @@ pub enum Declaration {
 pub struct VarDec {
     pub name: Symbol,
     pub type_id: Option<Symbol>,
-    pub init: Expr,
+    pub init: ExprAnnotated,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,7 +127,7 @@ pub struct FuncDec {
     pub name: Symbol,
     pub params: Vec<NameTypePair>,
     pub return_type: Option<Symbol>,
-    pub body: Expr,
+    pub body: ExprAnnotated,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
