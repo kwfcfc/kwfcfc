@@ -143,12 +143,79 @@ CompareExp: ExprAnnotated = {
 
 AndExp = Tier<AndOp, CompareExp>;
 
-// the lowest level of expression
+// the lowest level of Op expression
 OrExp = Tier<OrOp, AndExp>;
 
-pub Exp: ExprAnnotated = {
-    Located<Assign>,
+// Assignment, parameterized by its right value. `:=` ends with an expression,
+// so an assignment is open or closed exactly when its right value is: in
+// `if a then x := if b then c else d` the `else` must reach the inner `if`.
+Assign<RightValue>: ExprAnnotated = {
+    <l:@L> <name:VarExp> ":=" <val:RightValue> <r:@R> =>
+        ExprAnnotated {
+            node: Expr::Assign {
+                var: Box::new(name),
+                value: Box::new(val),
+            },
+            pos: (l, r),
+        },
+};
+
+// `if` brings the dangling `else`: in `if a then if b then c else d` the
+// `else` belongs to the nearest `if`. LALRPOP has no yacc-style precedence to
+// settle this, so expressions are split in two. A closed expression has an
+// `else` for every `then` in it; an open one has some `then` whose `else` is
+// still missing. Only a closed expression may stand before an `else`, so an
+// `else` can never be claimed by an outer `if` over an inner one.
+ClosedExp: ExprAnnotated = {
+    <l:@L>
+    "if" <if_clause:Exp>
+    "then" <thn_branch:ClosedExp>
+    "else" <els_branch:ClosedExp>
+    <r:@R> => ExprAnnotated {
+        node: Expr::If {
+            test: Box::new(if_clause),
+            then_clause: Box::new(thn_branch),
+            else_clause: Some(Box::new(els_branch)),
+        },
+        pos: (l, r),
+    },
+    Assign<ClosedExp>,
     OrExp,
+};
+
+// An open expression: either an `if` without `else`, whose then branch may be
+// anything, or an `if` whose `else` branch is itself open, or an assignment
+// ending in one of these.
+OpenExp: ExprAnnotated = {
+    <l:@L>
+    "if" <if_clause:Exp>
+    "then" <thn_branch:Exp>
+    <r:@R> => ExprAnnotated {
+        node: Expr::If {
+            test: Box::new(if_clause),
+            then_clause: Box::new(thn_branch),
+            else_clause: None,
+        },
+        pos: (l, r),
+    },
+    <l:@L>
+    "if" <if_clause:Exp>
+    "then" <thn_branch:ClosedExp>
+    "else" <els_branch:OpenExp>
+    <r:@R> => ExprAnnotated {
+        node: Expr::If {
+            test: Box::new(if_clause),
+            then_clause: Box::new(thn_branch),
+            else_clause: Some(Box::new(els_branch)),
+        },
+        pos: (l, r),
+    },
+    Assign<OpenExp>,
+};
+
+pub Exp: ExprAnnotated = {
+    ClosedExp,
+    OpenExp,
 };
 
 // left values definition
@@ -209,7 +276,7 @@ Term: ExprAnnotated = {
             node: Expr::Record {
                type_id: name.to_owned(),
                fields: entries,
-            }
+            },
             pos: (l, r),
         },
 
@@ -225,12 +292,4 @@ Literal: Expr = {
 Call: Expr = {
     <name:"id"> "(" <args:Comma<Exp>> ")" =>
         Expr::Call { function: name.to_owned(), args },
-};
-
-Assign: Expr = {
-    <name:VarExp> ":=" <val:Exp> =>
-        Expr::Assign {
-           var: Box::new(name),
-           value: Box::new(val),
-        },
 };

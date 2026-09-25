@@ -37,7 +37,7 @@ pub enum Expr {
     Op(Box<ExprAnnotated>, Opcode, Box<ExprAnnotated>),
     Neg(Box<ExprAnnotated>),
     If {
-        test: Box<Expr>,
+        test: Box<ExprAnnotated>,
         then_clause: Box<ExprAnnotated>,
         else_clause: Option<Box<ExprAnnotated>>,
     },
