@@ -54,3 +54,33 @@ pub fn assign(
         pos,
     )
 }
+
+pub fn call(
+    function: &str,
+    args: Vec<ExprAnnotated>,
+    pos: Pos,
+) -> ExprAnnotated {
+    expr(
+        Expr::Call {
+            function: function.into(),
+            args,
+        },
+        pos,
+    )
+}
+
+pub fn if_expr(
+    test: ExprAnnotated,
+    then_clause: ExprAnnotated,
+    else_clause: Option<ExprAnnotated>,
+    pos: Pos,
+) -> ExprAnnotated {
+    expr(
+        Expr::If {
+            test: Box::new(test),
+            then_clause: Box::new(then_clause),
+            else_clause: else_clause.map(Box::new),
+        },
+        pos,
+    )
+}

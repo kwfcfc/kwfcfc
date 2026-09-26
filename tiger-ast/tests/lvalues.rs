@@ -1,6 +1,6 @@
 //! Variables, chained field/subscript access, and assignment targets.
 mod common;
-use common::{assign, expr, int, name, op, parse, read, var};
+use common::{assign, expr, if_expr, int, name, op, parse, read, var};
 use tiger_ast::ast::{Expr, Opcode, Var};
 
 #[test]
@@ -143,8 +143,48 @@ fn calls_and_variable_reads_remain_distinct() {
 }
 
 #[test]
-fn subscript_assignment_requires_parentheses() {
-    assert!(parse("a[i := 1]").is_err());
+fn subscript_accepts_assignments_and_ifs_without_parentheses() {
+    // `]` closes the index, so nothing inside it can be cut short.
+    assert_eq!(
+        parse("a[i := 1]"),
+        Ok(read(var(
+            Var::Subscript(
+                Box::new(name("a", (0, 1))),
+                Box::new(assign(name("i", (2, 3)), int(1, (7, 8)), (2, 8)))
+            ),
+            (0, 9)
+        )))
+    );
+    assert_eq!(
+        parse("a[if c then 1 else 2]"),
+        Ok(read(var(
+            Var::Subscript(
+                Box::new(name("a", (0, 1))),
+                Box::new(if_expr(
+                    read(name("c", (5, 6))),
+                    int(1, (12, 13)),
+                    Some(int(2, (19, 20))),
+                    (2, 20)
+                ))
+            ),
+            (0, 21)
+        )))
+    );
+    assert_eq!(
+        parse("a[if c then 1]"),
+        Ok(read(var(
+            Var::Subscript(
+                Box::new(name("a", (0, 1))),
+                Box::new(if_expr(
+                    read(name("c", (5, 6))),
+                    int(1, (12, 13)),
+                    None,
+                    (2, 13)
+                ))
+            ),
+            (0, 14)
+        )))
+    );
     assert_eq!(
         parse("a[(i := 1)]"),
         Ok(read(var(
