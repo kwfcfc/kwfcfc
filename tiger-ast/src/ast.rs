@@ -54,7 +54,7 @@ pub enum Expr {
     Break,
     Let {
         decs: Vec<Declaration>,
-        body: Box<ExprAnnotated>,
+        body: Vec<ExprAnnotated>,
     },
 }
 
@@ -113,6 +113,29 @@ pub enum Declaration {
     // recursive or mutually recursive declartions.
     Function(Vec<FuncDec>),
     Type(Vec<TypeDec>),
+}
+
+/// Merges each run of adjacent function or type declarations into one group,
+/// the unit of mutual recursion (Tiger manual, A.2). The parser yields every
+/// declaration on its own, since the grammar has no way to tell where a run
+/// of them ends and another begins.
+pub fn group_declarations(decs: Vec<Declaration>) -> Vec<Declaration> {
+    let mut groups: Vec<Declaration> = Vec::new();
+    for dec in decs {
+        let rest = match (groups.last_mut(), dec) {
+            (Some(Declaration::Function(fs)), Declaration::Function(f)) => {
+                fs.extend(f);
+                None
+            }
+            (Some(Declaration::Type(ts)), Declaration::Type(t)) => {
+                ts.extend(t);
+                None
+            }
+            (_, dec) => Some(dec),
+        };
+        groups.extend(rest);
+    }
+    groups
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,4 +1,7 @@
-use crate::ast::{Entry, Expr, ExprAnnotated, Opcode, Var, VarAnnotated};
+use crate::ast::{
+    group_declarations, Declaration, Entry, Expr, ExprAnnotated, FuncDec,
+    NameTypePair, Opcode, Ty, TypeDec, Var, VarDec, VarAnnotated,
+};
 use crate::lexer::LexicalError;
 use crate::token::Token;
 
@@ -150,7 +153,7 @@ OrExp = Tier<OrOp, AndExp>;
 // so an assignment is open or closed exactly when its right value is: in
 // `if a then x := if b then c else d` the `else` must reach the inner `if`.
 Assign<RightValue>: ExprAnnotated = {
-    <l:@L> <name:VarExp> ":=" <val:RightValue> <r:@R> =>
+    <l:@L> <name:Var> ":=" <val:RightValue> <r:@R> =>
         ExprAnnotated {
             node: Expr::Assign {
                 var: Box::new(name),
@@ -186,21 +189,94 @@ For<Body>: ExprAnnotated = {
         },
 };
 
-ArrayForm: (Symbol, ExprAnnotated) = {
-     <name:"id"> "[" <size:Exp> "]" => (name.to_owned, size),
+// a simple array to pack the name, expresion and l and right of name
+SimpleArray: (usize, &'input str, usize, ExprAnnotated) = {
+    <l:@L> <name:"id"> <r:@R> "[" <e:Exp> "]"=> (l, name, r, e),
 };
 
 Arr<Init>: ExprAnnotated = {
     <l:@L>
-    <arr:ArrayForm> "of" <init:Init> <r:@R> =>
+    <(_l, name, _r, size):SimpleArray> "of" <init:Init> <r:@R> =>
         ExprAnnotated {
             node: Expr::Array {
-                type_id: arr.to_owned(),
+                type_id: name.to_owned(),
                 size: Box::new(size),
                 init: Box::new(init),
             },
             pos: (l, r),
         },
+};
+
+TyIDPair: NameTypePair = {
+    <name:"id"> ":" <type_id:"id"> => NameTypePair {
+        name: name.to_owned(),
+        type_id: type_id.to_owned(),
+    },
+};
+
+TyFields: Vec<NameTypePair> = {
+    <v:Comma<TyIDPair>> => v,
+};
+
+TyExp: Ty = {
+    <name:"id"> => Ty::ID(name.to_owned()),
+    "{" <fields:TyFields> "}" => Ty::Record(fields),
+    "array" "of" <arr:"id"> => Ty::Array(arr.to_owned()),
+};
+
+TyDeclaration: TypeDec = {
+    "type" <tyname:"id"> "=" <tyexp:TyExp> =>
+        TypeDec {
+            id: tyname.to_owned(),
+            value: tyexp,
+        },
+};
+
+VarTypeNote: &'input str = {
+    ":" <name:"id"> => name
+};
+
+VarDeclaration: VarDec = {
+    "var" <name:"id"> <ty:VarTypeNote?> ":=" <e:Exp> =>
+        VarDec {
+            name: name.to_owned(),
+            type_id: ty.map(ToOwned::to_owned),
+            init: e,
+        },
+};
+
+FuncDeclaration: FuncDec = {
+    "function" <name:"id"> "(" <params:TyFields> ")"
+    <ty:VarTypeNote?> "=" <e:Exp> =>
+    FuncDec {
+        name: name.to_owned(),
+        params: params,
+        return_type: ty.map(ToOwned::to_owned),
+        body: e,
+    },
+};
+
+// One declaration, as in the manual's `decs -> {dec}`. Adjacent function or
+// type declarations form a group, but nothing in the source marks where a
+// group ends, so reading groups here is ambiguous: `type a = b type b = int`
+// could be one group or two. Each declaration is read on its own instead, and
+// `Let` merges the runs with `group_declarations`.
+Declaration: Declaration = {
+    <v:VarDeclaration> => Declaration::Var(v),
+    <f:FuncDeclaration> => Declaration::Function(vec![f]),
+    <t:TyDeclaration> => Declaration::Type(vec![t]),
+};
+
+Let: ExprAnnotated = {
+    <l:@L>
+    "let" <decs:Declaration*> "in" <exps:Semi<Exp>> "end"
+    <r:@R> => ExprAnnotated {
+        node: Expr::Let {
+            decs: group_declarations(decs),
+            body: exps
+        },
+        pos: (l, r),
+    },
 };
 
 // `if` brings the dangling `else`: in `if a then if b then c else d` the
@@ -227,6 +303,7 @@ ClosedExp: ExprAnnotated = {
     For<ClosedExp>,
     Arr<ClosedExp>,
     OrExp,
+    Let,
 };
 
 // An open expression: either an `if` without `else`, whose then branch may be
@@ -267,17 +344,41 @@ pub Exp: ExprAnnotated = {
     OpenExp,
 };
 
-// left values definition
-VarExp: VarAnnotated = {
-   <l:@L> <name:"id"> <r:@R> => VarAnnotated {
-       node: Var::Name(name.to_owned()),
-       pos: (l, r),
-   },
-   <l:@L> <ptr:VarExp> "." <name:"id"> <r:@R> => VarAnnotated {
+// left values definition, simple var "id" needs to be defined separately for
+// resolving conflict between id [ ] of and  lvalue [ ]
+Var: VarAnnotated = {
+    <l:@L> <name:"id"> <r:@R> => VarAnnotated {
+        node: Var::Name(name.to_owned()),
+        pos: (l, r),
+    },
+    CompoundVar,
+};
+
+CompoundVar: VarAnnotated = {
+   <l:@L> <ptr:"id"> <m:@R> "." <name:"id"> <r:@R> =>
+       VarAnnotated {
+           node: Var::Ref(
+               Box::new(VarAnnotated {
+                   node: Var::Name(ptr.to_owned()),
+                   pos: (l, m),
+               }),
+               name.to_owned()),
+           pos: (l, r),
+       },
+   <l:@L> <ptr:CompoundVar> "." <name:"id"> <r:@R> => VarAnnotated {
        node: Var::Ref(Box::new(ptr), name.to_owned()),
        pos: (l, r),
    },
-   <l:@L> <arr:VarExp> "[" <e:Exp> "]" <r:@R> => VarAnnotated {
+   <l:@L> <(ln, name, rn, e):SimpleArray> <r:@R> => VarAnnotated {
+       node: Var::Subscript(
+           Box::new(VarAnnotated {
+               node: Var::Name(name.to_owned()),
+               pos: (ln, rn),
+           }),
+           Box::new(e)),
+       pos: (l, r),
+   },
+   <l:@L> <arr:CompoundVar> "[" <e:Exp> "]" <r:@R> => VarAnnotated {
        node: Var::Subscript(Box::new(arr), Box::new(e)),
        pos: (l, r),
    },
@@ -315,7 +416,7 @@ Term: ExprAnnotated = {
     Located<Call>,
 
     // var itself is also an expression
-    <v:VarExp> => ExprAnnotated { pos: v.pos, node: Expr::Var(Box::new(v)) },
+    <v:Var> => ExprAnnotated { pos: v.pos, node: Expr::Var(Box::new(v)) },
 
     // record expressions
     <l:@L> <name:"id"> "{" <entries:Comma<RecordEntry>> "}" <r:@R> =>
