@@ -1,0 +1,38 @@
+/* Linked stack: O(1) push/pop/peek. A wrapper record holds mutable state.
+   pop/peek require a nonempty stack; an invalid call exits with status 1. */
+let
+    type node = {value: int, next: node}
+    type stack = {top: node, count: int}
+    var s := stack{top=nil, count=0}
+
+    /* Tiger has no built-in printint; only standard-library calls are used. */
+    function printint(n: int) =
+        let
+            function digits(v: int) =
+                if v > 0 then
+                    (digits(v / 10); print(chr(ord("0") + v - v / 10 * 10)))
+        in
+            if n < 0 then (print("-"); digits(-n))
+            else if n = 0 then print("0")
+            else digits(n)
+        end
+    function push(s: stack, value: int) =
+        (s.top := node{value=value, next=s.top}; s.count := s.count + 1)
+
+    function peek(s: stack): int =
+        if s.top = nil then (print("stack underflow\n"); exit(1); 0)
+        else s.top.value
+
+    function pop(s: stack): int =
+        let var value := peek(s)
+        in s.top := s.top.next; s.count := s.count - 1; value end
+in
+    print("empty: "); printint(s.top = nil); print("\n");
+    push(s, 10); push(s, 20); push(s, 30);
+    print("peek: "); printint(peek(s)); print("\n");
+    print("pop:");
+    while s.count > 0 do (print(" "); printint(pop(s)));
+    print("\nempty: "); printint(s.top = nil); print("\n");
+    push(s, 99);
+    print("reuse: "); printint(pop(s)); print("\n")
+end

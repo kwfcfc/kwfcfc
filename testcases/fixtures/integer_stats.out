@@ -1,0 +1,8 @@
+Enter integers (-10000..10000); q or EOF finishes.
+number> number> number> number> number> invalid integer
+number> 
+count: 4
+sum: 16
+min: -5
+max: 12
+mean (integer): 4

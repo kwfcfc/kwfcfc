@@ -1,0 +1,109 @@
+/* A small in-memory task list. Line commands: add TEXT, list, done ID, quit.
+   IDs are stable; additions preserve order. Tasks disappear when the program
+   exits. Invalid commands and unknown IDs leave the list unchanged. */
+let
+    type task = {id: int, text: string, completed: int, next: task}
+    var first: task := nil
+    var last: task := nil
+    var nextId := 1
+    var running := 1
+
+    /* Tiger has no built-in printint; only standard-library calls are used. */
+    function printint(n: int) =
+        let
+            function digits(v: int) =
+                if v > 0 then
+                    (digits(v / 10); print(chr(ord("0") + v - v / 10 * 10)))
+        in
+            if n < 0 then (print("-"); digits(-n))
+            else if n = 0 then print("0")
+            else digits(n)
+        end
+    /* The record distinguishes invalid input from the valid integer zero.
+       Bound inputs to [-10000,10000] before multiplication can overflow. */
+    type number = {ok: int, value: int}
+
+    function parseNumber(text: string): number =
+        let
+            var i := 0
+            var sign := 1
+            var value := 0
+            var valid := 1
+        in
+            if size(text) = 0 then valid := 0
+            else if substring(text, 0, 1) = "-" then (sign := -1; i := 1)
+            else if substring(text, 0, 1) = "+" then i := 1;
+            if i = size(text) then valid := 0;
+            while (i < size(text)) & valid do
+                let var digit := ord(substring(text, i, 1)) - ord("0")
+                in
+                    if (digit < 0) | (digit > 9) then valid := 0
+                    else if value > (10000 - digit) / 10 then valid := 0
+                    else value := value * 10 + digit;
+                    i := i + 1
+                end;
+            number{ok=valid, value=sign * value}
+        end
+    /* A final unterminated line is accepted; CRLF is normalized to LF.
+       done distinguishes an empty line from EOF. */
+    type inputLine = {text: string, done: int}
+
+    function readLine(): inputLine =
+        let var c := getchar() var text := ""
+        in
+            while (c <> "") & (c <> "\n") do
+                (text := concat(text, c); c := getchar());
+            if size(text) > 0 then
+                if substring(text, size(text) - 1, 1) = "\013" then
+                    text := substring(text, 0, size(text) - 1);
+            inputLine{text=text, done=(c = "") & (size(text) = 0)}
+        end
+    function add(text: string) =
+        if size(text) = 0 then print("task text required\n")
+        else if nextId > 10000 then print("task limit reached\n")
+        else let var item := task{id=nextId, text=text, completed=0, next=nil}
+             in
+                 if first = nil then first := item else last.next := item;
+                 last := item;
+                 print("added "); printint(nextId); print("\n");
+                 nextId := nextId + 1
+             end
+
+    function show() =
+        if first = nil then print("empty\n")
+        else let var item := first
+             in
+                 while item <> nil do
+                     (printint(item.id);
+                      print(if item.completed then " [x] " else " [ ] ");
+                      print(item.text); print("\n"); item := item.next)
+             end
+
+    function complete(id: int) =
+        let var item := first
+        in
+            while item <> nil do
+                if item.id = id then break else item := item.next;
+            if item = nil then print("task not found\n")
+            else (item.completed := 1; print("done "); printint(id); print("\n"))
+        end
+in
+    print("Commands: add TEXT | list | done ID | quit\n");
+    while running do
+        (print("todo> "); flush();
+         let var input := readLine() var command := input.text
+         in
+             if input.done | (command = "quit") then running := 0
+             else if command = "list" then show()
+             else if command = "add" then print("task text required\n")
+             else if (size(command) >= 4) & (substring(command, 0, 4) = "add ") then
+                 add(substring(command, 4, size(command) - 4))
+             else if (size(command) >= 5) & (substring(command, 0, 5) = "done ") then
+                 let var id := parseNumber(substring(command, 5, size(command) - 5))
+                 in if id.ok & (id.value > 0) then complete(id.value)
+                    else print("invalid task id\n")
+                 end
+             else print("unknown command\n")
+         end);
+    print("bye\n")
+end

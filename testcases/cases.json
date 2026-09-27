@@ -1,0 +1,107 @@
+[
+  {
+    "name": "calculator",
+    "source": "interactive/calculator.tig",
+    "stdout": "fixtures/calculator.out",
+    "stdin": "fixtures/calculator.in"
+  },
+  {
+    "name": "calculator_bounds",
+    "source": "interactive/calculator.tig",
+    "stdout": "fixtures/calculator_bounds.out",
+    "stdin": "fixtures/calculator_bounds.in"
+  },
+  {
+    "name": "calculator_empty",
+    "source": "interactive/calculator.tig",
+    "stdout": "fixtures/calculator_empty.out",
+    "stdin": "fixtures/calculator_empty.in"
+  },
+  {
+    "name": "calculator_incomplete",
+    "source": "interactive/calculator.tig",
+    "stdout": "fixtures/calculator_incomplete.out",
+    "stdin": "fixtures/calculator_incomplete.in"
+  },
+  {
+    "name": "dp_knapsack",
+    "source": "algorithms/dp_knapsack.tig",
+    "stdout": "fixtures/dp_knapsack.out"
+  },
+  {
+    "name": "dp_lcs",
+    "source": "algorithms/dp_lcs.tig",
+    "stdout": "fixtures/dp_lcs.out"
+  },
+  {
+    "name": "graph_traversal",
+    "source": "algorithms/graph_traversal.tig",
+    "stdout": "fixtures/graph_traversal.out"
+  },
+  {
+    "name": "greedy_activity",
+    "source": "algorithms/greedy_activity.tig",
+    "stdout": "fixtures/greedy_activity.out"
+  },
+  {
+    "name": "heap_sort",
+    "source": "algorithms/heap_sort.tig",
+    "stdout": "fixtures/heap_sort.out"
+  },
+  {
+    "name": "integer_stats",
+    "source": "interactive/integer_stats.tig",
+    "stdout": "fixtures/integer_stats.out",
+    "stdin": "fixtures/integer_stats.in"
+  },
+  {
+    "name": "integer_stats_empty",
+    "source": "interactive/integer_stats.tig",
+    "stdout": "fixtures/integer_stats_empty.out",
+    "stdin": "fixtures/integer_stats_empty.in"
+  },
+  {
+    "name": "integer_stats_eof",
+    "source": "interactive/integer_stats.tig",
+    "stdout": "fixtures/integer_stats_eof.out",
+    "stdin": "fixtures/integer_stats_eof.in"
+  },
+  {
+    "name": "priority_queue",
+    "source": "algorithms/priority_queue.tig",
+    "stdout": "fixtures/priority_queue.out"
+  },
+  {
+    "name": "queue",
+    "source": "algorithms/queue.tig",
+    "stdout": "fixtures/queue.out"
+  },
+  {
+    "name": "quicksort",
+    "source": "algorithms/quicksort.tig",
+    "stdout": "fixtures/quicksort.out"
+  },
+  {
+    "name": "stack",
+    "source": "algorithms/stack.tig",
+    "stdout": "fixtures/stack.out"
+  },
+  {
+    "name": "todo_list",
+    "source": "interactive/todo_list.tig",
+    "stdout": "fixtures/todo_list.out",
+    "stdin": "fixtures/todo_list.in"
+  },
+  {
+    "name": "todo_list_crlf",
+    "source": "interactive/todo_list.tig",
+    "stdout": "fixtures/todo_list_crlf.out",
+    "stdin": "fixtures/todo_list_crlf.in"
+  },
+  {
+    "name": "todo_list_empty",
+    "source": "interactive/todo_list.tig",
+    "stdout": "fixtures/todo_list_empty.out",
+    "stdin": "fixtures/todo_list_empty.in"
+  }
+]

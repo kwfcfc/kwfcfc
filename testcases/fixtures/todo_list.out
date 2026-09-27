@@ -1,0 +1,14 @@
+Commands: add TEXT | list | done ID | quit
+todo> empty
+todo> added 1
+todo> added 2
+todo> 1 [ ] read Tiger manual
+2 [ ] implement parser
+todo> done 1
+todo> 1 [x] read Tiger manual
+2 [ ] implement parser
+todo> task not found
+todo> invalid task id
+todo> task text required
+todo> unknown command
+todo> bye

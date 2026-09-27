@@ -1,0 +1,38 @@
+#+title: rust-tiger-compiler
+
+A compiler for the Tiger language of Appel's /Modern Compiler
+Implementation/, written in Rust.
+
+* Layout
+
+| Path         | Contents                                              |
+|--------------+-------------------------------------------------------|
+| =tiger-ast/= | Lexer (logos), LALRPOP grammar, and the abstract      |
+|              | syntax tree                                           |
+| =testcases/= | Whole Tiger programs with expected input and output;  |
+|              | see =testcases/README.md=                             |
+| =nix/=       | Nix flake providing the development shell             |
+
+* Development
+
+The toolchain comes from the flake in =nix/=. With direnv, =.envrc=
+loads it on entering the directory; without direnv, run:
+
+#+begin_src sh
+nix develop path:./nix
+#+end_src
+
+Build and test the whole workspace from the repository root:
+
+#+begin_src sh
+cargo build
+cargo test
+#+end_src
+
+* Status
+
+- [X] Lexer
+- [X] Parser
+- [ ] Semantic analysis
+- [ ] LLVM IR generation (inkwell)
+- [ ] Runtime library

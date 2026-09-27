@@ -1,0 +1,46 @@
+/* A zero-based max heap, bottom-up construction, and in-place heapsort.
+   Build: O(n). Sort: O(n log n). Auxiliary array space: O(1). */
+let
+    type ints = array of int
+    var a := ints[8] of 0
+    var count := 8
+
+    /* Tiger has no built-in printint; only standard-library calls are used. */
+    function printint(n: int) =
+        let
+            function digits(v: int) =
+                if v > 0 then
+                    (digits(v / 10); print(chr(ord("0") + v - v / 10 * 10)))
+        in
+            if n < 0 then (print("-"); digits(-n))
+            else if n = 0 then print("0")
+            else digits(n)
+        end
+    function swap(i: int, j: int) =
+        let var t := a[i] in a[i] := a[j]; a[j] := t end
+
+    function siftDown(root: int, limit: int) =
+        let var parent := root var running := 1
+        in
+            while running & (2 * parent + 1 < limit) do
+                let var child := 2 * parent + 1
+                in
+                    if child + 1 < limit then
+                        if a[child + 1] > a[child] then child := child + 1;
+                    if a[parent] >= a[child] then running := 0
+                    else (swap(parent, child); parent := child)
+                end
+        end
+in
+    a[0] := 4; a[1] := 10; a[2] := 3; a[3] := 5;
+    a[4] := 1; a[5] := 10; a[6] := -2; a[7] := 8;
+    /* Descending loops use while: Tiger has no downto. */
+    let var i := count / 2 - 1
+    in while i >= 0 do (siftDown(i, count); i := i - 1) end;
+    print("max: "); printint(a[0]); print("\n");
+    while count > 1 do
+        (count := count - 1; swap(0, count); siftDown(0, count));
+    print("sorted: ");
+    for i := 0 to 7 do (if i > 0 then print(" "); printint(a[i]));
+    print("\n")
+end

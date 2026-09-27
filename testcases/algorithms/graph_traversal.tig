@@ -1,0 +1,60 @@
+/* Undirected graph with adjacency lists, recursive DFS and queue-based BFS.
+   Vertex 6 is isolated. A cycle tests visited marking. Both traversals O(V+E). */
+let
+    type edge = {target: int, next: edge}
+    type graph = array of edge
+    type ints = array of int
+    var n := 7
+    var adjacent := graph[n] of nil
+    var visited := ints[n] of 0
+    var distance := ints[n] of -1
+    var queue := ints[n] of 0
+
+    /* Tiger has no built-in printint; only standard-library calls are used. */
+    function printint(n: int) =
+        let
+            function digits(v: int) =
+                if v > 0 then
+                    (digits(v / 10); print(chr(ord("0") + v - v / 10 * 10)))
+        in
+            if n < 0 then (print("-"); digits(-n))
+            else if n = 0 then print("0")
+            else digits(n)
+        end
+    function connect(u: int, v: int) =
+        (adjacent[u] := edge{target=v, next=adjacent[u]};
+         adjacent[v] := edge{target=u, next=adjacent[v]})
+
+    function dfs(u: int) =
+        let var e := adjacent[u]
+        in
+            visited[u] := 1; print(" "); printint(u);
+            while e <> nil do
+                (if visited[e.target] = 0 then dfs(e.target); e := e.next)
+        end
+
+    function bfs(start: int) =
+        let var head := 0 var tail := 1
+        in
+            queue[0] := start; distance[start] := 0;
+            while head < tail do
+                let var u := queue[head] var e := adjacent[u]
+                in
+                    head := head + 1; print(" "); printint(u);
+                    while e <> nil do
+                        (if distance[e.target] = -1 then
+                            (distance[e.target] := distance[u] + 1;
+                             queue[tail] := e.target; tail := tail + 1);
+                         e := e.next)
+                end
+        end
+in
+    /* Insert in this order to make the traversal order reproducible. */
+    connect(0, 2); connect(0, 1); connect(1, 3);
+    connect(2, 4); connect(3, 4); connect(4, 5);
+    print("dfs:"); dfs(0); print("\n");
+    print("bfs:"); bfs(0); print("\n");
+    print("distance:");
+    for i := 0 to n - 1 do (print(" "); printint(distance[i]));
+    print("\n")
+end

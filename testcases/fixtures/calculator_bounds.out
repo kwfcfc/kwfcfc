@@ -1,0 +1,5 @@
+Enter: integer operator integer; q or EOF quits.
+calc> = 100000000
+calc> invalid integer
+calc> = -20000
+calc> bye

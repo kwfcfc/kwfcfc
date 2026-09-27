@@ -1,0 +1,57 @@
+/* Min-heap priority queue of jobs; smaller priority runs first.
+   Equal priorities are FIFO via an insertion sequence number. O(log n) push/pop. */
+let
+    type job = {name: string, priority: int, order: int}
+    type jobs = array of job
+    var capacity := 8
+    var heap := jobs[capacity] of nil
+    var count := 0
+    var sequence := 0
+
+    function before(a: job, b: job): int =
+        if a.priority = b.priority then a.order < b.order
+        else a.priority < b.priority
+
+    function swap(i: int, j: int) =
+        let var t := heap[i] in heap[i] := heap[j]; heap[j] := t end
+
+    function push(name: string, priority: int) =
+        if count = capacity then (print("priority queue overflow\n"); exit(1))
+        else let var i := count
+             in
+                 heap[i] := job{name=name, priority=priority, order=sequence};
+                 sequence := sequence + 1; count := count + 1;
+                 while i > 0 do
+                     let var parent := (i - 1) / 2
+                     in if before(heap[i], heap[parent]) then
+                            (swap(i, parent); i := parent)
+                        else break
+                     end
+             end
+
+    function pop(): job =
+        if count = 0 then (print("priority queue underflow\n"); exit(1); nil)
+        else let var result := heap[0] var i := 0
+             in
+                 count := count - 1;
+                 heap[0] := heap[count]; heap[count] := nil;
+                 while 2 * i + 1 < count do
+                     let var child := 2 * i + 1
+                     in
+                         if child + 1 < count then
+                             if before(heap[child + 1], heap[child]) then
+                                 child := child + 1;
+                         if before(heap[child], heap[i]) then
+                             (swap(i, child); i := child)
+                         else break
+                     end;
+                 result
+             end
+in
+    push("backup", 3); push("urgent", 1);
+    push("compile", 2); push("test", 2); push("cleanup", 5);
+    while count > 0 do
+        let var next := pop() in print(next.name); print("\n") end;
+    push("reuse", 0);
+    let var next := pop() in print(next.name); print("\n") end
+end

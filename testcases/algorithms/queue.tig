@@ -1,0 +1,45 @@
+/* Bounded circular FIFO queue, O(1) enqueue/dequeue.
+   count distinguishes full from empty; the example wraps both indices. */
+let
+    type ints = array of int
+    type queue = {data: ints, capacity: int, head: int, tail: int, count: int}
+    var q := queue{data=ints[4] of 0, capacity=4, head=0, tail=0, count=0}
+
+    /* Tiger has no built-in printint; only standard-library calls are used. */
+    function printint(n: int) =
+        let
+            function digits(v: int) =
+                if v > 0 then
+                    (digits(v / 10); print(chr(ord("0") + v - v / 10 * 10)))
+        in
+            if n < 0 then (print("-"); digits(-n))
+            else if n = 0 then print("0")
+            else digits(n)
+        end
+    function advance(i: int, capacity: int): int =
+        if i + 1 = capacity then 0 else i + 1
+
+    /* Return 0 on overflow without changing the queue. */
+    function enqueue(q: queue, value: int): int =
+        if q.count = q.capacity then 0
+        else (q.data[q.tail] := value;
+              q.tail := advance(q.tail, q.capacity);
+              q.count := q.count + 1; 1)
+
+    function dequeue(q: queue): int =
+        if q.count = 0 then (print("queue underflow\n"); exit(1); 0)
+        else let var value := q.data[q.head]
+             in q.head := advance(q.head, q.capacity);
+                q.count := q.count - 1; value
+             end
+in
+    enqueue(q, 10); enqueue(q, 20); enqueue(q, 30); enqueue(q, 40);
+    print("overflow accepted: "); printint(enqueue(q, 50)); print("\n");
+    print("first:");
+    for i := 0 to 1 do (print(" "); printint(dequeue(q)));
+    print("\n");
+    enqueue(q, 50); enqueue(q, 60);
+    print("remaining:");
+    while q.count > 0 do (print(" "); printint(dequeue(q)));
+    print("\nempty: "); printint(q.count = 0); print("\n")
+end

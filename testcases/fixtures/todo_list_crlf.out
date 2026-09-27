@@ -1,0 +1,6 @@
+Commands: add TEXT | list | done ID | quit
+todo> added 1
+todo> unknown command
+todo> done 1
+todo> 1 [x] one
+todo> bye

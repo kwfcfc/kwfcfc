@@ -1,0 +1,5 @@
+empty: 1
+peek: 30
+pop: 30 20 10
+empty: 1
+reuse: 99
