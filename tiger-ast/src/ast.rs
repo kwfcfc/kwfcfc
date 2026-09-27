@@ -158,3 +158,113 @@ pub struct TypeDec {
     pub id: Symbol,
     pub value: Ty,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn var(name: &str) -> Declaration {
+        Declaration::Var(VarDec {
+            name: name.into(),
+            type_id: None,
+            init: ExprAnnotated {
+                node: Expr::Nil,
+                pos: (0, 0),
+            },
+        })
+    }
+
+    fn func(name: &str) -> FuncDec {
+        FuncDec {
+            name: name.into(),
+            params: vec![],
+            return_type: None,
+            body: ExprAnnotated {
+                node: Expr::Nil,
+                pos: (0, 0),
+            },
+        }
+    }
+
+    fn ty(id: &str) -> TypeDec {
+        TypeDec {
+            id: id.into(),
+            value: Ty::ID("int".into()),
+        }
+    }
+
+    /// Declarations as the parser yields them: each in a group of its own.
+    fn funcs(names: &[&str]) -> Vec<Declaration> {
+        names
+            .iter()
+            .map(|name| Declaration::Function(vec![func(name)]))
+            .collect()
+    }
+
+    fn tys(ids: &[&str]) -> Vec<Declaration> {
+        ids.iter()
+            .map(|id| Declaration::Type(vec![ty(id)]))
+            .collect()
+    }
+
+    #[test]
+    fn no_declarations_make_no_groups() {
+        assert_eq!(group_declarations(vec![]), vec![]);
+    }
+
+    #[test]
+    fn adjacent_types_form_one_group_in_source_order() {
+        assert_eq!(
+            group_declarations(tys(&["a", "b", "c"])),
+            vec![Declaration::Type(vec![ty("a"), ty("b"), ty("c")])]
+        );
+    }
+
+    #[test]
+    fn adjacent_functions_form_one_group_in_source_order() {
+        assert_eq!(
+            group_declarations(funcs(&["f", "g"])),
+            vec![Declaration::Function(vec![func("f"), func("g")])]
+        );
+    }
+
+    #[test]
+    fn a_variable_ends_a_group() {
+        let mut decs = funcs(&["f", "g"]);
+        decs.push(var("x"));
+        decs.extend(funcs(&["h"]));
+        assert_eq!(
+            group_declarations(decs),
+            vec![
+                Declaration::Function(vec![func("f"), func("g")]),
+                var("x"),
+                Declaration::Function(vec![func("h")]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_declaration_of_the_other_kind_ends_a_group() {
+        let mut decs = tys(&["a"]);
+        decs.extend(funcs(&["f"]));
+        decs.extend(tys(&["b"]));
+        decs.extend(funcs(&["g", "h"]));
+        assert_eq!(
+            group_declarations(decs),
+            vec![
+                Declaration::Type(vec![ty("a")]),
+                Declaration::Function(vec![func("f")]),
+                Declaration::Type(vec![ty("b")]),
+                Declaration::Function(vec![func("g"), func("h")]),
+            ]
+        );
+    }
+
+    #[test]
+    fn variables_never_group() {
+        assert_eq!(
+            group_declarations(vec![var("x"), var("y")]),
+            vec![var("x"), var("y")]
+        );
+    }
+}
