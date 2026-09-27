@@ -161,30 +161,46 @@ Assign<RightValue>: ExprAnnotated = {
 };
 
 While<Body>: ExprAnnotated = {
-   <l:@L> "while" <test:Exp> "do" <body:Body> <r:@R> =>
-       ExprAnnotated {
-           node: Expr::While {
-               test: Box::new(test),
-               body: Box::new(body),
-           },
-           pos: (l, r),
-       },
+    <l:@L> "while" <test:Exp> "do" <body:Body> <r:@R> =>
+        ExprAnnotated {
+            node: Expr::While {
+                test: Box::new(test),
+                body: Box::new(body),
+            },
+            pos: (l, r),
+        },
 };
 
 For<Body>: ExprAnnotated = {
-   <l:@L>
-   "for" <id:"id"> ":=" <init:Exp> "to" <end:Exp> "do"
-   <body:Body> <r:@R> =>
-       ExprAnnotated {
-           node: Expr::For {
-               iter_id: id.to_owned(),
-               iter_init: Box::new(init),
-               iter_end: Box::new(end),
-               body: Box::new(body),
-           },
-           pos: (l, r),
-       },
+    <l:@L>
+    "for" <id:"id"> ":=" <init:Exp> "to" <end:Exp> "do"
+    <body:Body> <r:@R> =>
+        ExprAnnotated {
+            node: Expr::For {
+                iter_id: id.to_owned(),
+                iter_init: Box::new(init),
+                iter_end: Box::new(end),
+                body: Box::new(body),
+            },
+            pos: (l, r),
+        },
+};
 
+ArrayForm: (Symbol, ExprAnnotated) = {
+     <name:"id"> "[" <size:Exp> "]" => (name.to_owned, size),
+};
+
+Arr<Init>: ExprAnnotated = {
+    <l:@L>
+    <arr:ArrayForm> "of" <init:Init> <r:@R> =>
+        ExprAnnotated {
+            node: Expr::Array {
+                type_id: arr.to_owned(),
+                size: Box::new(size),
+                init: Box::new(init),
+            },
+            pos: (l, r),
+        },
 };
 
 // `if` brings the dangling `else`: in `if a then if b then c else d` the
@@ -209,6 +225,7 @@ ClosedExp: ExprAnnotated = {
     Assign<ClosedExp>,
     While<ClosedExp>,
     For<ClosedExp>,
+    Arr<ClosedExp>,
     OrExp,
 };
 
@@ -242,6 +259,7 @@ OpenExp: ExprAnnotated = {
     Assign<OpenExp>,
     While<OpenExp>,
     For<OpenExp>,
+    Arr<OpenExp>,
 };
 
 pub Exp: ExprAnnotated = {
