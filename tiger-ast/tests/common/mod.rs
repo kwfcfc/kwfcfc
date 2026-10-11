@@ -28,6 +28,33 @@ pub fn op(
     expr(Expr::Op(Box::new(left), code, Box::new(right)), pos)
 }
 
+/// `-e`, as the parser rewrites it: `0 - e`, the zero on the minus sign.
+pub fn neg(e: ExprAnnotated, minus: Pos, pos: Pos) -> ExprAnnotated {
+    op(int(0, minus), Opcode::Sub, e, pos)
+}
+
+/// `a & b`, as the parser rewrites it: `if a then b else 0`, the zero on the
+/// operator.
+pub fn and(
+    a: ExprAnnotated,
+    b: ExprAnnotated,
+    amp: Pos,
+    pos: Pos,
+) -> ExprAnnotated {
+    if_expr(a, b, Some(int(0, amp)), pos)
+}
+
+/// `a | b`, as the parser rewrites it: `if a then 1 else b`, the one on the
+/// operator.
+pub fn or(
+    a: ExprAnnotated,
+    b: ExprAnnotated,
+    bar: Pos,
+    pos: Pos,
+) -> ExprAnnotated {
+    if_expr(a, int(1, bar), Some(b), pos)
+}
+
 pub fn var(node: Var, pos: Pos) -> VarAnnotated {
     VarAnnotated { node, pos }
 }

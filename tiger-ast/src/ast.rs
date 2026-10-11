@@ -34,8 +34,10 @@ pub enum Expr {
         size: Box<ExprAnnotated>,
         init: Box<ExprAnnotated>,
     },
+    /// Also the target of the parser's rewrites: `-e` is `0 - e`.
     Op(Box<ExprAnnotated>, Opcode, Box<ExprAnnotated>),
-    Neg(Box<ExprAnnotated>),
+    /// Also the target of the parser's rewrites: `a & b` is
+    /// `if a then b else 0`, and `a | b` is `if a then 1 else b`.
     If {
         test: Box<ExprAnnotated>,
         then_clause: Box<ExprAnnotated>,
@@ -70,8 +72,6 @@ pub enum Opcode {
     Lt,
     Ge,
     Le,
-    And,
-    Or,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

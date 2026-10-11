@@ -1,6 +1,6 @@
-//! Literals and the negation branch of Term.
+//! Literals and the unary minus branch of Term.
 mod common;
-use common::{expr, int, op, parse};
+use common::{expr, int, neg, op, parse};
 use lalrpop_util::ParseError;
 use tiger_ast::ast::{Expr, Opcode};
 use tiger_ast::lexer::LexicalError;
@@ -40,11 +40,11 @@ fn literal_spans_exclude_surrounding_whitespace_and_comments() {
 }
 
 #[test]
-fn minus_builds_negation_and_binds_more_tightly_than_multiplication() {
+fn minus_builds_zero_minus_and_binds_more_tightly_than_multiplication() {
     assert_eq!(
         parse("-2 * 3"),
         Ok(op(
-            expr(Expr::Neg(Box::new(int(2, (1, 2)))), (0, 2)),
+            neg(int(2, (1, 2)), (0, 1), (0, 2)),
             Opcode::Mul,
             int(3, (5, 6)),
             (0, 6)
@@ -52,13 +52,7 @@ fn minus_builds_negation_and_binds_more_tightly_than_multiplication() {
     );
     assert_eq!(
         parse("--2"),
-        Ok(expr(
-            Expr::Neg(Box::new(expr(
-                Expr::Neg(Box::new(int(2, (2, 3)))),
-                (1, 3)
-            ))),
-            (0, 3)
-        ))
+        Ok(neg(neg(int(2, (2, 3)), (1, 2), (1, 3)), (0, 1), (0, 3)))
     );
 }
 

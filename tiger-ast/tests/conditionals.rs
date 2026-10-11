@@ -1,7 +1,7 @@
 //! `if-then` and `if-then-else`: their parts, how far a branch reaches, and
 //! which `if` a dangling `else` belongs to.
 mod common;
-use common::{assign, call, expr, if_expr, int, name, op, parse, read};
+use common::{and, assign, call, expr, if_expr, int, name, op, parse, read};
 use tiger_ast::ast::{Expr, Opcode};
 
 #[test]
@@ -35,15 +35,15 @@ fn tests_and_branches_accept_binary_expressions_and_assignments() {
     assert_eq!(
         parse("if a < b & c then x := 1 else x := 2"),
         Ok(if_expr(
-            op(
+            and(
                 op(
                     read(name("a", (3, 4))),
                     Opcode::Lt,
                     read(name("b", (7, 8))),
                     (3, 8)
                 ),
-                Opcode::And,
                 read(name("c", (11, 12))),
+                (9, 10),
                 (3, 12)
             ),
             assign(name("x", (18, 19)), int(1, (23, 24)), (18, 24)),

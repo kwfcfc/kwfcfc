@@ -1,6 +1,6 @@
 //! Variables, chained field/subscript access, and assignment targets.
 mod common;
-use common::{assign, expr, if_expr, int, name, op, parse, read, var};
+use common::{assign, expr, if_expr, int, name, op, or, parse, read, var};
 use tiger_ast::ast::{Expr, Opcode, Var};
 
 #[test]
@@ -101,7 +101,7 @@ fn assignment_binds_below_binary_operators_and_associates_right() {
         parse("x := 1 | 2"),
         Ok(assign(
             name("x", (0, 1)),
-            op(int(1, (5, 6)), Opcode::Or, int(2, (9, 10)), (5, 10)),
+            or(int(1, (5, 6)), int(2, (9, 10)), (7, 8), (5, 10)),
             (0, 10)
         ))
     );
