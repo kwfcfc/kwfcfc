@@ -1,6 +1,6 @@
 //! Literals and the unary minus branch of Term.
 mod common;
-use common::{expr, int, neg, op, parse};
+use common::{int, name, neg, op, parse, read};
 use lalrpop_util::ParseError;
 use tiger_ast::ast::{Expr, Opcode};
 use tiger_ast::lexer::LexicalError;
@@ -13,7 +13,7 @@ fn integer_literals_include_zero_leading_zeroes_and_i64_max() {
         ("0007", 7),
         ("9223372036854775807", i64::MAX),
     ] {
-        assert_eq!(parse(input), Ok(int(value, (0, input.len()))));
+        assert_eq!(parse(input), Ok(int(value)));
     }
 }
 
@@ -29,30 +29,45 @@ fn overflowing_integer_reports_its_start() {
 
 #[test]
 fn nil_and_empty_string_are_literals() {
-    assert_eq!(parse("nil"), Ok(expr(Expr::Nil, (0, 3))));
-    assert_eq!(parse("\"\""), Ok(expr(Expr::Str(vec![]), (0, 2))));
+    assert_eq!(parse("nil"), Ok(Expr::Nil));
+    assert_eq!(parse("\"\""), Ok(Expr::Str(vec![], 0)));
 }
 
 #[test]
-fn literal_spans_exclude_surrounding_whitespace_and_comments() {
-    assert_eq!(parse(" /* c */ 42  "), Ok(int(42, (9, 11))));
-    assert_eq!(parse("  nil /* c */"), Ok(expr(Expr::Nil, (2, 5))));
+fn literal_positions_skip_surrounding_whitespace_and_comments() {
+    // An integer or `nil` has no position; a string or `break` does.
+    assert_eq!(parse(" /* c */ \"x\"  "), Ok(Expr::Str(b"x".to_vec(), 9)));
+    assert_eq!(parse("  break /* c */"), Ok(Expr::Break(2)));
 }
 
 #[test]
 fn minus_builds_zero_minus_and_binds_more_tightly_than_multiplication() {
     assert_eq!(
         parse("-2 * 3"),
+        Ok(op(neg(int(2), 0), Opcode::Mul, int(3), 3))
+    );
+    assert_eq!(parse("--2"), Ok(neg(neg(int(2), 1), 0)));
+}
+
+#[test]
+fn unary_and_binary_minus_are_each_placed_on_their_own_sign() {
+    assert_eq!(
+        parse("-a * b"),
         Ok(op(
-            neg(int(2, (1, 2)), (0, 1), (0, 2)),
+            neg(read(name("a", 1)), 0),
             Opcode::Mul,
-            int(3, (5, 6)),
-            (0, 6)
+            read(name("b", 5)),
+            3
         ))
     );
     assert_eq!(
-        parse("--2"),
-        Ok(neg(neg(int(2, (2, 3)), (1, 2), (1, 3)), (0, 1), (0, 3)))
+        parse("a - -b"),
+        Ok(op(
+            read(name("a", 0)),
+            Opcode::Sub,
+            neg(read(name("b", 5)), 4),
+            2
+        ))
     );
 }
 
