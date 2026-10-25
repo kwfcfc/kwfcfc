@@ -10,7 +10,7 @@
       let
         pkgs = import nixpkgs { inherit system; };
       in {
-        devShells.default = pkgs.mkShell {
+        devShells.default = pkgs.mkShellNoCC {
           packages = with pkgs; [
             # Toolchain (edition 2024 needs rustc >= 1.85)
             rustc
