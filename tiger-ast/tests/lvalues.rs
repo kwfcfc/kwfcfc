@@ -199,8 +199,8 @@ fn non_lvalues_cannot_be_assignment_targets() {
         "\"x\" := 2",
         "f() := 2",
         "(x) := 2",
-        "x + y := 2",
-        "-x := 2",
+        "(x + y) := 2",
+        "(-x) := 2",
         "() := 2",
     ] {
         assert!(parse(input).is_err(), "{input}");

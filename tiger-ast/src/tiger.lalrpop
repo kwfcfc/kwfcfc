@@ -95,17 +95,18 @@ Semi<T>: Vec<T> = {
     },
 };
 
-// useful tier to rank precedence of arithmetic operations, each operation
-// placed on its operator
-Tier<Op,NextTier>: Expr = {
-    <a:Tier<Op,NextTier>> <pos:@L> <o:Op> <b:NextTier> =>
+// One operator tier, placed on its operator. The caller chooses the left
+// and right operands: recurse through Left for left associativity, or use
+// different tiers for comparisons and operands ending in a trailing construct.
+Tier<Op,Left,Right>: Expr = {
+    <a:Left> <pos:@L> <o:Op> <b:Right> =>
         Expr::Op {
             left: Box::new(a),
             oper: o,
             right: Box::new(b),
             pos,
         },
-    NextTier
+    Right,
 };
 
 MulOp: Opcode = {
@@ -113,8 +114,8 @@ MulOp: Opcode = {
     "/" => Opcode::Div,
 };
 
-// Additive operators, the loosest-binding tier so far. `Tier` recurses on its
-// left, so `a - b + c` is `(a - b) + c`.
+// Additive operators. AddExp recurses on its left, so `a - b + c` is
+// `(a - b) + c`.
 AddOp: Opcode = {
     "+" => Opcode::Add,
     "-" => Opcode::Sub,
@@ -129,45 +130,38 @@ CompareOp: Opcode = {
     "<=" =>  Opcode::Le,
 };
 
-MulExp = Tier<MulOp, Term>;
-AddExp = Tier<AddOp, MulExp>;
-CompareExp: Expr = {
-    <a:AddExp> <pos:@L> <o:CompareOp> <b:AddExp> =>
-        Expr::Op {
-            left: Box::new(a),
-            oper: o,
-            right: Box::new(b),
-            pos,
-        },
-    AddExp,
-};
+MulExp = Tier<MulOp, MulExp, Term>;
+AddExp = Tier<AddOp, AddExp, MulExp>;
+CompareExp = Tier<CompareOp, AddExp, AddExp>;
 
 // `&` and `|` have no opcode: they short-circuit, so they are rewritten into
 // the `if` they abbreviate (Tiger manual, A.3). `a & b` is `if a then b else
 // 0` and `a | b` is `if a then 1 else b`. The `if` is placed on the operator,
 // the only source text it stands for, and the constant has no position.
-AndExp: Expr = {
-    <a:AndExp> <pos:@L> "&" <b:CompareExp> =>
+AndTier<Left,Right>: Expr = {
+    <a:Left> <pos:@L> "&" <b:Right> =>
         Expr::If {
             test: Box::new(a),
             then_clause: Box::new(b),
             else_clause: Some(Box::new(Expr::Int(0))),
             pos,
         },
-    CompareExp,
+    Right,
 };
 
-// the lowest level of Op expression
-OrExp: Expr = {
-    <a:OrExp> <pos:@L> "|" <b:AndExp> =>
+OrTier<Left,Right>: Expr = {
+    <a:Left> <pos:@L> "|" <b:Right> =>
         Expr::If {
             test: Box::new(a),
             then_clause: Box::new(Expr::Int(1)),
             else_clause: Some(Box::new(b)),
             pos,
         },
-    AndExp,
+    Right,
 };
+
+AndExp = AndTier<AndExp, CompareExp>;
+OrExp = OrTier<OrExp, AndExp>;
 
 // a simple array to pack the start of the name, the name and the expression
 SimpleArray: (Pos, &'input str, Expr) = {
@@ -264,14 +258,12 @@ SeqExp: Expr = {
 };
 
 // `if` brings the dangling `else`: in `if a then if b then c else d` the
-// `else` belongs to the nearest `if`. LALRPOP has no yacc-style precedence to
-// settle this, so expressions are split in two. A closed expression has an
-// `else` for every `then` in it; an open one has some `then` whose `else` is
-// still missing. Only a closed expression may stand before an `else`, so an
-// `else` can never be claimed by an outer `if` over an inner one.
+// `else` belongs to the nearest `if`. Only a closed expression may stand
+// before an `else`. An open expression has an unmatched `if` that can still
+// claim it; parentheses and `let ... end` close off that possibility.
 //
-// The split only matters for constructs that end with an expression, since
-// that expression may be open: `:=`, `while`, `for`, `of` and `if`-`else`. A
+// These constructs end with an expression, which may be open:
+// `:=`, `while`, `for`, `of` and `if`-`else`. A
 // `Trailer` is such a construct up to its final expression, returned as the
 // function that completes it; the construct is then open or closed exactly
 // when that final expression is, so each needs one rule here, not two.
@@ -309,15 +301,43 @@ Trailer: Box<dyn FnOnce(Box<Expr>) -> Expr> = {
         }),
 };
 
-ClosedExp: Expr = {
-    <t:Trailer> <e:ClosedExp> => t(Box::new(e)),
-    OrExp,
-    Let,
+// A construct with no closing delimiter consumes the rest of its final
+// expression: `1 * if a then b else c + d` is
+// `1 * (if a then b else (c + d))`. It may be an operand at any precedence
+// level, but operators following it belong to its body. Keep such operands
+// in separate tiers, ending at `Tail`, instead of allowing them in `Term`.
+// The left operands use the ordinary tiers, preserving their precedence and
+// left associativity. A comparison's left operand stops at `AddExp`, so
+// comparison chains remain invalid.
+TailTerm<Tail>: Expr = {
+    Tail,
+    <pos:@L> "-" <e:TailTerm<Tail>> =>
+        Expr::Op {
+            left: Box::new(Expr::Int(0)),
+            oper: Opcode::Sub,
+            right: Box::new(e),
+            pos,
+        },
 };
+
+TailMul<Tail> = Tier<MulOp, MulExp, TailTerm<Tail>>;
+TailAdd<Tail> = Tier<AddOp, AddExp, TailMul<Tail>>;
+TailCompare<Tail> = Tier<CompareOp, AddExp, TailAdd<Tail>>;
+TailAnd<Tail> = AndTier<AndExp, TailCompare<Tail>>;
+TailOr<Tail> = OrTier<OrExp, TailAnd<Tail>>;
+
+ClosedExp: Expr = {
+    OrExp,
+    TailOr<ClosedTail>,
+};
+
+ClosedTail: Expr = <t:Trailer> <e:ClosedExp> => t(Box::new(e));
+
+OpenExp = TailOr<OpenTail>;
 
 // An open expression: an `if` without `else`, whose then branch may be
 // anything, or a construct whose final expression is itself open.
-OpenExp: Expr = {
+OpenTail: Expr = {
     <pos:@L> "if" <test:Exp> "then" <then_clause:Exp> =>
         Expr::If {
             test: Box::new(test),
@@ -372,6 +392,7 @@ RecordEntry: Entry = {
 // general primary term
 Term: Expr = {
     Literal,
+    Let,
 
     // `()` is an empty sequence and `(e)` is `e` itself, see `SeqExp`
     "(" <SeqExp> ")",

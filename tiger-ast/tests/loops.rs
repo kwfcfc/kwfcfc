@@ -267,7 +267,7 @@ fn comments_between_loop_tokens_preserve_source_positions() {
 }
 
 #[test]
-fn malformed_loops_and_unparenthesized_loop_operands_are_rejected() {
+fn malformed_loops_are_rejected() {
     for input in [
         "while",
         "while a",
@@ -292,9 +292,6 @@ fn malformed_loops_and_unparenthesized_loop_operands_are_rejected() {
         "for 1 := 0 to 1 do x",
         "for a.b := 0 to 1 do x",
         "for a[0] := 0 to 1 do x",
-        "1 + while a do b",
-        "-while a do b",
-        "1 + for i := 0 to 1 do x",
     ] {
         assert!(parse(input).is_err(), "{input:?}");
     }

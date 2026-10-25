@@ -269,7 +269,7 @@ fn comments_between_if_tokens_preserve_source_positions() {
 }
 
 #[test]
-fn malformed_ifs_and_unparenthesized_if_operands_are_rejected() {
+fn malformed_ifs_are_rejected() {
     for input in [
         "if",
         "if a",
@@ -284,8 +284,6 @@ fn malformed_ifs_and_unparenthesized_if_operands_are_rejected() {
         "if a then b then c",
         "if a then b c",
         "if a then b; c",
-        "1 + if a then b else c",
-        "-if a then b",
     ] {
         assert!(parse(input).is_err(), "{input:?}");
     }
