@@ -1,4 +1,5 @@
 //! Binary opcode mapping, precedence, associativity, and malformed operands.
+//! Every operation is placed on its operator.
 mod common;
 use common::{and, int, op, or, parse};
 use tiger_ast::ast::Opcode;
@@ -20,12 +21,7 @@ const OPERATORS: &[(&str, Opcode)] = &[
 fn every_binary_operator_maps_to_its_opcode() {
     for &(text, code) in OPERATORS {
         let input = format!("12 {text} 34");
-        let end = input.len();
-        assert_eq!(
-            parse(&input),
-            Ok(op(int(12, (0, 2)), code, int(34, (end - 2, end)), (0, end))),
-            "{input}"
-        );
+        assert_eq!(parse(&input), Ok(op(int(12), code, int(34), 3)), "{input}");
     }
 }
 
@@ -37,31 +33,26 @@ fn each_recursive_tier_associates_to_the_left() {
         let input = format!("8 {text} 4 {text} 2");
         assert_eq!(
             parse(&input),
-            Ok(op(
-                op(int(8, (0, 1)), code, int(4, (4, 5)), (0, 5)),
-                code,
-                int(2, (8, 9)),
-                (0, 9)
-            )),
+            Ok(op(op(int(8), code, int(4), 2), code, int(2), 6)),
             "{input}"
         );
     }
     assert_eq!(
         parse("8 - 4 + 2"),
         Ok(op(
-            op(int(8, (0, 1)), Opcode::Sub, int(4, (4, 5)), (0, 5)),
+            op(int(8), Opcode::Sub, int(4), 2),
             Opcode::Add,
-            int(2, (8, 9)),
-            (0, 9)
+            int(2),
+            6
         ))
     );
     assert_eq!(
         parse("8 / 4 * 2"),
         Ok(op(
-            op(int(8, (0, 1)), Opcode::Div, int(4, (4, 5)), (0, 5)),
+            op(int(8), Opcode::Div, int(4), 2),
             Opcode::Mul,
-            int(2, (8, 9)),
-            (0, 9)
+            int(2),
+            6
         ))
     );
 }
@@ -75,23 +66,13 @@ fn adjacent_precedence_tiers_bind_in_both_operand_positions() {
         let input = format!("1 {lo} 2 {hi} 3");
         assert_eq!(
             parse(&input),
-            Ok(op(
-                int(1, (0, 1)),
-                low,
-                op(int(2, (4, 5)), high, int(3, (8, 9)), (4, 9)),
-                (0, 9)
-            )),
+            Ok(op(int(1), low, op(int(2), high, int(3), 6), 2)),
             "{input}"
         );
         let input = format!("1 {hi} 2 {lo} 3");
         assert_eq!(
             parse(&input),
-            Ok(op(
-                op(int(1, (0, 1)), high, int(2, (4, 5)), (0, 5)),
-                low,
-                int(3, (8, 9)),
-                (0, 9)
-            )),
+            Ok(op(op(int(1), high, int(2), 2), low, int(3), 6)),
             "{input}"
         );
     }
@@ -99,36 +80,17 @@ fn adjacent_precedence_tiers_bind_in_both_operand_positions() {
 
 #[test]
 fn and_or_are_rewritten_into_if() {
-    assert_eq!(
-        parse("1 & 2"),
-        Ok(and(int(1, (0, 1)), int(2, (4, 5)), (2, 3), (0, 5)))
-    );
-    assert_eq!(
-        parse("1 | 2"),
-        Ok(or(int(1, (0, 1)), int(2, (4, 5)), (2, 3), (0, 5)))
-    );
+    assert_eq!(parse("1 & 2"), Ok(and(int(1), int(2), 2)));
+    assert_eq!(parse("1 | 2"), Ok(or(int(1), int(2), 2)));
 }
 
 #[test]
 fn and_or_associate_to_the_left() {
     assert_eq!(
         parse("8 & 4 & 2"),
-        Ok(and(
-            and(int(8, (0, 1)), int(4, (4, 5)), (2, 3), (0, 5)),
-            int(2, (8, 9)),
-            (6, 7),
-            (0, 9)
-        ))
+        Ok(and(and(int(8), int(4), 2), int(2), 6))
     );
-    assert_eq!(
-        parse("8 | 4 | 2"),
-        Ok(or(
-            or(int(8, (0, 1)), int(4, (4, 5)), (2, 3), (0, 5)),
-            int(2, (8, 9)),
-            (6, 7),
-            (0, 9)
-        ))
-    );
+    assert_eq!(parse("8 | 4 | 2"), Ok(or(or(int(8), int(4), 2), int(2), 6)));
 }
 
 #[test]
@@ -136,39 +98,19 @@ fn and_binds_below_comparison_and_or_below_and() {
     let lt = |a, b, pos| op(a, Opcode::Lt, b, pos);
     assert_eq!(
         parse("1 & 2 < 3"),
-        Ok(and(
-            int(1, (0, 1)),
-            lt(int(2, (4, 5)), int(3, (8, 9)), (4, 9)),
-            (2, 3),
-            (0, 9)
-        ))
+        Ok(and(int(1), lt(int(2), int(3), 6), 2))
     );
     assert_eq!(
         parse("1 < 2 & 3"),
-        Ok(and(
-            lt(int(1, (0, 1)), int(2, (4, 5)), (0, 5)),
-            int(3, (8, 9)),
-            (6, 7),
-            (0, 9)
-        ))
+        Ok(and(lt(int(1), int(2), 2), int(3), 6))
     );
     assert_eq!(
         parse("1 | 2 & 3"),
-        Ok(or(
-            int(1, (0, 1)),
-            and(int(2, (4, 5)), int(3, (8, 9)), (6, 7), (4, 9)),
-            (2, 3),
-            (0, 9)
-        ))
+        Ok(or(int(1), and(int(2), int(3), 6), 2))
     );
     assert_eq!(
         parse("1 & 2 | 3"),
-        Ok(or(
-            and(int(1, (0, 1)), int(2, (4, 5)), (2, 3), (0, 5)),
-            int(3, (8, 9)),
-            (6, 7),
-            (0, 9)
-        ))
+        Ok(or(and(int(1), int(2), 2), int(3), 6))
     );
 }
 
@@ -177,20 +119,15 @@ fn parentheses_override_precedence() {
     assert_eq!(
         parse("(1 + 2) * 3"),
         Ok(op(
-            op(int(1, (1, 2)), Opcode::Add, int(2, (5, 6)), (1, 6)),
+            op(int(1), Opcode::Add, int(2), 3),
             Opcode::Mul,
-            int(3, (10, 11)),
-            (0, 11)
+            int(3),
+            8
         ))
     );
     assert_eq!(
         parse("1 < (2 < 3)"),
-        Ok(op(
-            int(1, (0, 1)),
-            Opcode::Lt,
-            op(int(2, (5, 6)), Opcode::Lt, int(3, (9, 10)), (5, 10)),
-            (0, 11)
-        ))
+        Ok(op(int(1), Opcode::Lt, op(int(2), Opcode::Lt, int(3), 7), 2))
     );
 }
 

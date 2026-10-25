@@ -1,50 +1,39 @@
 //! `while` and `for` loops: their parts, how far a body reaches, and how an
 //! open or closed body settles a dangling `else`.
 mod common;
-use common::{assign, call, expr, if_expr, int, name, op, parse, read};
-use tiger_ast::ast::{Expr, ExprAnnotated, Opcode, Pos};
+use common::{assign, call, if_expr, int, name, op, parse, read, seq};
+use tiger_ast::ast::{Expr, Opcode, Pos};
 
-fn while_loop(
-    test: ExprAnnotated,
-    body: ExprAnnotated,
-    pos: Pos,
-) -> ExprAnnotated {
-    expr(
-        Expr::While {
-            test: Box::new(test),
-            body: Box::new(body),
-        },
+fn while_loop(test: Expr, body: Expr, pos: Pos) -> Expr {
+    Expr::While {
+        test: Box::new(test),
+        body: Box::new(body),
         pos,
-    )
+    }
 }
 
 fn for_loop(
     iter_id: &str,
-    iter_init: ExprAnnotated,
-    iter_end: ExprAnnotated,
-    body: ExprAnnotated,
+    iter_init: Expr,
+    iter_end: Expr,
+    body: Expr,
     pos: Pos,
-) -> ExprAnnotated {
-    expr(
-        Expr::For {
-            iter_id: iter_id.into(),
-            iter_init: Box::new(iter_init),
-            iter_end: Box::new(iter_end),
-            body: Box::new(body),
-        },
+) -> Expr {
+    Expr::For {
+        iter_id: iter_id.into(),
+        escape: true,
+        iter_init: Box::new(iter_init),
+        iter_end: Box::new(iter_end),
+        body: Box::new(body),
         pos,
-    )
+    }
 }
 
 #[test]
 fn while_loop_has_a_test_and_a_body() {
     assert_eq!(
         parse("while x do y"),
-        Ok(while_loop(
-            read(name("x", (6, 7))),
-            read(name("y", (11, 12))),
-            (0, 12)
-        ))
+        Ok(while_loop(read(name("x", 6)), read(name("y", 11)), 0))
     );
 }
 
@@ -54,12 +43,22 @@ fn for_loop_has_an_index_bounds_and_a_body() {
         parse("for i := 0 to 10 do f(i)"),
         Ok(for_loop(
             "i",
-            int(0, (9, 10)),
-            int(10, (14, 16)),
-            call("f", vec![read(name("i", (22, 23)))], (20, 24)),
-            (0, 24)
+            int(0),
+            int(10),
+            call("f", vec![read(name("i", 22))], 20),
+            0
         ))
     );
+}
+
+#[test]
+fn for_index_starts_out_escaping() {
+    // Only escape analysis can tell whether a nested function uses the index,
+    // so until it runs the index is taken to escape.
+    assert!(matches!(
+        parse("for i := 0 to 1 do ()"),
+        Ok(Expr::For { escape: true, .. })
+    ));
 }
 
 #[test]
@@ -67,43 +66,28 @@ fn loop_tests_and_bounds_accept_binary_expressions() {
     assert_eq!(
         parse("while i < 10 do i := i + 1"),
         Ok(while_loop(
-            op(
-                read(name("i", (6, 7))),
-                Opcode::Lt,
-                int(10, (10, 12)),
-                (6, 12)
-            ),
+            op(read(name("i", 6)), Opcode::Lt, int(10), 8),
             assign(
-                name("i", (16, 17)),
-                op(
-                    read(name("i", (21, 22))),
-                    Opcode::Add,
-                    int(1, (25, 26)),
-                    (21, 26)
-                ),
-                (16, 26)
+                name("i", 16),
+                op(read(name("i", 21)), Opcode::Add, int(1), 23),
+                18
             ),
-            (0, 26)
+            0
         ))
     );
     assert_eq!(
         parse("for i := a + 1 to f(n) * 2 do ()"),
         Ok(for_loop(
             "i",
+            op(read(name("a", 9)), Opcode::Add, int(1), 11),
             op(
-                read(name("a", (9, 10))),
-                Opcode::Add,
-                int(1, (13, 14)),
-                (9, 14)
-            ),
-            op(
-                call("f", vec![read(name("n", (20, 21)))], (18, 22)),
+                call("f", vec![read(name("n", 20))], 18),
                 Opcode::Mul,
-                int(2, (25, 26)),
-                (18, 26)
+                int(2),
+                23
             ),
-            expr(Expr::Seq(vec![]), (30, 32)),
-            (0, 32)
+            seq(vec![]),
+            0
         ))
     );
 }
@@ -115,31 +99,21 @@ fn loop_body_extends_as_far_as_possible() {
     assert_eq!(
         parse("while a do b + 1"),
         Ok(while_loop(
-            read(name("a", (6, 7))),
-            op(
-                read(name("b", (11, 12))),
-                Opcode::Add,
-                int(1, (15, 16)),
-                (11, 16)
-            ),
-            (0, 16)
+            read(name("a", 6)),
+            op(read(name("b", 11)), Opcode::Add, int(1), 13),
+            0
         ))
     );
     assert_eq!(
         parse("while a do x := x + 1"),
         Ok(while_loop(
-            read(name("a", (6, 7))),
+            read(name("a", 6)),
             assign(
-                name("x", (11, 12)),
-                op(
-                    read(name("x", (16, 17))),
-                    Opcode::Add,
-                    int(1, (20, 21)),
-                    (16, 21)
-                ),
-                (11, 21)
+                name("x", 11),
+                op(read(name("x", 16)), Opcode::Add, int(1), 18),
+                13
             ),
-            (0, 21)
+            0
         ))
     );
 }
@@ -150,20 +124,16 @@ fn nested_for_loops_keep_their_own_indices() {
         parse("for i := 0 to n do for j := i to n do f(i, j)"),
         Ok(for_loop(
             "i",
-            int(0, (9, 10)),
-            read(name("n", (14, 15))),
+            int(0),
+            read(name("n", 14)),
             for_loop(
                 "j",
-                read(name("i", (28, 29))),
-                read(name("n", (33, 34))),
-                call(
-                    "f",
-                    vec![read(name("i", (40, 41))), read(name("j", (43, 44)))],
-                    (38, 45)
-                ),
-                (19, 45)
+                read(name("i", 28)),
+                read(name("n", 33)),
+                call("f", vec![read(name("i", 40)), read(name("j", 43))], 38),
+                19
             ),
-            (0, 45)
+            0
         ))
     );
 }
@@ -174,30 +144,15 @@ fn break_is_an_ordinary_expression_in_or_out_of_a_loop() {
     // not by the grammar.
     assert_eq!(
         parse("while 1 do break"),
-        Ok(while_loop(
-            int(1, (6, 7)),
-            expr(Expr::Break, (11, 16)),
-            (0, 16)
-        ))
+        Ok(while_loop(int(1), Expr::Break(11), 0))
     );
     assert_eq!(
         parse("for i := 0 to 1 do break"),
-        Ok(for_loop(
-            "i",
-            int(0, (9, 10)),
-            int(1, (14, 15)),
-            expr(Expr::Break, (19, 24)),
-            (0, 24)
-        ))
+        Ok(for_loop("i", int(0), int(1), Expr::Break(19), 0))
     );
     assert_eq!(
         parse("if a then break"),
-        Ok(if_expr(
-            read(name("a", (3, 4))),
-            expr(Expr::Break, (10, 15)),
-            None,
-            (0, 15)
-        ))
+        Ok(if_expr(read(name("a", 3)), Expr::Break(10), None, 0))
     );
 }
 
@@ -206,15 +161,9 @@ fn loop_body_can_be_a_sequence_ending_in_break() {
     assert_eq!(
         parse("while 1 do (f(); break)"),
         Ok(while_loop(
-            int(1, (6, 7)),
-            expr(
-                Expr::Seq(vec![
-                    call("f", vec![], (12, 15)),
-                    expr(Expr::Break, (17, 22)),
-                ]),
-                (11, 23)
-            ),
-            (0, 23)
+            int(1),
+            seq(vec![(call("f", vec![], 12), 12), (Expr::Break(17), 17)]),
+            0
         ))
     );
 }
@@ -224,29 +173,19 @@ fn else_after_a_closed_loop_body_belongs_to_the_outer_if() {
     assert_eq!(
         parse("if a then while b do c else d"),
         Ok(if_expr(
-            read(name("a", (3, 4))),
-            while_loop(
-                read(name("b", (16, 17))),
-                read(name("c", (21, 22))),
-                (10, 22)
-            ),
-            Some(read(name("d", (28, 29)))),
-            (0, 29)
+            read(name("a", 3)),
+            while_loop(read(name("b", 16)), read(name("c", 21)), 10),
+            Some(read(name("d", 28))),
+            0
         ))
     );
     assert_eq!(
         parse("if a then for i := 0 to 1 do b else c"),
         Ok(if_expr(
-            read(name("a", (3, 4))),
-            for_loop(
-                "i",
-                int(0, (19, 20)),
-                int(1, (24, 25)),
-                read(name("b", (29, 30))),
-                (10, 30)
-            ),
-            Some(read(name("c", (36, 37)))),
-            (0, 37)
+            read(name("a", 3)),
+            for_loop("i", int(0), int(1), read(name("b", 29)), 10),
+            Some(read(name("c", 36))),
+            0
         ))
     );
 }
@@ -256,19 +195,19 @@ fn else_inside_a_loop_body_belongs_to_the_nearest_if() {
     assert_eq!(
         parse("if a then while b do if c then d else e"),
         Ok(if_expr(
-            read(name("a", (3, 4))),
+            read(name("a", 3)),
             while_loop(
-                read(name("b", (16, 17))),
+                read(name("b", 16)),
                 if_expr(
-                    read(name("c", (24, 25))),
-                    read(name("d", (31, 32))),
-                    Some(read(name("e", (38, 39)))),
-                    (21, 39)
+                    read(name("c", 24)),
+                    read(name("d", 31)),
+                    Some(read(name("e", 38))),
+                    21
                 ),
-                (10, 39)
+                10
             ),
             None,
-            (0, 39)
+            0
         ))
     );
 }
@@ -279,15 +218,10 @@ fn loop_body_can_be_an_if_without_else() {
         parse("for i := 0 to 1 do if a then b"),
         Ok(for_loop(
             "i",
-            int(0, (9, 10)),
-            int(1, (14, 15)),
-            if_expr(
-                read(name("a", (22, 23))),
-                read(name("b", (29, 30))),
-                None,
-                (19, 30)
-            ),
-            (0, 30)
+            int(0),
+            int(1),
+            if_expr(read(name("a", 22)), read(name("b", 29)), None, 19),
+            0
         ))
     );
 }
@@ -296,30 +230,17 @@ fn loop_body_can_be_an_if_without_else() {
 fn loops_can_be_sequence_elements_and_call_arguments() {
     assert_eq!(
         parse("(while a do b; c)"),
-        Ok(expr(
-            Expr::Seq(vec![
-                while_loop(
-                    read(name("a", (7, 8))),
-                    read(name("b", (12, 13))),
-                    (1, 13)
-                ),
-                read(name("c", (15, 16))),
-            ]),
-            (0, 17)
-        ))
+        Ok(seq(vec![
+            (while_loop(read(name("a", 7)), read(name("b", 12)), 1), 1),
+            (read(name("c", 15)), 15),
+        ]))
     );
     assert_eq!(
         parse("f(for i := 0 to 1 do ())"),
         Ok(call(
             "f",
-            vec![for_loop(
-                "i",
-                int(0, (11, 12)),
-                int(1, (16, 17)),
-                expr(Expr::Seq(vec![]), (21, 23)),
-                (2, 23)
-            )],
-            (0, 24)
+            vec![for_loop("i", int(0), int(1), seq(vec![]), 2)],
+            0
         ))
     );
 }
@@ -330,31 +251,23 @@ fn loop_can_be_an_assignment_value() {
     assert_eq!(
         parse("x := while a do b"),
         Ok(assign(
-            name("x", (0, 1)),
-            while_loop(
-                read(name("a", (11, 12))),
-                read(name("b", (16, 17))),
-                (5, 17)
-            ),
-            (0, 17)
+            name("x", 0),
+            while_loop(read(name("a", 11)), read(name("b", 16)), 5),
+            2
         ))
     );
 }
 
 #[test]
-fn comments_between_loop_tokens_preserve_source_spans() {
+fn comments_between_loop_tokens_preserve_source_positions() {
     assert_eq!(
         parse("while/*c*/x/*c*/do/*c*/y "),
-        Ok(while_loop(
-            read(name("x", (10, 11))),
-            read(name("y", (23, 24))),
-            (0, 24)
-        ))
+        Ok(while_loop(read(name("x", 10)), read(name("y", 23)), 0))
     );
 }
 
 #[test]
-fn malformed_loops_and_unparenthesized_loop_operands_are_rejected() {
+fn malformed_loops_are_rejected() {
     for input in [
         "while",
         "while a",
@@ -379,9 +292,6 @@ fn malformed_loops_and_unparenthesized_loop_operands_are_rejected() {
         "for 1 := 0 to 1 do x",
         "for a.b := 0 to 1 do x",
         "for a[0] := 0 to 1 do x",
-        "1 + while a do b",
-        "-while a do b",
-        "1 + for i := 0 to 1 do x",
     ] {
         assert!(parse(input).is_err(), "{input:?}");
     }

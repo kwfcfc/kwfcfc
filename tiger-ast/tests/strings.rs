@@ -9,16 +9,12 @@ use tiger_ast::lexer::LexicalError;
 use tiger_ast::string_escapes::EscapeErrorKind;
 
 mod common;
-use common::{expr, parse};
+use common::parse;
 
 fn string(input: &str, bytes: &[u8]) {
-    // The token span includes the quotes, but excludes surrounding comments.
+    // A string is placed on its opening quote, past any comment before it.
     let start = input.find('"').unwrap();
-    let end = input.rfind('"').unwrap() + 1;
-    assert_eq!(
-        parse(input),
-        Ok(expr(Expr::Str(bytes.to_vec()), (start, end)))
-    );
+    assert_eq!(parse(input), Ok(Expr::Str(bytes.to_vec(), start)));
 }
 
 #[test]
@@ -31,10 +27,10 @@ fn comments_are_invisible_to_the_grammar() {
     ] {
         string(input, b"x");
     }
-    // Quotes inside comments do not belong to the string's span.
+    // A quote inside a comment is not where the string starts.
     assert_eq!(
         parse(r#"/*"not a string"*/ "x""#),
-        Ok(expr(Expr::Str(b"x".to_vec()), (19, 22)))
+        Ok(Expr::Str(b"x".to_vec(), 19))
     );
 }
 

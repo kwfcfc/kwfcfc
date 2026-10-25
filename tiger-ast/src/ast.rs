@@ -1,11 +1,9 @@
+/// A point in the source: a byte offset counted from 0, not a line and column
+/// and not a span. An infix operation, `:=` included, is placed on its
+/// operator; anything else on where it starts, which is its keyword, its
+/// leading name, or the first name of an lvalue.
+pub type Pos = usize;
 pub type Symbol = String;
-pub type Pos = (usize, usize);
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExprAnnotated {
-    pub node: Expr,
-    pub pos: Pos,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expr {
@@ -14,49 +12,69 @@ pub enum Expr {
     /// A string is a sequence of bytes: Tiger's `ord`, `chr` and `getchar`
     /// work a byte at a time, and no encoding is assumed of either the source
     /// or the value.
-    Str(Vec<u8>),
+    Str(Vec<u8>, Pos),
     Call {
         function: Symbol,
-        args: Vec<ExprAnnotated>,
+        args: Vec<Expr>,
+        pos: Pos,
     },
-    Var(Box<VarAnnotated>),
+    Var(Var),
     Assign {
-        var: Box<VarAnnotated>,
-        value: Box<ExprAnnotated>,
+        var: Var,
+        value: Box<Expr>,
+        pos: Pos,
     },
     Record {
         type_id: Symbol,
         fields: Vec<Entry>,
+        pos: Pos,
     },
-    Seq(Vec<ExprAnnotated>),
+    /// Each expression comes with where it starts in the source, which need
+    /// not be its own position: in `(a + b; (c))` the `Op` is placed on `+`
+    /// but its item starts at `a`, and `c` is placed on `c` but its item
+    /// starts at the inner `(`.
+    Seq(Vec<(Expr, Pos)>),
     Array {
         type_id: Symbol,
-        size: Box<ExprAnnotated>,
-        init: Box<ExprAnnotated>,
+        size: Box<Expr>,
+        init: Box<Expr>,
+        pos: Pos,
     },
-    /// Also the target of the parser's rewrites: `-e` is `0 - e`.
-    Op(Box<ExprAnnotated>, Opcode, Box<ExprAnnotated>),
+    /// Also the target of the parser's rewrites: `-e` is `0 - e`, placed on
+    /// the minus sign.
+    Op {
+        left: Box<Expr>,
+        oper: Opcode,
+        right: Box<Expr>,
+        pos: Pos,
+    },
     /// Also the target of the parser's rewrites: `a & b` is
-    /// `if a then b else 0`, and `a | b` is `if a then 1 else b`.
+    /// `if a then b else 0`, and `a | b` is `if a then 1 else b`, placed on
+    /// the operator.
     If {
-        test: Box<ExprAnnotated>,
-        then_clause: Box<ExprAnnotated>,
-        else_clause: Option<Box<ExprAnnotated>>,
+        test: Box<Expr>,
+        then_clause: Box<Expr>,
+        else_clause: Option<Box<Expr>>,
+        pos: Pos,
     },
     While {
-        test: Box<ExprAnnotated>,
-        body: Box<ExprAnnotated>,
+        test: Box<Expr>,
+        body: Box<Expr>,
+        pos: Pos,
     },
     For {
         iter_id: Symbol,
-        iter_init: Box<ExprAnnotated>,
-        iter_end: Box<ExprAnnotated>,
-        body: Box<ExprAnnotated>,
+        escape: bool,
+        iter_init: Box<Expr>,
+        iter_end: Box<Expr>,
+        body: Box<Expr>,
+        pos: Pos,
     },
-    Break,
+    Break(Pos),
     Let {
         decs: Vec<Declaration>,
-        body: Vec<ExprAnnotated>,
+        body: Box<Expr>,
+        pos: Pos,
     },
 }
 
@@ -74,36 +92,49 @@ pub enum Opcode {
     Le,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VarAnnotated {
-    pub node: Var,
-    pub pos: Pos,
-}
-
+/// An lvalue. Every layer is placed on the first name of the whole lvalue, so
+/// in `a.b[i]` the subscript, the field and `a` all start at `a`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Var {
-    Name(Symbol),
-    Ref(Box<VarAnnotated>, Symbol),
-    Subscript(Box<VarAnnotated>, Box<ExprAnnotated>),
+    Simple(Symbol, Pos),
+    Field(Box<Var>, Symbol, Pos),
+    Subscript(Box<Var>, Box<Expr>, Pos),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ty {
-    ID(Symbol),
-    Record(Vec<NameTypePair>),
-    Array(Symbol),
+    Name(Symbol, Pos),
+    Record(Vec<Field>),
+    /// Placed on the `array` keyword, not on the element type.
+    Array(Symbol, Pos),
 }
 
+/// A function parameter or a field of a record type.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NameTypePair {
+pub struct Field {
     pub name: Symbol,
+    pub escape: bool,
     pub type_id: Symbol,
+    pub pos: Pos,
 }
 
+/// A field initializer of a record expression, placed on the field name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub id: Symbol,
-    pub value: ExprAnnotated,
+    pub value: Expr,
+    pub pos: Pos,
+}
+
+/// The expression a parenthesized sequence or a `let` body stands for: a
+/// single expression is itself, and none or several make a `Seq`. Nested
+/// sequences are kept as they are.
+pub fn make_seq(mut items: Vec<(Expr, Pos)>) -> Expr {
+    if items.len() == 1 {
+        items.pop().unwrap().0
+    } else {
+        Expr::Seq(items)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,25 +169,36 @@ pub fn group_declarations(decs: Vec<Declaration>) -> Vec<Declaration> {
     groups
 }
 
+// Every `escape` starts out `true`, as if each variable were used from a
+// nested function and so had to live in memory; escape analysis is what
+// clears it.
+
+/// Placed on the `var` keyword; the type, if given, on its name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VarDec {
     pub name: Symbol,
-    pub type_id: Option<Symbol>,
-    pub init: ExprAnnotated,
+    pub escape: bool,
+    pub type_id: Option<(Symbol, Pos)>,
+    pub init: Expr,
+    pub pos: Pos,
 }
 
+/// Placed on the `function` keyword; the result type, if given, on its name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FuncDec {
     pub name: Symbol,
-    pub params: Vec<NameTypePair>,
-    pub return_type: Option<Symbol>,
-    pub body: ExprAnnotated,
+    pub params: Vec<Field>,
+    pub return_type: Option<(Symbol, Pos)>,
+    pub body: Expr,
+    pub pos: Pos,
 }
 
+/// Placed on the `type` keyword.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeDec {
     pub id: Symbol,
     pub value: Ty,
+    pub pos: Pos,
 }
 
 #[cfg(test)]
@@ -166,11 +208,10 @@ mod tests {
     fn var(name: &str) -> Declaration {
         Declaration::Var(VarDec {
             name: name.into(),
+            escape: true,
             type_id: None,
-            init: ExprAnnotated {
-                node: Expr::Nil,
-                pos: (0, 0),
-            },
+            init: Expr::Nil,
+            pos: 0,
         })
     }
 
@@ -179,17 +220,16 @@ mod tests {
             name: name.into(),
             params: vec![],
             return_type: None,
-            body: ExprAnnotated {
-                node: Expr::Nil,
-                pos: (0, 0),
-            },
+            body: Expr::Nil,
+            pos: 0,
         }
     }
 
     fn ty(id: &str) -> TypeDec {
         TypeDec {
             id: id.into(),
-            value: Ty::ID("int".into()),
+            value: Ty::Name("int".into(), 0),
+            pos: 0,
         }
     }
 
@@ -205,6 +245,22 @@ mod tests {
         ids.iter()
             .map(|id| Declaration::Type(vec![ty(id)]))
             .collect()
+    }
+
+    #[test]
+    fn no_items_make_an_empty_sequence() {
+        assert_eq!(make_seq(vec![]), Expr::Seq(vec![]));
+    }
+
+    #[test]
+    fn one_item_is_the_expression_itself() {
+        assert_eq!(make_seq(vec![(Expr::Break(3), 2)]), Expr::Break(3));
+    }
+
+    #[test]
+    fn several_items_keep_their_order_and_positions() {
+        let items = vec![(Expr::Int(1), 1), (Expr::Seq(vec![]), 4)];
+        assert_eq!(make_seq(items.clone()), Expr::Seq(items));
     }
 
     #[test]

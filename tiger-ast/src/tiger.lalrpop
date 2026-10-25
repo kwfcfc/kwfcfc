@@ -1,6 +1,6 @@
 use crate::ast::{
-    group_declarations, Declaration, Entry, Expr, ExprAnnotated, FuncDec,
-    NameTypePair, Opcode, Ty, TypeDec, Var, VarDec, VarAnnotated,
+    group_declarations, make_seq, Declaration, Entry, Expr, Field, FuncDec,
+    Opcode, Pos, Symbol, Ty, TypeDec, Var, VarDec,
 };
 use crate::lexer::LexicalError;
 use crate::token::Token;
@@ -95,18 +95,18 @@ Semi<T>: Vec<T> = {
     },
 };
 
-// useful macro to wrap around left and right position to the expr type
-Located<K>: ExprAnnotated = <l:@L> <node:K> <r:@R> =>
-    ExprAnnotated { node, pos: (l, r) };
-
-// useful tier to rank precedence of arithmetic operations
-Tier<Op,NextTier>: ExprAnnotated = {
-    <l:@L> <a:Tier<Op,NextTier>> <o:Op> <b:NextTier> <r:@R> =>
-          ExprAnnotated {
-              node: Expr::Op(Box::new(a), o, Box::new(b)),
-              pos: (l, r),
-          },
-    NextTier
+// One operator tier, placed on its operator. The caller chooses the left
+// and right operands: recurse through Left for left associativity, or use
+// different tiers for comparisons and operands ending in a trailing construct.
+Tier<Op,Left,Right>: Expr = {
+    <a:Left> <pos:@L> <o:Op> <b:Right> =>
+        Expr::Op {
+            left: Box::new(a),
+            oper: o,
+            right: Box::new(b),
+            pos,
+        },
+    Right,
 };
 
 MulOp: Opcode = {
@@ -114,8 +114,8 @@ MulOp: Opcode = {
     "/" => Opcode::Div,
 };
 
-// Additive operators, the loosest-binding tier so far. `Tier` recurses on its
-// left, so `a - b + c` is `(a - b) + c`.
+// Additive operators. AddExp recurses on its left, so `a - b + c` is
+// `(a - b) + c`.
 AddOp: Opcode = {
     "+" => Opcode::Add,
     "-" => Opcode::Sub,
@@ -130,105 +130,97 @@ CompareOp: Opcode = {
     "<=" =>  Opcode::Le,
 };
 
-MulExp = Tier<MulOp, Term>;
-AddExp = Tier<AddOp, MulExp>;
-CompareExp: ExprAnnotated = {
-    <l:@L> <a:AddExp> <o:CompareOp> <b:AddExp> <r:@R> =>
-        ExprAnnotated {
-            node: Expr::Op(Box::new(a), o, Box::new(b)),
-            pos: (l, r),
-        },
-    AddExp,
-};
+MulExp = Tier<MulOp, MulExp, Term>;
+AddExp = Tier<AddOp, AddExp, MulExp>;
+CompareExp = Tier<CompareOp, AddExp, AddExp>;
 
 // `&` and `|` have no opcode: they short-circuit, so they are rewritten into
 // the `if` they abbreviate (Tiger manual, A.3). `a & b` is `if a then b else
-// 0` and `a | b` is `if a then 1 else b`; the constant is placed on the
-// operator, the only source text it stands for.
-AndExp: ExprAnnotated = {
-    <l:@L> <a:AndExp> <ol:@L> "&" <or:@R> <b:CompareExp> <r:@R> =>
-        ExprAnnotated {
-            node: Expr::If {
-                test: Box::new(a),
-                then_clause: Box::new(b),
-                else_clause: Some(Box::new(ExprAnnotated {
-                    node: Expr::Int(0),
-                    pos: (ol, or),
-                })),
-            },
-            pos: (l, r),
+// 0` and `a | b` is `if a then 1 else b`. The `if` is placed on the operator,
+// the only source text it stands for, and the constant has no position.
+AndTier<Left,Right>: Expr = {
+    <a:Left> <pos:@L> "&" <b:Right> =>
+        Expr::If {
+            test: Box::new(a),
+            then_clause: Box::new(b),
+            else_clause: Some(Box::new(Expr::Int(0))),
+            pos,
         },
-    CompareExp,
+    Right,
 };
 
-// the lowest level of Op expression
-OrExp: ExprAnnotated = {
-    <l:@L> <a:OrExp> <ol:@L> "|" <or:@R> <b:AndExp> <r:@R> =>
-        ExprAnnotated {
-            node: Expr::If {
-                test: Box::new(a),
-                then_clause: Box::new(ExprAnnotated {
-                    node: Expr::Int(1),
-                    pos: (ol, or),
-                }),
-                else_clause: Some(Box::new(b)),
-            },
-            pos: (l, r),
+OrTier<Left,Right>: Expr = {
+    <a:Left> <pos:@L> "|" <b:Right> =>
+        Expr::If {
+            test: Box::new(a),
+            then_clause: Box::new(Expr::Int(1)),
+            else_clause: Some(Box::new(b)),
+            pos,
         },
-    AndExp,
+    Right,
 };
 
-// a simple array to pack the name, expresion and l and right of name
-SimpleArray: (usize, &'input str, usize, ExprAnnotated) = {
-    <l:@L> <name:"id"> <r:@R> "[" <e:Exp> "]"=> (l, name, r, e),
+AndExp = AndTier<AndExp, CompareExp>;
+OrExp = OrTier<OrExp, AndExp>;
+
+// a simple array to pack the start of the name, the name and the expression
+SimpleArray: (Pos, &'input str, Expr) = {
+    <pos:@L> <name:"id"> "[" <e:Exp> "]" => (pos, name, e),
 };
 
-TyIDPair: NameTypePair = {
-    <name:"id"> ":" <type_id:"id"> => NameTypePair {
+TyField: Field = {
+    <pos:@L> <name:"id"> ":" <type_id:"id"> => Field {
         name: name.to_owned(),
+        escape: true,
         type_id: type_id.to_owned(),
+        pos,
     },
 };
 
-TyFields: Vec<NameTypePair> = {
-    <v:Comma<TyIDPair>> => v,
+TyFields: Vec<Field> = {
+    <v:Comma<TyField>> => v,
 };
 
 TyExp: Ty = {
-    <name:"id"> => Ty::ID(name.to_owned()),
+    <pos:@L> <name:"id"> => Ty::Name(name.to_owned(), pos),
     "{" <fields:TyFields> "}" => Ty::Record(fields),
-    "array" "of" <arr:"id"> => Ty::Array(arr.to_owned()),
+    <pos:@L> "array" "of" <arr:"id"> => Ty::Array(arr.to_owned(), pos),
 };
 
 TyDeclaration: TypeDec = {
-    "type" <tyname:"id"> "=" <tyexp:TyExp> =>
+    <pos:@L> "type" <tyname:"id"> "=" <tyexp:TyExp> =>
         TypeDec {
             id: tyname.to_owned(),
             value: tyexp,
+            pos,
         },
 };
 
-VarTypeNote: &'input str = {
-    ":" <name:"id"> => name
+// a type annotation, placed on the type name rather than the colon
+VarTypeNote: (Symbol, Pos) = {
+    ":" <pos:@L> <name:"id"> => (name.to_owned(), pos)
 };
 
 VarDeclaration: VarDec = {
-    "var" <name:"id"> <ty:VarTypeNote?> ":=" <e:Exp> =>
+    <pos:@L> "var" <name:"id"> <ty:VarTypeNote?> ":=" <e:Exp> =>
         VarDec {
             name: name.to_owned(),
-            type_id: ty.map(ToOwned::to_owned),
+            escape: true,
+            type_id: ty,
             init: e,
+            pos,
         },
 };
 
 FuncDeclaration: FuncDec = {
-    "function" <name:"id"> "(" <params:TyFields> ")"
+    <pos:@L> "function" <name:"id"> "(" <params:TyFields> ")"
     <ty:VarTypeNote?> "=" <e:Exp> =>
     FuncDec {
         name: name.to_owned(),
         params: params,
-        return_type: ty.map(ToOwned::to_owned),
+        return_type: ty,
         body: e,
+        pos,
     },
 };
 
@@ -243,185 +235,201 @@ Declaration: Declaration = {
     <t:TyDeclaration> => Declaration::Type(vec![t]),
 };
 
-Let: ExprAnnotated = {
-    <l:@L>
-    "let" <decs:Declaration*> "in" <exps:Semi<Exp>> "end"
-    <r:@R> => ExprAnnotated {
-        node: Expr::Let {
+Let: Expr = {
+    <pos:@L> "let" <decs:Declaration*> "in" <body:SeqExp> "end" =>
+        Expr::Let {
             decs: group_declarations(decs),
-            body: exps
+            body: Box::new(body),
+            pos,
         },
-        pos: (l, r),
-    },
+};
+
+// One expression of a sequence, with where it starts. That start is taken
+// here because it need not be the expression's own position: `a + b` is
+// placed on the `+`, and `(c)` loses its parentheses to become `c`.
+SeqItem: (Expr, Pos) = {
+    <pos:@L> <e:Exp> => (e, pos),
+};
+
+// The inside of parentheses or of a `let` body: zero or more expressions
+// separated by semicolons, as `make_seq` turns them into one.
+SeqExp: Expr = {
+    <items:Semi<SeqItem>> => make_seq(items),
 };
 
 // `if` brings the dangling `else`: in `if a then if b then c else d` the
-// `else` belongs to the nearest `if`. LALRPOP has no yacc-style precedence to
-// settle this, so expressions are split in two. A closed expression has an
-// `else` for every `then` in it; an open one has some `then` whose `else` is
-// still missing. Only a closed expression may stand before an `else`, so an
-// `else` can never be claimed by an outer `if` over an inner one.
+// `else` belongs to the nearest `if`. Only a closed expression may stand
+// before an `else`. An open expression has an unmatched `if` that can still
+// claim it; parentheses and `let ... end` close off that possibility.
 //
-// The split only matters for constructs that end with an expression, since
-// that expression may be open: `:=`, `while`, `for`, `of` and `if`-`else`. A
+// These constructs end with an expression, which may be open:
+// `:=`, `while`, `for`, `of` and `if`-`else`. A
 // `Trailer` is such a construct up to its final expression, returned as the
 // function that completes it; the construct is then open or closed exactly
 // when that final expression is, so each needs one rule here, not two.
-Trailer: Box<dyn FnOnce(Box<ExprAnnotated>) -> Expr> = {
-    <var:Var> ":=" =>
-        Box::new(move |value| Expr::Assign { var: Box::new(var), value }),
-    "while" <test:Exp> "do" =>
-        Box::new(move |body| Expr::While { test: Box::new(test), body }),
-    "for" <id:"id"> ":=" <init:Exp> "to" <end:Exp> "do" => {
+Trailer: Box<dyn FnOnce(Box<Expr>) -> Expr> = {
+    <var:Var> <pos:@L> ":=" =>
+        Box::new(move |value| Expr::Assign { var, value, pos }),
+    <pos:@L> "while" <test:Exp> "do" =>
+        Box::new(move |body| Expr::While { test: Box::new(test), body, pos }),
+    <pos:@L> "for" <id:"id"> ":=" <init:Exp> "to" <end:Exp> "do" => {
         let iter_id = id.to_owned();
         Box::new(move |body| Expr::For {
             iter_id,
+            escape: true,
             iter_init: Box::new(init),
             iter_end: Box::new(end),
             body,
+            pos,
         })
     },
-    <(_l, name, _r, size):SimpleArray> "of" => {
+    <(pos, name, size):SimpleArray> "of" => {
         let type_id = name.to_owned();
         Box::new(move |init| Expr::Array {
             type_id,
             size: Box::new(size),
             init,
+            pos,
         })
     },
-    "if" <test:Exp> "then" <then_clause:ClosedExp> "else" =>
+    <pos:@L> "if" <test:Exp> "then" <then_clause:ClosedExp> "else" =>
         Box::new(move |else_clause| Expr::If {
             test: Box::new(test),
             then_clause: Box::new(then_clause),
             else_clause: Some(else_clause),
+            pos,
         }),
 };
 
-ClosedExp: ExprAnnotated = {
-    <l:@L> <t:Trailer> <e:ClosedExp> <r:@R> =>
-        ExprAnnotated { node: t(Box::new(e)), pos: (l, r) },
-    OrExp,
-    Let,
+// A construct with no closing delimiter consumes the rest of its final
+// expression: `1 * if a then b else c + d` is
+// `1 * (if a then b else (c + d))`. It may be an operand at any precedence
+// level, but operators following it belong to its body. Keep such operands
+// in separate tiers, ending at `Tail`, instead of allowing them in `Term`.
+// The left operands use the ordinary tiers, preserving their precedence and
+// left associativity. A comparison's left operand stops at `AddExp`, so
+// comparison chains remain invalid.
+TailTerm<Tail>: Expr = {
+    Tail,
+    <pos:@L> "-" <e:TailTerm<Tail>> =>
+        Expr::Op {
+            left: Box::new(Expr::Int(0)),
+            oper: Opcode::Sub,
+            right: Box::new(e),
+            pos,
+        },
 };
+
+TailMul<Tail> = Tier<MulOp, MulExp, TailTerm<Tail>>;
+TailAdd<Tail> = Tier<AddOp, AddExp, TailMul<Tail>>;
+TailCompare<Tail> = Tier<CompareOp, AddExp, TailAdd<Tail>>;
+TailAnd<Tail> = AndTier<AndExp, TailCompare<Tail>>;
+TailOr<Tail> = OrTier<OrExp, TailAnd<Tail>>;
+
+ClosedExp: Expr = {
+    OrExp,
+    TailOr<ClosedTail>,
+};
+
+ClosedTail: Expr = <t:Trailer> <e:ClosedExp> => t(Box::new(e));
+
+OpenExp = TailOr<OpenTail>;
 
 // An open expression: an `if` without `else`, whose then branch may be
 // anything, or a construct whose final expression is itself open.
-OpenExp: ExprAnnotated = {
-    <l:@L> "if" <test:Exp> "then" <then_clause:Exp> <r:@R> =>
-        ExprAnnotated {
-            node: Expr::If {
-                test: Box::new(test),
-                then_clause: Box::new(then_clause),
-                else_clause: None,
-            },
-            pos: (l, r),
+OpenTail: Expr = {
+    <pos:@L> "if" <test:Exp> "then" <then_clause:Exp> =>
+        Expr::If {
+            test: Box::new(test),
+            then_clause: Box::new(then_clause),
+            else_clause: None,
+            pos,
         },
-    <l:@L> <t:Trailer> <e:OpenExp> <r:@R> =>
-        ExprAnnotated { node: t(Box::new(e)), pos: (l, r) },
+    <t:Trailer> <e:OpenExp> => t(Box::new(e)),
 };
 
-pub Exp: ExprAnnotated = {
+pub Exp: Expr = {
     ClosedExp,
     OpenExp,
 };
 
 // left values definition, simple var "id" needs to be defined separately for
-// resolving conflict between id [ ] of and  lvalue [ ]
-Var: VarAnnotated = {
-    <l:@L> <name:"id"> <r:@R> => VarAnnotated {
-        node: Var::Name(name.to_owned()),
-        pos: (l, r),
-    },
+// resolving conflict between id [ ] of and  lvalue [ ]. Every layer of an
+// lvalue is placed on its first name, where `pos` is taken.
+Var: Var = {
+    <pos:@L> <name:"id"> => Var::Simple(name.to_owned(), pos),
     CompoundVar,
 };
 
-CompoundVar: VarAnnotated = {
-   <l:@L> <ptr:"id"> <m:@R> "." <name:"id"> <r:@R> =>
-       VarAnnotated {
-           node: Var::Ref(
-               Box::new(VarAnnotated {
-                   node: Var::Name(ptr.to_owned()),
-                   pos: (l, m),
-               }),
-               name.to_owned()),
-           pos: (l, r),
-       },
-   <l:@L> <ptr:CompoundVar> "." <name:"id"> <r:@R> => VarAnnotated {
-       node: Var::Ref(Box::new(ptr), name.to_owned()),
-       pos: (l, r),
-   },
-   <l:@L> <(ln, name, rn, e):SimpleArray> <r:@R> => VarAnnotated {
-       node: Var::Subscript(
-           Box::new(VarAnnotated {
-               node: Var::Name(name.to_owned()),
-               pos: (ln, rn),
-           }),
-           Box::new(e)),
-       pos: (l, r),
-   },
-   <l:@L> <arr:CompoundVar> "[" <e:Exp> "]" <r:@R> => VarAnnotated {
-       node: Var::Subscript(Box::new(arr), Box::new(e)),
-       pos: (l, r),
-   },
+CompoundVar: Var = {
+   <pos:@L> <ptr:"id"> "." <name:"id"> =>
+       Var::Field(
+           Box::new(Var::Simple(ptr.to_owned(), pos)),
+           name.to_owned(),
+           pos,
+       ),
+   <pos:@L> <ptr:CompoundVar> "." <name:"id"> =>
+       Var::Field(Box::new(ptr), name.to_owned(), pos),
+   <(pos, name, e):SimpleArray> =>
+       Var::Subscript(
+           Box::new(Var::Simple(name.to_owned(), pos)),
+           Box::new(e),
+           pos,
+       ),
+   <pos:@L> <arr:CompoundVar> "[" <e:Exp> "]" =>
+       Var::Subscript(Box::new(arr), Box::new(e), pos),
 };
 
 // Record construction initializes fields with expressions
 RecordEntry: Entry = {
-    <name:"id"> "=" <value:Exp> => Entry {
+    <pos:@L> <name:"id"> "=" <value:Exp> => Entry {
         id: name.to_owned(),
         value,
+        pos,
     },
 };
 
 // general primary term
-Term: ExprAnnotated = {
-    // use this Located macro to simplify the location tracking mechanism
-    Located<Literal>,
+Term: Expr = {
+    Literal,
+    Let,
 
-    // using the Semi Macro to test whether it is just an expression or can be
-    // expressed as a sequence of expressions or an empty expression
-    <l:@L> "(" <mut exprs:Semi<Exp>> ")" <r:@R> =>
-        if exprs.len() == 1 {
-           exprs.pop().unwrap()
-        } else {
-           ExprAnnotated { node: Expr::Seq(exprs), pos: (l, r) }
+    // `()` is an empty sequence and `(e)` is `e` itself, see `SeqExp`
+    "(" <SeqExp> ")",
+
+    // `-e` is `0 - e`, placed on the minus sign
+    <pos:@L> "-" <e:Term> =>
+        Expr::Op {
+            left: Box::new(Expr::Int(0)),
+            oper: Opcode::Sub,
+            right: Box::new(e),
+            pos,
         },
 
-    // `-e` is `0 - e`, the zero placed on the minus sign
-    <l:@L> "-" <m:@R> <e:Term> <r:@R> =>
-        ExprAnnotated {
-           node: Expr::Op(
-               Box::new(ExprAnnotated { node: Expr::Int(0), pos: (l, m) }),
-               Opcode::Sub,
-               Box::new(e)),
-           pos: (l, r),
-        },
-
-    Located<Call>,
+    Call,
 
     // var itself is also an expression
-    <v:Var> => ExprAnnotated { pos: v.pos, node: Expr::Var(Box::new(v)) },
+    <v:Var> => Expr::Var(v),
 
     // record expressions
-    <l:@L> <name:"id"> "{" <entries:Comma<RecordEntry>> "}" <r:@R> =>
-        ExprAnnotated {
-            node: Expr::Record {
-               type_id: name.to_owned(),
-               fields: entries,
-            },
-            pos: (l, r),
+    <pos:@L> <name:"id"> "{" <entries:Comma<RecordEntry>> "}" =>
+        Expr::Record {
+            type_id: name.to_owned(),
+            fields: entries,
+            pos,
         },
 
 };
 
+// an integer or `nil` has no position; a string is placed on its opening quote
 Literal: Expr = {
-    "int_lit"    => Expr::Int(<>),
-    "string_lit" => Expr::Str(<>),
-    "nil"        => Expr::Nil,
-    "break"      => Expr::Break,
+    "int_lit"                 => Expr::Int(<>),
+    <pos:@L> <s:"string_lit"> => Expr::Str(s, pos),
+    "nil"                     => Expr::Nil,
+    <pos:@L> "break"          => Expr::Break(pos),
 };
 
 Call: Expr = {
-    <name:"id"> "(" <args:Comma<Exp>> ")" =>
-        Expr::Call { function: name.to_owned(), args },
+    <pos:@L> <name:"id"> "(" <args:Comma<Exp>> ")" =>
+        Expr::Call { function: name.to_owned(), args, pos },
 };
