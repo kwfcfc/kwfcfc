@@ -1,0 +1,5 @@
+/* error : a function used as a variable */
+let
+  var p := print
+in
+end

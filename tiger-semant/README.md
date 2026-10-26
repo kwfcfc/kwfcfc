@@ -3,23 +3,55 @@
 Semantic analysis library for the Tiger compiler workspace. It depends on
 `tiger-ast` for the AST and shares the workspace's build and test commands.
 
-The crate currently provides the library scaffold; semantic checking is not
-implemented yet.
+The `check(&Expr)` entry point checks a parsed program and returns a
+`CheckReport` containing:
 
-## Implementation order
+- `result`: the program's `TypeId`, or its first semantic `Diagnostic`.
+- `warnings`: warnings encountered before completion or that first error.
+- `types`: the owning `TypeStore` for the result and diagnostic type IDs.
 
-Add each module with its implementation:
+`report.diagnostics()` iterates over warnings followed by the error, if any.
+`diagnostic.render(source)` produces a line/byte-column message. Diagnostic
+kinds also retain names, expected/actual types, operators, and other context for
+richer presentation.
 
-1. `types.rs`: type storage, type identity, aliases, and type compatibility.
-2. `env.rs`: scoped type/value environments and built-in functions.
-3. `diagnostic.rs` and `check.rs`: structured diagnostics and checking of
-   expressions, lvalues, and declaration groups.
-4. Tests ported from the SML type checker's fixtures, including warnings and
-   the first error in reporting order.
+## Implementation
 
-The first milestone is type checking. Escape analysis, IR, frame allocation,
-translation, and canonicalization are later milestones. Introduce a translation
-result when IR translation is implemented.
+- `types.rs`: type identities, alias resolution, compatibility, and joins.
+  Record and array types have nominal identity. Recursive definitions use
+  indices into one store rather than shared mutable references. The store
+  allocates each type group's headers, so it finds pure alias cycles by
+  following at most n alias links for a group of n headers; paths into
+  earlier, checked groups stop. The reported cycle member can differ from
+  SML's Floyd walk.
+- `env.rs`: separate scoped type and variable/function namespaces, including
+  the ten standard library functions. Each is the imperative symbol table of
+  Appel's section 5.1: a hash table whose buckets list bindings newest first,
+  and a stack of insertions that `end_scope` pops back to the scope's mark.
+- `check.rs`: expressions, lvalues, and declaration groups. Types and functions
+  are registered in two passes to support mutual recursion, and pure alias
+  cycles are rejected. Loop variables are read-only and break cannot cross a
+  function boundary.
+- `diagnostic.rs`: structured errors and warnings with source presentation.
+
+The semantics follow the Tiger Language Reference Manual, A.2–A.4, and the SML
+`3-type-checker` implementation at commit
+`82ad3fcd1f3acaba85c2b188e8211812a91c4e82`. The reference's BREAK bottom type,
+ERROR top type, warning policy, and first-error order are preserved. Record
+initializers must supply fields in declaration order, as specified by the manual.
+Their paired checks precede the final field-count check, preserving the SML
+[`ListPair.allEq`](https://smlfamily.github.io/Basis/list-pair.html) evaluation
+order.
+
+The test suite includes 81 pinned SML programs (80 semantic cases and one syntax
+error), focused semantic tests, and the workspace's existing Tiger programs.
+See [the fixture notes](tests/fixtures/sml/README.md) for provenance and the parser
+and cycle diagnostic differences. Tests do not require the sibling project or an
+SML runtime.
+
+Escape analysis, IR, frame allocation, translation, and canonicalization remain
+later milestones. The checker does not mutate the AST or produce a placeholder
+IR expression.
 
 ## Development
 

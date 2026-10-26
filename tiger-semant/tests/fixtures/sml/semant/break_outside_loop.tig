@@ -1,0 +1,2 @@
+/* error : break outside of any loop */
+break

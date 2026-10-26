@@ -1,0 +1,2 @@
+/* comparison of strings is allowed */
+if "a" < "b" & "a" <> "b" then "a" = "b" else "a" >= "b"

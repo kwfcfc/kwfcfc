@@ -1,0 +1,6 @@
+/* warnings are reported in order, and type checking goes on after them */
+let
+  var a := ()
+in
+  (1; "s"; a)
+end

@@ -1,0 +1,6 @@
+/* error : call of a variable */
+let
+  var f := 1
+in
+  f()
+end

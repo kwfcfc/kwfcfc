@@ -1,0 +1,5 @@
+/* error : break in a variable initializer outside of any loop */
+let
+  var a := break
+in
+end

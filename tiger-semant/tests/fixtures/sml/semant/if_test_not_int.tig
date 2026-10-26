@@ -1,0 +1,2 @@
+/* error : the test of if must be an integer */
+if "a" then 1 else 2

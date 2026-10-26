@@ -1,0 +1,6 @@
+/* a break in a loop inside a function body */
+let
+  function f() = while 1 do break
+in
+  f()
+end

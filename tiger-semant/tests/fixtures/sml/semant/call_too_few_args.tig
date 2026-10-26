@@ -1,0 +1,2 @@
+/* error : fewer actuals than formals */
+substring("abc", 1)

@@ -1,0 +1,2 @@
+/* error : arithmetic is only defined for integers */
+"a" + "b"

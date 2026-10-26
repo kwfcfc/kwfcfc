@@ -1,0 +1,2 @@
+/* error : the body of for must be unit */
+for i := 0 to 3 do i + 1

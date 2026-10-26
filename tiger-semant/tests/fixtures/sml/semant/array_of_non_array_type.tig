@@ -1,0 +1,2 @@
+/* error : array creation with a type that is not an array */
+int [3] of 0
