@@ -5,13 +5,13 @@ Implementation/, written in Rust.
 
 * Layout
 
-| Path         | Contents                                              |
-|--------------+-------------------------------------------------------|
-| =tiger-ast/= | Lexer (logos), LALRPOP grammar, and the abstract      |
-|              | syntax tree                                           |
-| =testcases/= | Whole Tiger programs with expected input and output;  |
-|              | see =testcases/README.md=                             |
-| =nix/=       | Nix flake providing the development shell             |
+| Path             | Contents                                            |
+|------------------+-----------------------------------------------------|
+| =tiger-ast/=     | Lexer (logos), LALRPOP grammar, and AST              |
+| =tiger-semant/=  | Type checking and semantic diagnostics              |
+| =testcases/=    | Whole Tiger programs with expected input and output; |
+|                  | see =testcases/README.md=                            |
+| =nix/=          | Nix flake providing the development shell            |
 
 * Development
 
@@ -33,6 +33,7 @@ cargo test
 
 - [X] Lexer
 - [X] Parser
-- [ ] Semantic analysis
+- [X] Type checking
+- [ ] Escape analysis
 - [ ] LLVM IR generation (inkwell)
 - [ ] Runtime library
