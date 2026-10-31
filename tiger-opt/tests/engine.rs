@@ -1,0 +1,422 @@
+//! Executable checks of the optimiser.
+//!
+//! The Verus proofs cover the engine against the specification in
+//! `src/sem.rs`.  These tests run the compiled code against an independent
+//! interpreter that mirrors that specification, to catch mismatches between
+//! the specification and what was meant (and to show the rules firing).
+use std::collections::HashMap;
+use tiger_opt::ir::{BinOp, Exp, Stm, copy_exp};
+use tiger_opt::pipeline::{Pass, optimize, run_pipeline};
+use tiger_opt::sem::{Fault, Mode, Overflow, Width};
+
+// ----- reference interpreter (mirrors src/sem.rs) --------------------------
+
+#[derive(Clone, Debug, PartialEq, Default)]
+struct Env {
+    temps: HashMap<u32, i64>,
+    mem: HashMap<i64, i64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Outcome {
+    Done(Env),
+    Fault(&'static str),
+    Timeout,
+}
+
+fn fault_name(f: Fault) -> &'static str {
+    match f {
+        Fault::DivByZero => "div0",
+        Fault::Overflow => "overflow",
+    }
+}
+
+fn bits(m: Mode) -> u32 {
+    match m.width {
+        Width::W32 => 32,
+        Width::W64 => 64,
+    }
+}
+
+/// Truncate to the target width (two's complement).
+fn wrap(v: i128, m: Mode) -> i128 {
+    let b = bits(m);
+    let modulus = 1i128 << b;
+    let min = -(modulus / 2);
+    (v - min).rem_euclid(modulus) + min
+}
+
+fn finish(v: i128, m: Mode) -> Result<i128, Fault> {
+    if wrap(v, m) == v {
+        Ok(v)
+    } else {
+        match m.overflow {
+            Overflow::Wrap => Ok(wrap(v, m)),
+            Overflow::Trap => Err(Fault::Overflow),
+        }
+    }
+}
+
+fn eval(e: &Exp, env: &Env, m: Mode) -> Result<i128, Fault> {
+    match e {
+        Exp::Const(c) => Ok(wrap(*c as i128, m)),
+        Exp::Temp(t) => Ok(wrap(*env.temps.get(t).unwrap_or(&0) as i128, m)),
+        Exp::Mem(a) => {
+            let a = eval(a, env, m)?;
+            Ok(wrap(*env.mem.get(&(a as i64)).unwrap_or(&0) as i128, m))
+        }
+        Exp::BinOp(op, a, b) => {
+            let x = eval(a, env, m)?;
+            let y = eval(b, env, m)?;
+            match op {
+                BinOp::Add => finish(x + y, m),
+                BinOp::Sub => finish(x - y, m),
+                BinOp::Mul => finish(x * y, m),
+                // i128 `/` truncates towards zero, like `trunc_div`.
+                BinOp::Div if y == 0 => Err(Fault::DivByZero),
+                BinOp::Div => finish(x / y, m),
+                BinOp::Lt => Ok((x < y) as i128),
+                BinOp::Le => Ok((x <= y) as i128),
+                BinOp::Eq => Ok((x == y) as i128),
+                BinOp::Ne => Ok((x != y) as i128),
+            }
+        }
+    }
+}
+
+fn exec(s: &Stm, env: Env, fuel: u64, mode: Mode) -> Outcome {
+    match s {
+        Stm::Nop => Outcome::Done(env),
+        Stm::Move(t, e) => match eval(e, &env, mode) {
+            Ok(v) => {
+                let mut env = env;
+                env.temps.insert(*t, v as i64);
+                Outcome::Done(env)
+            }
+            Err(f) => Outcome::Fault(fault_name(f)),
+        },
+        Stm::Store(a, v) => match eval(a, &env, mode).and_then(|a| Ok((a, eval(v, &env, mode)?))) {
+            Ok((a, v)) => {
+                let mut env = env;
+                env.mem.insert(a as i64, v as i64);
+                Outcome::Done(env)
+            }
+            Err(f) => Outcome::Fault(fault_name(f)),
+        },
+        Stm::Seq(a, b) => match exec(a, env, fuel, mode) {
+            Outcome::Done(env) => exec(b, env, fuel, mode),
+            o => o,
+        },
+        Stm::If(c, a, b) => match eval(c, &env, mode) {
+            Ok(0) => exec(b, env, fuel, mode),
+            Ok(_) => exec(a, env, fuel, mode),
+            Err(f) => Outcome::Fault(fault_name(f)),
+        },
+        Stm::While(c, b) => match eval(c, &env, mode) {
+            Ok(0) => Outcome::Done(env),
+            Ok(_) if fuel == 0 => Outcome::Timeout,
+            Ok(_) => match exec(b, env, fuel - 1, mode) {
+                Outcome::Done(env) => exec(s, env, fuel - 1, mode),
+                o => o,
+            },
+            Err(f) => Outcome::Fault(fault_name(f)),
+        },
+    }
+}
+
+fn size_e(e: &Exp) -> u64 {
+    match e {
+        Exp::Const(_) | Exp::Temp(_) => 1,
+        Exp::Mem(a) => 1 + size_e(a),
+        Exp::BinOp(_, a, b) => 1 + size_e(a) + size_e(b),
+    }
+}
+
+fn size(s: &Stm) -> u64 {
+    match s {
+        Stm::Nop => 0,
+        Stm::Move(_, e) => 1 + size_e(e),
+        Stm::Store(a, v) => 1 + size_e(a) + size_e(v),
+        Stm::Seq(a, b) => size(a) + size(b),
+        Stm::If(c, a, b) => 1 + size_e(c) + size(a) + size(b),
+        Stm::While(c, b) => 1 + size_e(c) + size(b),
+    }
+}
+
+// ----- constructors --------------------------------------------------------
+
+fn c(v: i64) -> Exp {
+    Exp::Const(v)
+}
+fn t(n: u32) -> Exp {
+    Exp::Temp(n)
+}
+fn bin(op: BinOp, a: Exp, b: Exp) -> Exp {
+    Exp::BinOp(op, Box::new(a), Box::new(b))
+}
+fn mv(n: u32, e: Exp) -> Stm {
+    Stm::Move(n, e)
+}
+fn seq(a: Stm, b: Stm) -> Stm {
+    Stm::Seq(Box::new(a), Box::new(b))
+}
+fn while_(c: Exp, b: Stm) -> Stm {
+    Stm::While(c, Box::new(b))
+}
+fn if_(c: Exp, a: Stm, b: Stm) -> Stm {
+    Stm::If(c, Box::new(a), Box::new(b))
+}
+
+fn simplify(e: Exp, mode: Mode) -> String {
+    // through `optimize`, as a `Move` to temporary 0
+    let r = optimize(&vec![Pass::Simplify], mv(0, e), mode);
+    match r {
+        Stm::Move(_, e) => format!("{e:?}"),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+// ----- rules ---------------------------------------------------------------
+
+const MODES: [Mode; 4] = [
+    Mode { width: Width::W64, overflow: Overflow::Wrap },
+    Mode { width: Width::W64, overflow: Overflow::Trap },
+    Mode { width: Width::W32, overflow: Overflow::Wrap },
+    Mode { width: Width::W32, overflow: Overflow::Trap },
+];
+const WRAP64: Mode = MODES[0];
+const TRAP64: Mode = MODES[1];
+const WRAP32: Mode = MODES[2];
+
+fn show(e: &Exp) -> String {
+    format!("{e:?}")
+}
+
+#[test]
+fn constant_folding() {
+    use BinOp::*;
+    let e = bin(Add, bin(Mul, c(6), c(7)), bin(Div, c(-7), c(2)));
+    assert_eq!(simplify(e, WRAP64), "Const(39)");
+    // faulting or out-of-range results are left alone
+    assert_eq!(simplify(bin(Div, c(1), c(0)), WRAP64), show(&bin(Div, c(1), c(0))));
+    let ovf = || bin(Add, c(i64::MAX), c(1));
+    assert_eq!(simplify(ovf(), WRAP64), show(&ovf()));
+    // folding respects the target width
+    let ovf32 = || bin(Add, c(i32::MAX as i64), c(1));
+    assert_eq!(simplify(ovf32(), WRAP32), show(&ovf32()));
+    assert_eq!(simplify(ovf32(), WRAP64), "Const(2147483648)");
+}
+
+#[test]
+fn literals_are_truncated_to_the_target_width() {
+    let env = Env::default();
+    assert_eq!(eval(&c(1 << 32), &env, WRAP32).map_err(fault_name), Ok(0));
+    assert_eq!(eval(&c(1 << 32), &env, WRAP64).map_err(fault_name), Ok(1 << 32));
+    // so `if 2^32` is not folded to its then-branch on a 32-bit target
+    let prog = || if_(c(1 << 32), mv(0, c(1)), mv(0, c(2)));
+    let out = optimize(&vec![Pass::FoldBranches], prog(), WRAP32);
+    assert_eq!(format!("{out:?}"), format!("{:?}", prog()));
+    let out = optimize(&vec![Pass::FoldBranches], prog(), WRAP64);
+    assert_eq!(format!("{out:?}"), format!("{:?}", mv(0, c(1))));
+}
+
+#[test]
+fn identities() {
+    use BinOp::*;
+    for mode in MODES {
+        assert_eq!(simplify(bin(Add, t(1), c(0)), mode), "Temp(1)");
+        assert_eq!(simplify(bin(Mul, c(1), t(1)), mode), "Temp(1)");
+        assert_eq!(simplify(bin(Div, t(1), c(1)), mode), "Temp(1)");
+        assert_eq!(simplify(bin(Mul, t(1), c(0)), mode), "Const(0)");
+        assert_eq!(simplify(bin(Sub, t(1), t(1)), mode), "Const(0)");
+        assert_eq!(simplify(bin(Le, t(1), t(1)), mode), "Const(1)");
+    }
+}
+
+#[test]
+fn faults_are_not_dropped() {
+    use BinOp::*;
+    for mode in MODES {
+        // `x / y` may divide by zero, so `(x / y) * 0` is not `0`
+        let e = || bin(Mul, bin(Div, t(1), t(2)), c(0));
+        assert_eq!(simplify(e(), mode), show(&e()));
+        let e = || bin(Sub, bin(Div, t(1), t(2)), bin(Div, t(1), t(2)));
+        assert_eq!(simplify(e(), mode), show(&e()));
+    }
+    // with trapping overflow, `x + 1` may fault too
+    let e = || bin(Mul, bin(Add, t(1), c(1)), c(0));
+    assert_eq!(simplify(e(), TRAP64), show(&e()));
+    assert_eq!(simplify(e(), WRAP64), "Const(0)");
+}
+
+#[test]
+fn reassociation_only_when_overflow_wraps() {
+    use BinOp::*;
+    // (x + 3) + 4  ->  x + 7
+    let e = || bin(Add, bin(Add, t(1), c(3)), c(4));
+    assert_eq!(simplify(e(), WRAP64), show(&bin(Add, t(1), c(7))));
+    assert_eq!(simplify(e(), TRAP64), show(&e()));
+    // ... because with trapping it could remove a fault:
+    let env = Env { temps: HashMap::from([(1, i64::MAX)]), ..Env::default() };
+    let e = bin(Add, bin(Add, t(1), c(1)), c(-1));
+    assert_eq!(eval(&e, &env, TRAP64).map_err(fault_name), Err("overflow"));
+    assert_eq!(eval(&bin(Add, t(1), c(0)), &env, TRAP64).map_err(fault_name), Ok(i64::MAX as i128));
+}
+
+#[test]
+fn unrolling_bounds_growth() {
+    use BinOp::*;
+    // i := 0; while i < 10 do (s := s + i; i := i + 1)
+    let body = seq(mv(1, bin(Add, t(1), t(0))), mv(0, bin(Add, t(0), c(1))));
+    let lp = while_(bin(Lt, t(0), c(10)), body);
+    let prog = seq(mv(0, c(0)), lp);
+    let n = size(&prog);
+    let out = optimize(&vec![Pass::Unroll { max_body: 100 }], prog, WRAP64);
+    assert!(size(&out) <= 2 * n);
+    // too big a body: left alone
+    let body = seq(mv(1, bin(Add, t(1), t(0))), mv(0, bin(Add, t(0), c(1))));
+    let lp = while_(bin(Lt, t(0), c(10)), body);
+    let n = size(&lp);
+    let out = optimize(&vec![Pass::Unroll { max_body: 3 }], lp, WRAP64);
+    assert_eq!(size(&out), n);
+}
+
+#[test]
+fn pipeline_trace() {
+    use BinOp::*;
+    let prog = seq(
+        if_(bin(Eq, c(1), c(1)), mv(0, bin(Add, t(0), c(0))), mv(0, c(9))),
+        while_(c(0), mv(1, c(1))),
+    );
+    let passes = vec![Pass::Simplify, Pass::FoldBranches];
+    let trace = run_pipeline(&passes, prog, WRAP64);
+    assert_eq!(trace.len(), 3);
+    assert_eq!(format!("{:?}", trace[2]), format!("{:?}", mv(0, t(0))));
+}
+
+// ----- random differential testing ------------------------------------------
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        // xorshift64*
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+const OPS: [BinOp; 8] = [
+    BinOp::Add,
+    BinOp::Sub,
+    BinOp::Mul,
+    BinOp::Div,
+    BinOp::Lt,
+    BinOp::Le,
+    BinOp::Eq,
+    BinOp::Ne,
+];
+
+fn gen_exp(r: &mut Rng, depth: u32) -> Exp {
+    match if depth == 0 { r.below(2) } else { r.below(7) } {
+        0 => c([0, 1, 2, -1, 3, 7, i64::MAX, i64::MIN, i32::MAX as i64, 1 << 32][r.below(10) as usize]),
+        1 => t(r.below(3) as u32),
+        2 => Exp::Mem(Box::new(gen_exp(r, depth - 1))),
+        // bias towards shapes the rules look for
+        3 => bin(BinOp::Add, gen_exp(r, depth - 1), c(r.below(4) as i64 - 1)),
+        4 => {
+            // shapes the identity and reassociation rules match
+            let x = gen_exp(r, depth - 1);
+            let k = r.below(5) as i64 - 2;
+            match r.below(4) {
+                0 => bin(BinOp::Mul, x, c(0)),
+                1 => bin(BinOp::Sub, copy_exp(&x), x),
+                2 => bin(OPS[4 + r.below(4) as usize], copy_exp(&x), x),
+                _ => bin(BinOp::Add, bin(BinOp::Add, x, c(k)), c(r.below(5) as i64 - 2)),
+            }
+        }
+        _ => bin(OPS[r.below(8) as usize], gen_exp(r, depth - 1), gen_exp(r, depth - 1)),
+    }
+}
+
+fn gen_stm(r: &mut Rng, depth: u32) -> Stm {
+    match if depth == 0 { r.below(2) } else { r.below(6) } {
+        0 => mv(r.below(3) as u32, gen_exp(r, 2)),
+        1 => Stm::Store(gen_exp(r, 1), gen_exp(r, 2)),
+        2 => seq(gen_stm(r, depth - 1), gen_stm(r, depth - 1)),
+        3 => if_(gen_exp(r, 2), gen_stm(r, depth - 1), gen_stm(r, depth - 1)),
+        4 => Stm::Nop,
+        // a loop on a dedicated counter, so most runs terminate
+        _ => {
+            let k = 3 + r.below(2) as u32;
+            seq(
+                mv(k, c(r.below(5) as i64)),
+                while_(
+                    bin(BinOp::Lt, c(0), t(k)),
+                    seq(gen_stm(r, depth - 1), mv(k, bin(BinOp::Sub, t(k), c(1)))),
+                ),
+            )
+        }
+    }
+}
+
+fn gen_env(r: &mut Rng) -> Env {
+    let mut env = Env::default();
+    for i in 0..3 {
+        env.temps.insert(i, [0, 1, -1, 5, i64::MAX, i64::MIN, i32::MAX as i64][r.below(7) as usize]);
+    }
+    env
+}
+
+#[test]
+fn random_programs_are_equivalent() {
+    let passes = vec![
+        Pass::Simplify,
+        Pass::FoldBranches,
+        Pass::Unroll { max_body: 12 },
+        Pass::Simplify,
+        Pass::FoldBranches,
+    ];
+    let fuel = 64;
+    let mut r = Rng(0x5eed_1234_abcd_0001);
+    let (mut finished, mut faulted, mut changed) = (0, 0, 0);
+    for _ in 0..4000 {
+        let mode = MODES[r.below(4) as usize];
+        let prog = gen_stm(&mut r, 3);
+        let shown = format!("{prog:?}");
+        let n = size(&prog);
+        let trace = run_pipeline(&passes, prog, mode);
+        let (orig, opt) = (&trace[0], trace.last().unwrap());
+        assert!(size(opt) <= 2 * n, "size bound: {shown}");
+        if format!("{opt:?}") != shown {
+            changed += 1;
+        }
+        for _ in 0..4 {
+            let env = gen_env(&mut r);
+            let a = exec(orig, env.clone(), fuel, mode);
+            let b = exec(opt, env.clone(), fuel, mode);
+            // the optimised program finishes like the original, with the
+            // same fuel ...
+            if a != Outcome::Timeout {
+                finished += 1;
+                faulted += matches!(a, Outcome::Fault(_)) as u32;
+                assert_eq!(b, a, "{mode:?} {shown}\n=> {opt:?}\n{env:?}");
+            }
+            // ... and the original finishes like the optimised one with
+            // twice the fuel (one unrolling pass)
+            if b != Outcome::Timeout {
+                let a2 = exec(orig, env.clone(), 2 * fuel, mode);
+                assert_eq!(a2, b, "{mode:?} {shown}\n=> {opt:?}\n{env:?}");
+            }
+        }
+    }
+    // make sure the test is not vacuous
+    assert!(finished > 4000, "only {finished} finished runs");
+    assert!(faulted > 500, "only {faulted} faulting runs");
+    assert!(changed > 1000, "only {changed} programs changed");
+}

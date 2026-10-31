@@ -1,0 +1,188 @@
+//! A model of the subset of LLVM IR that code generation emits
+//! (specification and data types).
+//!
+//! Every register stands for an `alloca` slot of type `iW`, as in clang's
+//! `-O0` output; `mem2reg` turns the slots into SSA values.  An instruction
+//! reads its operands from slots and writes its result to a slot, so the
+//! emitter expands each instruction into loads, one LLVM instruction (or a
+//! short fixed sequence, noted below), and a store.
+//!
+//! The semantics follows the LLVM Language Reference for the instructions
+//! used, including where they are undefined: `sdiv` by zero or of `MIN` by
+//! `-1` is immediate undefined behaviour.  Arithmetic carries no `nsw`, so
+//! it wraps.
+use crate::sem::*;
+use vstd::prelude::*;
+
+verus! {
+
+/// A slot (`alloca`) of type `iW`.  The IR's temporaries are the registers
+/// below the program's scratch base; code generation allocates scratch
+/// registers above it.
+pub type Reg = u32;
+
+#[derive(Clone, Copy, Debug)]
+pub enum Opd {
+    Reg(Reg),
+    /// An `iW` constant: truncated to `W` bits.
+    Imm(i64),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Arith {
+    Add,
+    Sub,
+    Mul,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Pred {
+    Slt,
+    Sle,
+    Eq,
+    Ne,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Instr {
+    /// Copy (a load and a store).
+    Mov(Reg, Opd),
+    /// `add`/`sub`/`mul` without `nsw`/`nuw`: wraps.
+    Bin(Arith, Reg, Opd, Opd),
+    /// `llvm.{sadd,ssub,smul}.with.overflow.iW`: the first register gets the
+    /// wrapped result, the second `1` on signed overflow and `0` otherwise
+    /// (`extractvalue` + `zext`).
+    BinOvf(Arith, Reg, Reg, Opd, Opd),
+    /// `sdiv`: undefined if the divisor is `0`, or for `MIN / -1`.
+    SDiv(Reg, Opd, Opd),
+    /// `icmp` + `zext`: `1` or `0`.
+    Cmp(Pred, Reg, Opd, Opd),
+    /// `icmp ne 0` + `select`.
+    Select(Reg, Opd, Opd, Opd),
+    /// Load from the runtime's memory.
+    Load(Reg, Opd),
+    /// Store to the runtime's memory.
+    Store(Opd, Opd),
+    /// `icmp ne 0` + `br` to a block that calls the runtime's
+    /// `noreturn` error handler with this fault, or on to the rest of the
+    /// block.
+    Guard(Opd, Fault),
+}
+
+/// Result of running instructions.
+pub enum LRes {
+    Ok(Env),
+    Fault(Fault),
+    /// Undefined behaviour: code generation must never get here.
+    UB,
+}
+
+pub open spec fn opd_val(o: Opd, st: Env, w: Width) -> int {
+    match o {
+        Opd::Reg(r) => read_temp(st, r, w),
+        Opd::Imm(c) => wrap(c as int, w),
+    }
+}
+
+pub open spec fn arith(op: Arith, a: int, b: int) -> int {
+    match op {
+        Arith::Add => a + b,
+        Arith::Sub => a - b,
+        Arith::Mul => a * b,
+    }
+}
+
+pub open spec fn pred(p: Pred, a: int, b: int) -> bool {
+    match p {
+        Pred::Slt => a < b,
+        Pred::Sle => a <= b,
+        Pred::Eq => a == b,
+        Pred::Ne => a != b,
+    }
+}
+
+pub open spec fn step(i: Instr, st: Env, w: Width) -> LRes {
+    match i {
+        Instr::Mov(d, a) => LRes::Ok(set_temp(st, d, opd_val(a, st, w))),
+        Instr::Bin(op, d, a, b) => {
+            let r = arith(op, opd_val(a, st, w), opd_val(b, st, w));
+            LRes::Ok(set_temp(st, d, wrap(r, w)))
+        },
+        Instr::BinOvf(op, d, ov, a, b) => {
+            let r = arith(op, opd_val(a, st, w), opd_val(b, st, w));
+            LRes::Ok(set_temp(set_temp(st, d, wrap(r, w)), ov, bool_val(!in_range(r, w))))
+        },
+        Instr::SDiv(d, a, b) => {
+            let (x, y) = (opd_val(a, st, w), opd_val(b, st, w));
+            if y == 0 || (x == min_int(w) && y == -1) {
+                LRes::UB
+            } else {
+                LRes::Ok(set_temp(st, d, trunc_div(x, y)))
+            }
+        },
+        Instr::Cmp(p, d, a, b) => LRes::Ok(
+            set_temp(st, d, bool_val(pred(p, opd_val(a, st, w), opd_val(b, st, w)))),
+        ),
+        Instr::Select(d, c, a, b) => LRes::Ok(
+            set_temp(
+                st,
+                d,
+                if opd_val(c, st, w) != 0 {
+                    opd_val(a, st, w)
+                } else {
+                    opd_val(b, st, w)
+                },
+            ),
+        ),
+        Instr::Load(d, a) => LRes::Ok(set_temp(st, d, read_mem(st, opd_val(a, st, w), w))),
+        Instr::Store(a, v) => LRes::Ok(set_mem(st, opd_val(a, st, w), opd_val(v, st, w))),
+        Instr::Guard(c, f) => if opd_val(c, st, w) != 0 {
+            LRes::Fault(f)
+        } else {
+            LRes::Ok(st)
+        },
+    }
+}
+
+/// Run a straight-line sequence of instructions.
+pub open spec fn run(is: Seq<Instr>, st: Env, w: Width) -> LRes
+    decreases is.len(),
+{
+    if is.len() == 0 {
+        LRes::Ok(st)
+    } else {
+        match step(is[0], st, w) {
+            LRes::Ok(st1) => run(is.drop_first(), st1, w),
+            r => r,
+        }
+    }
+}
+
+pub proof fn lemma_run_append(a: Seq<Instr>, b: Seq<Instr>, st: Env, w: Width)
+    ensures
+        run(a + b, st, w) == match run(a, st, w) {
+            LRes::Ok(st1) => run(b, st1, w),
+            r => r,
+        },
+    decreases a.len(),
+{
+    if a.len() == 0 {
+        assert(a + b =~= b);
+    } else {
+        assert((a + b).drop_first() =~= a.drop_first() + b);
+        match step(a[0], st, w) {
+            LRes::Ok(st1) => lemma_run_append(a.drop_first(), b, st1, w),
+            _ => {},
+        }
+    }
+}
+
+pub proof fn lemma_run_one(i: Instr, st: Env, w: Width)
+    ensures
+        run(seq![i], st, w) == step(i, st, w),
+{
+    reveal_with_fuel(run, 2);
+    assert(seq![i].drop_first() =~= Seq::<Instr>::empty());
+}
+
+} // verus!

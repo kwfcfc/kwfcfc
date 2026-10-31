@@ -1,0 +1,22 @@
+//! The verified intermediate representation of the Tiger compiler, an
+//! optional optimiser on it, and verified code generation to a model of
+//! LLVM IR.
+//!
+//! - [`ir`]: the IR and its size measure
+//! - [`sem`]: the reference semantics (specification)
+//! - [`refine`]: the correctness criterion and its soundness theorem
+//! - [`simplify`], [`fold`], [`unroll`]: the optimisation passes
+//! - [`pipeline`]: running passes in sequence, with per-step guarantees
+//! - [`lir`]: a model of the LLVM IR subset that code generation emits
+//! - [`codegen`]: translation from the IR to that model
+//!
+//! See `README.md` for what is proved.
+pub mod codegen;
+pub mod fold;
+pub mod ir;
+pub mod lir;
+pub mod pipeline;
+pub mod refine;
+pub mod sem;
+pub mod simplify;
+pub mod unroll;

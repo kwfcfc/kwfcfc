@@ -1,0 +1,184 @@
+# tiger-opt
+
+The verified intermediate representation of the Tiger compiler, and an
+optional optimiser on it, verified with
+[Verus](https://github.com/verus-lang/verus).
+
+```sh
+cargo verus verify        # check the proofs (from this directory)
+cargo test -p tiger-opt   # run the executable tests
+```
+
+## Where it sits
+
+```text
+AST --tiger-semant--> checked AST --lower--> IR --(optimise)--> IR --codegen--> LLVM IR
+```
+
+The optimiser is optional. It is proved to produce an IR program
+*equivalent* to its input, so a correct codegen gives LLVM IR with the same
+behaviour whether or not the optimiser runs. Codegen is verified against
+a model of the LLVM subset it emits (`src/lir.rs`). So far it covers
+straight-line code; lowering from the AST does not exist yet.
+
+## The IR
+
+`src/ir.rs` defines the IR. It has structured control flow, and its
+expressions are pure apart from faults:
+
+- expressions: `Const`, `Temp`, `Mem` (load), `BinOp` with `+ - * /` and
+  the comparisons `< <= == !=` (which produce `0`/`1`);
+- statements: `Nop`, `Move`, `Store`, `Seq`, `If`, `While`.
+
+## The specification
+
+`src/sem.rs` defines what a program means. **The IR has no undefined
+behaviour.** Arithmetic is set by a `Mode`:
+
+- `width`: `W64`, or `W32` on MIPS32. Values are `W`-bit two's
+  complement, and **literals are truncated to `W` bits**, so platform
+  differences raise no errors after type checking.
+- `overflow`: `Wrap` (the default) wraps signed overflow, including
+  `MIN / -1`. `Trap` makes overflow a runtime error instead, like
+  `-fsanitize=signed-integer-overflow` with `-fno-sanitize-recover`.
+
+Division by zero is always a runtime error. Expressions are evaluated
+left to right. Statements run under a fuel budget that each loop
+iteration uses up, so a run ends in `Done(state)`, `Fault(DivByZero |
+Overflow)` or `Timeout`.
+
+The correctness criterion is `equiv(p, q, mode)` (`src/refine.rs`): every
+run of either program that finishes, whether it terminates or faults, is
+matched by a run of the other that finishes the same way.
+`theorem_equiv_sound` proves what this means: **from every state, `p` and
+`q` terminate with the same final states, fault with the same errors, and
+diverge together.** `equiv` is reflexive, symmetric and transitive.
+
+## Passes and what is proved
+
+| Pass                       | Correctness                     | Size bound                                       |
+|----------------------------|---------------------------------|--------------------------------------------------|
+| `Simplify` (`simplify.rs`) | lock-step equivalence           | `size(q) <= size(p)`                             |
+| `FoldBranches` (`fold.rs`) | lock-step equivalence           | `size(q) <= size(p)`                             |
+| `Unroll { max_body }`      | simulation (same / double fuel) | `size(q) <= 2 size(p)` and                       |
+| (`unroll.rs`)              |                                 | `size(q) <= size(p) + (max_body + 1) * loops(p)` |
+
+`size` counts IR nodes; `Seq` and `Nop` are glue and count zero. All of
+these results hold for both widths and both overflow modes.
+
+**Simplify** rewrites expressions bottom-up. Every rule is a separate
+function with the same verified contract, `rule_ok`: when the rule fires,
+its result evaluates exactly like its input, faults included, and is no
+larger.
+
+| Rule            | Rewrites                                                  | Side condition                         |
+|-----------------|-----------------------------------------------------------|----------------------------------------|
+| `rule_fold`     | operator on two constants → constant                      | operands and result fit `W`; no fault  |
+| `rule_identity` | `x+0`, `0+x`, `x-0`, `x*1`, `1*x`, `x/1` → `x`            | none (a fault in `x` is kept)          |
+|                 | `x*0`, `0*x`, `x-x` → `0`; `x rel x` → constant           | `x` is `total` (cannot fault)          |
+| `rule_reassoc`  | `(x+c1)+c2` → `x+(c1+c2)`                                 | `Wrap` only                            |
+
+Faults are observable, so a rule may not remove one. `(a/b) * 0` is
+therefore left alone, because `b` may be zero. Under `Trap`, `x+1` can
+fault too, so `(x+1) * 0` is kept as well. For the same reason
+reassociation needs `Wrap`: under `Trap`, `(MAX + 1) + -1` faults but
+`MAX + 0` does not.
+
+**FoldBranches** reduces `If` on a constant to the branch taken. It only
+does this when the constant fits `W`, since `2^32` is `0` on a 32-bit
+target. It also turns `While` on `0` into `Nop` and drops `Nop` from
+sequences.
+
+**Unroll** rewrites an innermost loop whose condition and body together
+have at most `max_body` nodes:
+
+```text
+while c do b   ==>   while c do (b; if c then b)
+```
+
+Only innermost loops are unrolled, so a copy is never copied again. As a
+result the code size at most doubles, and each loop adds at most
+`max_body + 1` nodes. The unrolled loop needs less fuel, so the proof is a
+simulation in both directions: the unrolled program finishes like the
+original with the same fuel, and the original finishes like the unrolled
+one with twice the fuel.
+
+## Pipelines
+
+`run_pipeline(passes, p, mode)` (`src/pipeline.rs`) runs the passes in
+order and returns every intermediate program, `trace[0] = p` through
+`trace[n]`. It proves:
+
+- **every step is correct**: `equiv(trace[i], trace[i+1])` and
+  `size(trace[i+1]) <= growth(passes[i]) * size(trace[i])`, where `growth`
+  is 2 for `Unroll` and 1 otherwise;
+- **every prefix is correct**: `equiv(p, trace[i])` and
+  `size(trace[i]) <= growth_bound(passes[..i]) * size(p)`, where
+  `growth_bound` is the product of the factors.
+
+`optimize` returns only the final program, with the same guarantees.
+
+## Code generation
+
+`src/lir.rs` models the subset of LLVM IR that codegen emits, following
+the LLVM Language Reference. Every register stands for an `alloca` slot,
+as in clang's `-O0` output, and `mem2reg` later turns the slots into SSA
+values. An instruction reads its operands from slots and writes its
+result to a slot. The model includes LLVM's undefined behaviour: `sdiv`
+by zero, or of `MIN` by `-1`, is UB. Arithmetic carries no `nsw`, so it
+wraps.
+
+| Model instruction | LLVM                                                 |
+|-------------------|------------------------------------------------------|
+| `Bin`             | `add`/`sub`/`mul` (no `nsw`)                         |
+| `BinOvf`          | `llvm.s{add,sub,mul}.with.overflow.iW`               |
+| `SDiv`            | `sdiv`                                               |
+| `Cmp`             | `icmp` + `zext`                                      |
+| `Select`          | `icmp ne 0` + `select`                               |
+| `Guard`           | `icmp ne 0` + `br` to a call of the runtime's        |
+|                   | `noreturn` error handler                             |
+| `Load`, `Store`   | the runtime's memory                                 |
+
+`src/codegen.rs` translates expressions and straight-line statements
+(`Nop`, `Move`, `Store`, `Seq`) to one basic block. Under `Trap`, `+ - *`
+use the overflow intrinsics and a guard. Division guards against zero,
+then replaces a divisor of `-1` by `1` with `select` before the `sdiv`,
+and selects `0 - x` for `x / -1`. That negation wraps or traps like any
+other overflow, so `sdiv` never meets its undefined cases.
+
+`theorem_block_correct` proves that the block, started from the IR's
+state:
+
+- **never has undefined behaviour**;
+- ends in a state that agrees with the IR's on every temporary and on
+  memory, or faults with the same error.
+
+`If` and `While` (a control-flow graph) are next.
+
+## Executable tests
+
+`tests/engine.rs` contains an independent interpreter that mirrors
+`src/sem.rs`. It runs the compiled optimiser on hand-written examples and
+on random programs under all four modes, and checks equivalence in both
+directions and the size bound. These tests check the specification itself,
+not the proofs: they would catch a spec that says something different from
+what was meant. For example, the random test fails if the `total` check
+on `x * 0` or the `Wrap` check on reassociation is removed.
+
+`tests/codegen.rs` runs generated blocks on a separate interpreter
+written from the LLVM Language Reference. That interpreter reports
+`sdiv`'s undefined cases. The test compares its results with the IR on
+random straight-line programs in all four modes. If the `select` that
+keeps `-1` away from `sdiv` is removed, the test reports
+`sdiv overflow`.
+
+## Limitations
+
+- The IR covers integer code with structured control flow. It has no
+  functions, calls, `break`, strings, arrays or records yet, and there is
+  no lowering from the checked AST.
+- Codegen covers straight-line code only. The emitter from the model to
+  inkwell is not written yet: it waits for LLVM in the dev shell
+  (nixos-26.11).
+- The trusted base is Verus/Z3, the `vstd` axioms, and the claim that
+  `src/sem.rs` describes the intended semantics.
