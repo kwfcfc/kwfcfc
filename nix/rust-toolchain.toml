@@ -1,0 +1,16 @@
+# Pinned to the toolchain the bundled Verus release was built against
+# (see `verusRelease` in flake.nix next to this file).  Verus loads this exact
+# `librustc_driver`, so bump both together.
+[toolchain]
+channel = "1.99.1"
+components = [
+  "rustc",
+  "rust-std",
+  "cargo",
+  "rust-src",
+  "rustc-dev",
+  "llvm-tools",
+  "rustfmt",
+  "clippy",
+  "rust-analyzer",
+]

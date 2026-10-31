@@ -22,6 +22,17 @@ loads it on entering the directory; without direnv, run:
 nix develop path:./nix
 #+end_src
 
+The shell provides:
+
+- Rust 1.99.1, pinned by =rust-toolchain.toml= (a symlink to
+  =nix/rust-toolchain.toml=). This is the toolchain the bundled Verus
+  release was built against, so bump the two together.
+- Verus (=verus=, =cargo verus=), the upstream binary release wrapped to
+  use the toolchain above instead of rustup.
+
+LLVM and inkwell for the backend are not in the shell yet; they will be
+added with nixos-26.11.
+
 Build and test the whole workspace from the repository root:
 
 #+begin_src sh
