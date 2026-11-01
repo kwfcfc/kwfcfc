@@ -1198,40 +1198,24 @@ pub fn compile_block(s: &Stm, mode: Mode) -> (r: Option<Block>)
     Some(Block { instrs, base })
 }
 
-proof fn lemma_straight_loop_free(s: Stm)
-    requires
-        straight(s),
-    ensures
-        loop_free(s),
-    decreases s,
-{
-    if let Stm::Seq(a, b) = s {
-        lemma_straight_loop_free(*a);
-        lemma_straight_loop_free(*b);
-    }
-}
-
 /// **Correctness of the block.**  Started from the IR's state, the block
-/// never has undefined behaviour; it ends in a state that agrees with the
-/// IR's on every temporary and on memory, or faults with the same error.
+/// never has undefined behaviour; it ends in a state that reads the same
+/// values as the IR's from every temporary and has the same memory, or
+/// faults with the same error.
 pub proof fn theorem_block_correct(s: Stm, b: Block, mode: Mode, env: Env, f: nat)
-    requires
-        straight(s),
-        stm_code_ok(s, b.instrs@, b.base, mode),
+    requires stm_code_ok(s, b.instrs@, b.base, mode),
     ensures
         run(b.instrs@, env, mode.width) != LRes::UB,
         exec(s, env, f, mode) is Done ==> run(b.instrs@, env, mode.width) is Ok && agree(
             exec(s, env, f, mode)->Done_0,
             run(b.instrs@, env, mode.width)->Ok_0,
             b.base,
+            mode.width,
         ),
         exec(s, env, f, mode) is Fault ==> run(b.instrs@, env, mode.width) == LRes::Fault(
             exec(s, env, f, mode)->Fault_0,
         ),
 {
-    lemma_agree_refl(env, b.base);
-    lemma_straight_loop_free(s);
-    lemma_loop_free_no_timeout(s, env, f, mode);
     assert(stm_code_ok_at(s, b.instrs@, b.base, mode, env, env, f));
 }
 
