@@ -250,8 +250,40 @@ characters; fields belong to records and elements to arrays; every
 pointer the `Sys` and `Lib` functions take or return is a string; and a
 new record or array has the type of the temporary it is assigned to, so
 the IR node carries no type. The semantics of the IR does not depend on
-the certificate. What a well-typed program guarantees of its runs, and
-that the passes keep a program well-typed, are to come.
+the certificate.
+
+`src/shape_sound.rs` proves what the certificate guarantees of a run. A
+heap typing gives each block it covers a type: `Str`, or the record or
+array type it was made for. A state is well-typed when every such block
+holds what its type says (bytes, or words of the types of the fields or
+elements), the string literals are strings, and every pointer temporary
+holds a value of its type, which is `nil` or a block of that type. Here
+`nil` has every pointer type, strings included: a pointer temporary that
+was never assigned reads as `nil`. Lowered Tiger never reads one, but the
+checker does not show it, so the runtime reads a `nil` string as the
+empty string, as the model's `str_of` does; no program can tell the two
+apart, since strings are only used by their characters. In a well-typed
+state:
+
+- **every access fits**: a well-typed address finds a word that exists
+  and has the address's type, in a block of the type of its pointer
+  (`lemma_addr_has`). A load reads a word of its sort, a store writes
+  one, fields are inside their records and elements inside arrays, so
+  none of the meanings `sem.rs` gives to ill-typed accesses is used;
+- expressions and arguments evaluate to values of their types, and the
+  runtime gets `nil` or bytes for every string (`lemma_str_has`);
+- **runs keep the state well-typed**: a well-typed statement that ends
+  normally or by a `break` ends in a well-typed state, for a heap typing
+  that extends the first (`lemma_exec_has`). Old blocks keep their types,
+  and each new block gets one: `Str` for a string, the type of the
+  temporary it is assigned to for a record or array. Calls start their
+  bodies in a state of the callee's types and return to one of the
+  caller's.
+
+A program starts well-typed, so a well-typed program ends well-typed
+(`theorem_shapes_sound`). Code generation for memory will carry the heap
+typing along and lay out each block by its type. That the passes keep a
+program well-typed is still to come.
 
 ## Passes and what is proved
 
@@ -479,9 +511,8 @@ function's parameters are not checked against its certificate.
   structured control flow, calls of Tiger functions and the runtime
   library. Variables of enclosing functions and escaping variables are
   not in it yet. There is no lowering from the checked AST yet.
-- The certificate of types is checked, but what it guarantees of a run
-  is not proved yet, nor that the passes keep it; the test above only
-  observes that they do.
+- That the passes keep a program well-typed is not proved yet; the test
+  above only observes that they do.
 - Codegen covers integer code with structured control flow, without
   memory or calls; it compiles a statement, not yet a function with
   parameters. The emitter from the model to inkwell is not written yet:

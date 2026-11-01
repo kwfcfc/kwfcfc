@@ -38,6 +38,7 @@
 //!   that array type's elements.
 //!
 //! The semantics of the IR does not depend on the certificate.
+//! `shape_sound.rs` proves what the certificate guarantees of a run.
 use crate::ir::*;
 use vstd::prelude::*;
 
