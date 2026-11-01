@@ -2,10 +2,10 @@
 //!
 //! The IR has no undefined behaviour, so an optimisation must preserve
 //! behaviour exactly.  `equiv(p, q, mode)` says every finished run of either
-//! program (terminated or faulted) is matched by a run of the other that
-//! finishes the same way; `theorem_equiv_sound` spells out that `p` and `q`
-//! then terminate with the same states, fault with the same errors, and
-//! diverge together.
+//! program (terminated, left by a `break`, or faulted) is matched by a run
+//! of the other that finishes the same way; `theorem_equiv_sound` spells out
+//! that `p` and `q` then terminate with the same states, break with the same
+//! states, fault with the same errors, and diverge together.
 #[allow(unused_imports)] // used only in specifications and proofs
 use crate::ir::*;
 #[allow(unused_imports)] // used only in specifications and proofs
@@ -14,10 +14,10 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Every finished run of `p` (terminated or faulted) is matched by a run of
-/// `q` that finishes the same way.  Opaque: `matches(p, q)` and
-/// `matches(q, p)` would trigger each other; use `use_matches` and
-/// `intro_matches`.
+/// Every finished run of `p` (terminated, left by a `break`, or faulted) is
+/// matched by a run of `q` that finishes the same way.  Opaque:
+/// `matches(p, q)` and `matches(q, p)` would trigger each other; use
+/// `use_matches` and `intro_matches`.
 #[verifier::opaque]
 pub open spec fn matches(p: Stm, q: Stm, mode: Mode) -> bool {
     forall|env: Env, f: nat|
@@ -59,6 +59,12 @@ pub open spec fn terminates_with(p: Stm, env: Env, r: Env, mode: Mode) -> bool {
     exists|f: nat| #[trigger] exec(p, env, f, mode) == Outcome::Done(r)
 }
 
+/// A `break` leaves `p` in state `r`.  (In a whole program the type checker
+/// rules this out; inside a loop body it ends the loop.)
+pub open spec fn breaks_with(p: Stm, env: Env, r: Env, mode: Mode) -> bool {
+    exists|f: nat| #[trigger] exec(p, env, f, mode) == Outcome::Break(r)
+}
+
 pub open spec fn faults_with(p: Stm, env: Env, e: Fault, mode: Mode) -> bool {
     exists|f: nat| #[trigger] exec(p, env, f, mode) == Outcome::Fault(e)
 }
@@ -73,6 +79,7 @@ proof fn lemma_matches_sound(p: Stm, q: Stm, mode: Mode, env: Env)
         matches(p, q, mode),
     ensures
         forall|r: Env| terminates_with(p, env, r, mode) ==> terminates_with(q, env, r, mode),
+        forall|r: Env| breaks_with(p, env, r, mode) ==> breaks_with(q, env, r, mode),
         forall|e: Fault| faults_with(p, env, e, mode) ==> faults_with(q, env, e, mode),
         diverges(q, env, mode) ==> diverges(p, env, mode),
 {
@@ -83,6 +90,10 @@ proof fn lemma_matches_sound(p: Stm, q: Stm, mode: Mode, env: Env)
         mode,
     ) by {
         let f = choose|f: nat| #[trigger] exec(p, env, f, mode) == Outcome::Done(r);
+        use_matches(p, q, mode, env, f);
+    }
+    assert forall|r: Env| breaks_with(p, env, r, mode) implies breaks_with(q, env, r, mode) by {
+        let f = choose|f: nat| #[trigger] exec(p, env, f, mode) == Outcome::Break(r);
         use_matches(p, q, mode, env, f);
     }
     assert forall|e: Fault| faults_with(p, env, e, mode) implies faults_with(q, env, e, mode) by {
@@ -97,13 +108,14 @@ proof fn lemma_matches_sound(p: Stm, q: Stm, mode: Mode, env: Env)
 }
 
 /// Equivalent programs have the same observable behaviour from every state:
-/// they terminate with the same states, fault with the same errors, and
-/// diverge together.
+/// they terminate with the same states, break with the same states, fault
+/// with the same errors, and diverge together.
 pub proof fn theorem_equiv_sound(p: Stm, q: Stm, mode: Mode, env: Env)
     requires
         equiv(p, q, mode),
     ensures
         forall|r: Env| terminates_with(p, env, r, mode) <==> terminates_with(q, env, r, mode),
+        forall|r: Env| breaks_with(p, env, r, mode) <==> breaks_with(q, env, r, mode),
         forall|e: Fault| faults_with(p, env, e, mode) <==> faults_with(q, env, e, mode),
         diverges(p, env, mode) <==> diverges(q, env, mode),
 {

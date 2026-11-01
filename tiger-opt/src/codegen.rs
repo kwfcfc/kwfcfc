@@ -47,6 +47,7 @@ pub open spec fn stm_below(s: Stm, n: Reg) -> bool
         Stm::Seq(a, b) => stm_below(*a, n) && stm_below(*b, n),
         Stm::If(c, a, b) => exp_below(c, n) && stm_below(*a, n) && stm_below(*b, n),
         Stm::While(c, b) => exp_below(c, n) && stm_below(*b, n),
+        Stm::Break => true,
     }
 }
 
@@ -902,11 +903,14 @@ pub open spec fn straight(s: Stm) -> bool
 ///
 /// - if `s` ends in `env2`:   `{ st } is { agree(env2, ·, base) }`
 /// - if `s` faults with `f`:  `{ st } is { fault f }`
+///
+/// Straight-line code neither breaks nor times out.
 pub open spec fn stm_code_ok_at(s: Stm, is: Seq<Instr>, base: Reg, mode: Mode, env: Env, st: Env, f: nat) -> bool {
     let w = mode.width;
     match exec(s, env, f, mode) {
         Outcome::Done(env2) => run(is, st, w) is Ok && agree(env2, run(is, st, w)->Ok_0, base, w),
         Outcome::Fault(e) => run(is, st, w) == LRes::Fault(e),
+        Outcome::Break(_) => false,
         Outcome::Timeout => false,
     }
 }

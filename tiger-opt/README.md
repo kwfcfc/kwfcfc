@@ -28,7 +28,9 @@ expressions are pure apart from faults:
 
 - expressions: `Const`, `Temp`, `Mem` (load), `BinOp` with `+ - * /` and
   the comparisons `< <= == !=` (which produce `0`/`1`);
-- statements: `Nop`, `Move`, `Store`, `Seq`, `If`, `While`.
+- statements: `Nop`, `Move`, `Store`, `Seq`, `If`, `While`, and `Break`,
+  which leaves the innermost enclosing `While`. The type checker rejects a
+  `break` outside a loop.
 
 ## The specification
 
@@ -45,14 +47,18 @@ behaviour.** Arithmetic is set by a `Mode`:
 Division by zero is always a runtime error. Expressions are evaluated
 left to right. Statements run under a fuel budget that each loop
 iteration uses up, so a run ends in `Done(state)`, `Fault(DivByZero |
-Overflow)` or `Timeout`.
+Overflow)` or `Timeout`, or in `Break(state)` when a `break` leaves the
+statement. The innermost enclosing `While` turns `Break(state)` into
+`Done(state)`, and `Seq` skips the rest of the sequence.
 
 The correctness criterion is `equiv(p, q, mode)` (`src/refine.rs`): every
-run of either program that finishes, whether it terminates or faults, is
-matched by a run of the other that finishes the same way.
+run of either program that finishes, whether it terminates, breaks or
+faults, is matched by a run of the other that finishes the same way.
 `theorem_equiv_sound` proves what this means: **from every state, `p` and
-`q` terminate with the same final states, fault with the same errors, and
-diverge together.** `equiv` is reflexive, symmetric and transitive.
+`q` terminate with the same final states, break with the same states,
+fault with the same errors, and diverge together.** `equiv` is reflexive,
+symmetric and transitive. Comparing `Break` outcomes is what makes `equiv`
+hold for loop bodies, not only for whole programs.
 
 ## Passes and what is proved
 
@@ -98,10 +104,11 @@ while c do b   ==>   while c do (b; if c then b)
 
 Only innermost loops are unrolled, so a copy is never copied again. As a
 result the code size at most doubles, and each loop adds at most
-`max_body + 1` nodes. The unrolled loop needs less fuel, so the proof is a
-simulation in both directions: the unrolled program finishes like the
-original with the same fuel, and the original finishes like the unrolled
-one with twice the fuel.
+`max_body + 1` nodes. Both copies of `b` are inside the same `While`, so a
+`break` in either copy leaves the whole loop, as in the original. The
+unrolled loop needs less fuel, so the proof is a simulation in both
+directions: the unrolled program finishes like the original with the same
+fuel, and the original finishes like the unrolled one with twice the fuel.
 
 ## Pipelines
 
@@ -161,7 +168,7 @@ state:
 - ends in a state that agrees with the IR's on every temporary and on
   memory, or faults with the same error.
 
-`If` and `While` (a control-flow graph) are next.
+`If`, `While` and `Break` (a control-flow graph) are next.
 
 ## Executable tests
 
@@ -183,8 +190,8 @@ keeps `-1` away from `sdiv` is removed, the test reports
 ## Limitations
 
 - The IR covers integer code with structured control flow. It has no
-  functions, calls, `break`, strings, arrays or records yet, and there is
-  no lowering from the checked AST.
+  functions, calls, strings, arrays or records yet, and there is no
+  lowering from the checked AST.
 - Codegen covers straight-line code only. The emitter from the model to
   inkwell is not written yet: it waits for LLVM in the dev shell
   (nixos-26.11).

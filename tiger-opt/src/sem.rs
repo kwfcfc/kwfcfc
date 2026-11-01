@@ -8,7 +8,8 @@
 //! Expressions evaluate left to right to a value or a fault.  Statements run
 //! under a fuel bound that is consumed by loop iterations, so an execution
 //! ends in `Done`, `Fault`, or `Timeout` (out of fuel; a diverging program
-//! times out for every fuel).
+//! times out for every fuel), or in `Break` when a `break` leaves the
+//! statement; the innermost enclosing `While` turns that into `Done`.
 use crate::ir::*;
 use vstd::prelude::*;
 
@@ -60,6 +61,8 @@ pub struct Env {
 
 pub enum Outcome {
     Done(Env),
+    /// A `break` left the statement in this state.
+    Break(Env),
     Fault(Fault),
     Timeout,
 }
@@ -205,6 +208,7 @@ pub open spec fn exec(s: Stm, env: Env, fuel: nat, mode: Mode) -> Outcome
 {
     match s {
         Stm::Nop => Outcome::Done(env),
+        Stm::Break => Outcome::Break(env),
         Stm::Move(t, e) => match eval(e, env, mode) {
             Ev::Val(v) => Outcome::Done(set_temp(env, t, v)),
             Ev::Err(f) => Outcome::Fault(f),
@@ -218,6 +222,7 @@ pub open spec fn exec(s: Stm, env: Env, fuel: nat, mode: Mode) -> Outcome
         },
         Stm::Seq(a, b) => match exec(*a, env, fuel, mode) {
             Outcome::Done(env1) => exec(*b, env1, fuel, mode),
+            // a `break`, a fault or a timeout skips `b`
             o => o,
         },
         Stm::If(c, a, b) => match eval(c, env, mode) {
@@ -236,6 +241,8 @@ pub open spec fn exec(s: Stm, env: Env, fuel: nat, mode: Mode) -> Outcome
             } else {
                 match exec(*b, env, (fuel - 1) as nat, mode) {
                     Outcome::Done(env1) => exec(s, env1, (fuel - 1) as nat, mode),
+                    // `break` ends this loop, not the enclosing ones
+                    Outcome::Break(env1) => Outcome::Done(env1),
                     o => o,
                 }
             },

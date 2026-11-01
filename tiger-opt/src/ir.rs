@@ -3,9 +3,9 @@
 //! This is Appel's Tree IR with two simplifications that make the
 //! semantics tractable for verification:
 //!
-//! * control flow is structured (`If`/`While`) instead of `JUMP`/`CJUMP`
-//!   and labels, and relational operators are ordinary binary operators
-//!   producing `0`/`1`;
+//! * control flow is structured (`If`/`While`/`Break`) instead of
+//!   `JUMP`/`CJUMP` and labels, and relational operators are ordinary
+//!   binary operators producing `0`/`1`;
 //! * expressions are pure (no `ESEQ`, no `CALL`), as they are after
 //!   canonicalisation; `MEM` reads and `MOVE(MEM ..)` writes are modelled
 //!   against a memory map.
@@ -49,6 +49,9 @@ pub enum Stm {
     If(Exp, Box<Stm>, Box<Stm>),
     /// Runs the body while the condition is non-zero.
     While(Exp, Box<Stm>),
+    /// Leaves the innermost enclosing `While`.  The type checker rejects a
+    /// `break` outside a loop (`BreakOutsideLoop`).
+    Break,
 }
 
 // ----- size: the code-size measure the growth theorems are stated in ------
@@ -77,6 +80,7 @@ pub open spec fn size(s: Stm) -> nat
         Stm::Seq(a, b) => size(*a) + size(*b),
         Stm::If(c, a, b) => 1 + size_e(c) + size(*a) + size(*b),
         Stm::While(c, b) => 1 + size_e(c) + size(*b),
+        Stm::Break => 1,
     }
 }
 
@@ -161,6 +165,7 @@ pub fn copy_stm(s: &Stm) -> (r: Stm)
         Stm::Seq(a, b) => Stm::Seq(Box::new(copy_stm(a)), Box::new(copy_stm(b))),
         Stm::If(c, a, b) => Stm::If(copy_exp(c), Box::new(copy_stm(a)), Box::new(copy_stm(b))),
         Stm::While(c, b) => Stm::While(copy_exp(c), Box::new(copy_stm(b))),
+        Stm::Break => Stm::Break,
     }
 }
 
@@ -234,6 +239,7 @@ pub fn stm_size(s: &Stm) -> (r: u64)
             let n = exp_size(c) + stm_size(b) + 1;
             if n < SIZE_SAT { n } else { SIZE_SAT }
         },
+        Stm::Break => 1,
     }
 }
 

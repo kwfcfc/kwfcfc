@@ -453,6 +453,7 @@ pub fn simplify_stm(s: Stm, mode: Mode) -> (r: Stm)
 {
     match s {
         Stm::Nop => Stm::Nop,
+        Stm::Break => Stm::Break,
         Stm::Move(t, e) => {
             let ghost e0 = e;
             let e2 = simplify_exp(e, mode);
