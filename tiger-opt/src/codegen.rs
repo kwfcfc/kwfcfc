@@ -14,6 +14,12 @@
 //! rules (`rule_write`, `rule_write2`, `rule_guard`); and the operator
 //! proofs are proof outlines: one rule per instruction, with the
 //! assertion that holds after it in a comment.
+//!
+//! The operator proofs keep `wrap` folded (`hide(wrap)`): its definition
+//! is a `%` by a modulus that depends on `W`, and unfolding it at every
+//! intermediate state makes them slow and sensitive to unrelated changes
+//! in the query.  What they need to know about `wrap` comes from lemmas
+//! such as `lemma_wrap_id` and `lemma_wrap_in_range`.
 use crate::ir::*;
 use crate::lir::*;
 use crate::sem::*;
@@ -373,6 +379,7 @@ proof fn lemma_arith_code(op: BinOp, aop: Arith, oa: Opd, ob: Opd, d: Reg, n: Re
     ensures
         op_code_ok(op, arith_seq(aop, oa, ob, d, mode), oa, ob, Opd::Reg(d), n, (d + 2) as Reg, mode),
 {
+    hide(wrap);
     let w = mode.width;
     let c = arith_seq(aop, oa, ob, d, mode);
     assert forall|st: Env| #[trigger]
@@ -422,6 +429,7 @@ proof fn lemma_cmp_code(op: BinOp, p: Pred, oa: Opd, ob: Opd, d: Reg, n: Reg, mo
     ensures
         op_code_ok(op, seq![Instr::Cmp(p, d, oa, ob)], oa, ob, Opd::Reg(d), n, (d + 1) as Reg, mode),
 {
+    hide(wrap);
     let w = mode.width;
     let c = seq![Instr::Cmp(p, d, oa, ob)];
     assert forall|st: Env| #[trigger]
@@ -532,8 +540,8 @@ proof fn lemma_div_code(oa: Opd, ob: Opd, d: Reg, n: Reg, mode: Mode)
 }
 
 /// Instructions 0-4 of the division code, for a divisor `y != 0`: the
-/// zero check passes, and `q` gets `x / y1`, where `y1` is `y` with `-1`
-/// replaced by `1`.
+/// zero check passes, and `q` gets `x / y1`, which is in range, where `y1`
+/// is `y` with `-1` replaced by `1`.
 proof fn lemma_div_head(oa: Opd, ob: Opd, d: Reg, n: Reg, mode: Mode, st: Env) -> (s4: Env)
     requires
         opd_below(oa, n),
@@ -550,10 +558,12 @@ proof fn lemma_div_head(oa: Opd, ob: Opd, d: Reg, n: Reg, mode: Mode, st: Env) -
             &&& run(c, st, w) == run(from(c, 5), s4, w)
             &&& read_temp(s4, (d + 1) as Reg, w) == bool_val(y == -1)
             &&& read_temp(s4, (d + 3) as Reg, w) == trunc_div(x, y1)
+            &&& in_range(trunc_div(x, y1), w)
             &&& opd_val(oa, s4, w) == x
             &&& agree(st, s4, n, w)
         }),
 {
+    hide(wrap);
     let w = mode.width;
     let c = div_seq(oa, ob, d, mode);
     let (z, m, b1, q) = (d, (d + 1) as Reg, (d + 2) as Reg, (d + 3) as Reg);
@@ -576,7 +586,7 @@ proof fn lemma_div_head(oa: Opd, ob: Opd, d: Reg, n: Reg, mode: Mode, st: Env) -
     // { b1 = y1 },  which is neither 0 nor -1
     lemma_sdiv_safe(x, y1, w);
     let s4 = rule_write(c, 4, q, trunc_div(x, y1), st, s3, n, w);
-    // { q = x / y1 }           (sdiv is defined)
+    // { q = x / y1 },  x / y1 in range     (sdiv is defined)
     s4
 }
 
@@ -601,6 +611,7 @@ proof fn lemma_div_code_at(oa: Opd, ob: Opd, d: Reg, n: Reg, mode: Mode, st: Env
             )
         }),
 {
+    hide(wrap);
     let w = mode.width;
     let c = div_seq(oa, ob, d, mode);
     let (z, m, q, ng, ov, bad, res) = (
@@ -624,7 +635,7 @@ proof fn lemma_div_code_at(oa: Opd, ob: Opd, d: Reg, n: Reg, mode: Mode, st: Env
         return;
     }
     let s4 = lemma_div_head(oa, ob, d, n, mode, st);
-    // { oa = x, m = [y = -1], q = x / y1 }
+    // { oa = x, m = [y = -1], q = x / y1 },  x / y1 in range
     lemma_opd_in_range(oa, st, w);
     lemma_trunc_div_neg_one(x);
     lemma_wrap_in_range(-x, w);
