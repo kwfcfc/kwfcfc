@@ -15,6 +15,7 @@
 //! | `For`                                  | `for_loop`                      |
 //! | `Break`                                | `Break(n)`                      |
 //! | `Call` of a Tiger function             | `Call`, into a temporary        |
+//! | `Call` of `flush` or `exit`            | `RtCall`                        |
 //! | `Let` with function declarations       | functions of the `Prog`         |
 //!
 //! The constructs without an IR node of their own are built here from IR
@@ -56,11 +57,11 @@
 //! saves each earlier argument in a temporary before the statements of a
 //! later one, which may change the earlier one's temporaries or fault.
 //!
-//! `nil`, strings, records, arrays, escaping variables and static links
-//! wait for the memory model.  A static link is then just the first
-//! argument: the caller computes the frame pointer and passes it, so calls
-//! need nothing more.  Calls to the runtime library also need the
-//! semantics to record input and output.
+//! `nil`, strings, records, arrays, the other library functions and
+//! variables of enclosing functions wait for pointers and the memory model.
+//! A nested function's access to an enclosing function's variable will be
+//! an IR construct of its own; static links, a display or lambda lifting are
+//! then choices of code generation, invisible in the IR.
 use crate::ir::*;
 #[allow(unused_imports)] // used only in specifications and proofs
 use crate::refine::*;
@@ -171,12 +172,12 @@ pub open spec fn tiger_while(pre: Stm, c: Exp, body: Stm, env: Env, fuel: nat, m
     decreases fuel,
 {
     if fuel == 0 {
-        Outcome::Timeout
+        Outcome::Timeout(env.world)
     } else {
         let g = (fuel - 1) as nat;
         match exec(pre, env, g, mode, fs) {
             Outcome::Done(env1) => match eval(c, env1, mode) {
-                Ev::Err(f) => Outcome::Fault(f),
+                Ev::Err(f) => Outcome::Fault(f, env1.world),
                 Ev::Val(v) => if v == 0 {
                     Outcome::Done(env1)
                 } else {
@@ -237,67 +238,69 @@ pub proof fn lemma_while_no_pre(c: Exp, body: Stm, mode: Mode)
 {
     let p = Stm::While(c, Box::new(body));
     let q = while_pre(Stm::Nop, c, body);
-    assert forall|fs: Seq<Fun>, env: Env, f: nat| #[trigger]
-        exec(p, env, f, mode, fs) != Outcome::Timeout implies exists|f2: nat|
-        #[trigger] exec(q, env, f2, mode, fs) == exec(p, env, f, mode, fs) by {
+    assert forall|fs: Seq<Fun>, env: Env, f: nat|
+        #![trigger exec(p, env, f, mode, fs)]
+        exists|f2: nat| #[trigger] approx(exec(p, env, f, mode, fs), exec(q, env, f2, mode, fs)) by {
         lemma_no_pre_fwd(c, body, env, f, mode, fs);
     }
     intro_matches(p, q, mode);
-    assert forall|fs: Seq<Fun>, env: Env, f: nat| #[trigger]
-        exec(q, env, f, mode, fs) != Outcome::Timeout implies exists|f2: nat|
-        #[trigger] exec(p, env, f2, mode, fs) == exec(q, env, f, mode, fs) by {
+    assert forall|fs: Seq<Fun>, env: Env, f: nat|
+        #![trigger exec(q, env, f, mode, fs)]
+        exists|f2: nat| #[trigger] approx(exec(q, env, f, mode, fs), exec(p, env, f2, mode, fs)) by {
         lemma_no_pre_bwd(c, body, env, f, mode, fs);
     }
     intro_matches(q, p, mode);
 }
 
-/// `While(c, body)` finishing with fuel `f`: `while_pre` finishes the same
-/// way with `f + 1`.
+/// `while_pre` with fuel `f + 1` gets as far as `While(c, body)` with `f`.
 proof fn lemma_no_pre_fwd(c: Exp, body: Stm, env: Env, f: nat, mode: Mode, fs: Seq<Fun>)
-    requires
-        exec(Stm::While(c, Box::new(body)), env, f, mode, fs) != Outcome::Timeout,
     ensures
-        exec(while_pre(Stm::Nop, c, body), env, f + 1, mode, fs) == exec(
-            Stm::While(c, Box::new(body)),
-            env,
-            f,
-            mode,
-            fs,
-        ),
+        approx(exec(Stm::While(c, Box::new(body)), env, f, mode, fs), exec(while_pre(Stm::Nop, c, body), env, f + 1, mode, fs)),
     decreases f,
 {
     let p = Stm::While(c, Box::new(body));
     let q = while_pre(Stm::Nop, c, body);
     lemma_while_pre(Stm::Nop, c, body, env, f + 1, mode, fs);
+    lemma_approx_refl(exec(p, env, f, mode, fs));
     if let Ev::Val(v) = eval(c, env, mode) {
         if v != 0 {
-            // `p` runs `body` with fuel `f - 1`, `q` with fuel `f`
-            let f1 = (f - 1) as nat;
-            lemma_exec_mono(body, env, f1, f, mode, fs);
-            if let Outcome::Done(env1) = exec(body, env, f1, mode, fs) {
-                lemma_no_pre_fwd(c, body, env1, f1, mode, fs);
-                lemma_while_pre(Stm::Nop, c, body, env1, f, mode, fs);
+            if f > 0 {
+                // `p` runs `body` with fuel `f - 1`, `q` with fuel `f`
+                let f1 = (f - 1) as nat;
+                lemma_exec_mono(body, env, f1, f, mode, fs);
+                match exec(body, env, f1, mode, fs) {
+                    Outcome::Done(env1) => {
+                        lemma_no_pre_fwd(c, body, env1, f1, mode, fs);
+                        lemma_while_pre(Stm::Nop, c, body, env1, f, mode, fs);
+                    },
+                    Outcome::Timeout(w) => {
+                        // the rest of `q` only adds events
+                        if let Outcome::Done(env2) = exec(body, env, f, mode, fs) {
+                            lemma_while_pre(Stm::Nop, c, body, env2, f, mode, fs);
+                            lemma_events_grow(q, env2, f, mode, fs);
+                            lemma_prefix_trans(w.events, env2.world.events, events_of(exec(q, env2, f, mode, fs)));
+                        }
+                    },
+                    _ => {},
+                }
+            } else {
+                // { p is out of fuel; q goes on from env }
+                lemma_events_grow(q, env, 1, mode, fs);
             }
         }
     }
 }
 
-/// `while_pre` finishing with fuel `f`: `While(c, body)` finishes the same
-/// way with `f`.
+/// `While(c, body)` gets as far as `while_pre` with the same fuel.
 proof fn lemma_no_pre_bwd(c: Exp, body: Stm, env: Env, f: nat, mode: Mode, fs: Seq<Fun>)
-    requires
-        exec(while_pre(Stm::Nop, c, body), env, f, mode, fs) != Outcome::Timeout,
     ensures
-        exec(Stm::While(c, Box::new(body)), env, f, mode, fs) == exec(
-            while_pre(Stm::Nop, c, body),
-            env,
-            f,
-            mode,
-            fs,
-        ),
+        approx(exec(while_pre(Stm::Nop, c, body), env, f, mode, fs), exec(Stm::While(c, Box::new(body)), env, f, mode, fs)),
     decreases f,
 {
+    let p = Stm::While(c, Box::new(body));
     lemma_while_pre(Stm::Nop, c, body, env, f, mode, fs);
+    lemma_approx_refl(exec(p, env, f, mode, fs));
+    lemma_events_grow(p, env, f, mode, fs);
     if f > 0 {
         let f1 = (f - 1) as nat;
         if let Ev::Val(v) = eval(c, env, mode) {
@@ -379,11 +382,11 @@ pub open spec fn tiger_for(
     fs: Seq<Fun>,
 ) -> Outcome {
     match eval(lo, env, mode) {
-        Ev::Err(f) => Outcome::Fault(f),
+        Ev::Err(f) => Outcome::Fault(f, env.world),
         Ev::Val(l) => {
             let env1 = set_temp(env, i, l);
             match eval(hi, env1, mode) {
-                Ev::Err(f) => Outcome::Fault(f),
+                Ev::Err(f) => Outcome::Fault(f, env1.world),
                 Ev::Val(u) => {
                     let env2 = set_temp(env1, h, u);
                     if l <= u {
@@ -413,7 +416,7 @@ pub open spec fn tiger_for_from(
     decreases fuel,
 {
     if fuel == 0 {
-        Outcome::Timeout
+        Outcome::Timeout(env.world)
     } else {
         let g = (fuel - 1) as nat;
         match exec(body, env, g, mode, fs) {

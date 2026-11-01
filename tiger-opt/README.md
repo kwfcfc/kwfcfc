@@ -37,7 +37,11 @@ expressions are pure apart from faults:
   type checker rejects a `break` outside a loop;
 - `Call(d, f, args)`, a call of function `f`, whose result goes to the
   temporary `d` if given. Calls are statements, as after Appel's
-  canonicalisation, so expressions stay pure.
+  canonicalisation, so expressions stay pure;
+- `RtCall(d, f, args)`, a call of the runtime library. So far `f` is
+  `Flush` or `Exit`, the library functions that take and return integers;
+  the string functions come with pointers. `RUNTIME_SPEC.md` at the
+  repository root specifies the library.
 
 A program (`Prog`) is a table of functions and a main statement. A
 function (`Fun`) has parameters, a body and a result expression, which is
@@ -61,12 +65,24 @@ behaviour.** Arithmetic is set by a `Mode`:
 
 Division by zero is always a runtime error. Expressions are evaluated
 left to right. Statements run under a fuel budget that each loop
-iteration and each call uses up, so a run ends in `Done(state)`, `Fault(DivByZero |
-Overflow)` or `Timeout`, or in `Break(n, state)` when a `break` leaves the
-statement with `n` more loops to leave. `Seq` skips the rest of the
-sequence, and each enclosing `While` ends with `Done(state)` on
-`Break(0, state)` and passes `Break(n + 1, state)` on as
-`Break(n, state)`.
+iteration and each call uses up.
+
+The state includes the outside world: the events so far (`Out`, `Flush`
+and `In`) and the input not yet read. A run ends in one of these
+outcomes, each of which keeps the world, so the events before a fault, an
+`exit` or the end of the fuel are observable too:
+
+- `Done(state)`;
+- `Fault(DivByZero | Overflow, world)`;
+- `Exit(code, world)`, from `exit(code)`, which ends the whole program;
+- `Timeout(world)`, out of fuel;
+- `Break(n, state)`, when a `break` leaves the statement with `n` more
+  loops to leave. `Seq` skips the rest of the sequence, and each
+  enclosing `While` ends with `Done(state)` on `Break(0, state)` and
+  passes `Break(n + 1, state)` on as `Break(n, state)`.
+
+Runtime calls use no fuel. `flush()` adds a `Flush` event, and `exit(i)`
+ends in `Exit(i, world)`.
 
 Statements run against a table of functions. A call evaluates its
 arguments left to right and runs the function's body from a state of its
@@ -88,15 +104,27 @@ function body ends in a `break`. Lowering is not verified, so
 `check_prog`, proved to compute `wf_prog`, checks what it produces.
 
 The correctness criterion is `equiv(p, q, mode)` (`src/refine.rs`): under
-every table of functions, every run of either statement that finishes,
-whether it terminates, breaks or faults, is matched by a run of the other
-that finishes the same way. `theorem_equiv_sound` proves what this means:
-**from every state, `p` and `q` terminate with the same final states,
-break with the same levels and states, fault with the same errors, and
-diverge together.** `equiv` is reflexive, symmetric and transitive.
-Comparing `Break` outcomes is what makes `equiv` hold for loop bodies,
-not only for whole programs. For whole programs, whose functions the
-optimiser changes too, see [Programs](#programs).
+every table of functions and from every state, every run of either
+statement is matched by a run of the other that gets at least as far
+(`approx`). A finished run must be matched by one that finishes the same
+way; a run that ran out of fuel, by one with at least its events.
+`theorem_equiv_sound` proves what this means: **from every state, `p` and
+`q` terminate with the same final states, break with the same levels and
+states, fault and exit the same way after the same events, diverge
+together, and get through the same finite sequences of events.** So a
+loop that flushes forever is not equivalent to one that loops silently.
+`equiv` is reflexive, symmetric and transitive. Comparing `Break`
+outcomes is what makes `equiv` hold for loop bodies, not only for whole
+programs. For whole programs, whose functions the optimiser changes too,
+see [Programs](#programs).
+
+Two lemmas carry the events through the proofs: a run never takes back
+events (`lemma_events_grow`), and more fuel never loses progress
+(`lemma_exec_mono`: the run with more fuel gets at least as far). A pass
+that does not move or drop runtime calls passes the world along, as it
+passes the table of functions: the lock-step passes needed no change, and
+the simulations of `Unroll` and of `prog.rs` gained the cases where a run
+runs out of fuel.
 
 ## From the Tiger AST
 
@@ -176,8 +204,8 @@ result the code size at most doubles, and each loop adds at most
 `max_body + 1` nodes. Both copies of `b` are inside the same `While`, so a
 `break` in either copy leaves the same loops as in the original. The
 unrolled loop needs less fuel, so the proof is a simulation in both
-directions: the unrolled program finishes like the original with the same
-fuel, and the original finishes like the unrolled one with twice the fuel.
+directions: the unrolled program gets as far as the original with the same
+fuel, and the original as far as the unrolled one with twice the fuel.
 
 ## Pipelines
 
@@ -269,7 +297,10 @@ on `x * 0` or the `Wrap` check on reassociation is removed. Other tests
 run the Tiger constructs: `>` with faulting operands, a `break` in a
 `while` condition, and `for` up to `MAX`. The naive
 `while i <= hi do (body; i := i + 1)` fails that last test: it overflows
-under `Trap` and never ends under `Wrap`. The interpreter runs calls too,
+under `Trap` and never ends under `Wrap`. The interpreter also keeps the
+events, and the random tests check `approx` in both directions, so a run
+that runs out of fuel must keep its events too: if `FoldBranches` dropped
+`flush()`, both random tests would fail. The interpreter runs calls too,
 and a random test optimises programs of three functions and a main
 statement with `optimize_prog`. It fails if `optimize_prog` drops the
 parameters or changes a result. It also checks that well-formed programs
@@ -285,10 +316,10 @@ keeps `-1` away from `sdiv` is removed, the test reports
 
 ## Limitations
 
-- The IR covers integer code with structured control flow and calls of
-  Tiger functions. Strings, arrays, records, escaping variables and static
-  links wait for a memory model. Calls to the runtime library also need
-  the semantics to record input and output. There is no lowering from the
+- The IR covers integer code with structured control flow, calls of
+  Tiger functions, and the runtime calls `flush` and `exit`. Strings,
+  arrays, records, non-local variables and the rest of the runtime library
+  wait for pointers and a memory model. There is no lowering from the
   checked AST yet.
 - Codegen covers straight-line code only, without calls. The emitter from the model to
   inkwell is not written yet: it waits for LLVM in the dev shell

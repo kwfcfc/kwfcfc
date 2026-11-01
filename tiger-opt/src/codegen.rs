@@ -64,6 +64,7 @@ pub open spec fn stm_below(s: Stm, n: Reg) -> bool
         Stm::While(c, b) => exp_below(c, n) && stm_below(*b, n),
         Stm::Break(_) => true,
         Stm::Call(d, _, a) => (d matches Some(t) ==> t < n) && args_below(a, n),
+        Stm::RtCall(d, _, a) => (d matches Some(t) ==> t < n) && args_below(a, n),
     }
 }
 
@@ -134,6 +135,7 @@ proof fn lemma_stm_below_mono(s: Stm, n: Reg, m: Reg)
             lemma_stm_below_mono(*b, n, m);
         },
         Stm::Call(_, _, a) => lemma_args_below_mono(a, n, m),
+        Stm::RtCall(_, _, a) => lemma_args_below_mono(a, n, m),
         _ => {},
     }
 }
@@ -940,7 +942,7 @@ pub open spec fn straight(s: Stm) -> bool
 /// - if `s` ends in `env2`:   `{ st } is { agree(env2, ·, base) }`
 /// - if `s` faults with `f`:  `{ st } is { fault f }`
 ///
-/// Straight-line code neither breaks nor times out.
+/// Straight-line code neither breaks, exits nor times out.
 pub open spec fn stm_code_ok_at(
     s: Stm,
     is: Seq<Instr>,
@@ -954,9 +956,10 @@ pub open spec fn stm_code_ok_at(
     let w = mode.width;
     match exec(s, env, f, mode, fs) {
         Outcome::Done(env2) => run(is, st, w) is Ok && agree(env2, run(is, st, w)->Ok_0, base, w),
-        Outcome::Fault(e) => run(is, st, w) == LRes::Fault(e),
+        Outcome::Fault(e, _) => run(is, st, w) == LRes::Fault(e),
         Outcome::Break(_, _) => false,
-        Outcome::Timeout => false,
+        Outcome::Exit(_, _) => false,
+        Outcome::Timeout(_) => false,
     }
 }
 

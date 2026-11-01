@@ -6,7 +6,7 @@
 //! the specification and what was meant (and to show the rules firing).
 use std::cell::Cell;
 use std::collections::HashMap;
-use tiger_opt::ir::{Args, BinOp, Exp, Fun, Prog, Stm, args_of, copy_exp, copy_stm};
+use tiger_opt::ir::{Args, BinOp, Exp, Fun, Prog, Rt, Stm, args_of, copy_exp, copy_stm};
 use tiger_opt::pipeline::{Pass, optimize, run_pipeline};
 use tiger_opt::prog::optimize_prog;
 use tiger_opt::sem::{Fault, Mode, Overflow, Width};
@@ -15,18 +15,42 @@ use tiger_opt::wf::check_prog;
 
 // ----- reference interpreter (mirrors src/sem.rs) --------------------------
 
+#[derive(Clone, Debug, PartialEq)]
+enum Event {
+    Flush,
+}
+
 #[derive(Clone, Debug, PartialEq, Default)]
 struct Env {
     temps: HashMap<u32, i64>,
     mem: HashMap<i64, i64>,
+    /// The events so far (the world; no input is read yet).
+    events: Vec<Event>,
 }
 
+/// Every outcome keeps the events, as in `src/sem.rs`.
 #[derive(Clone, Debug, PartialEq)]
 enum Outcome {
     Done(Env),
     Break(u32, Env),
-    Fault(&'static str),
-    Timeout,
+    Fault(&'static str, Vec<Event>),
+    Exit(i128, Vec<Event>),
+    Timeout(Vec<Event>),
+}
+
+fn events(o: &Outcome) -> &[Event] {
+    match o {
+        Outcome::Done(e) | Outcome::Break(_, e) => &e.events,
+        Outcome::Fault(_, w) | Outcome::Exit(_, w) | Outcome::Timeout(w) => w,
+    }
+}
+
+/// `b` gets at least as far as `a` (`approx` in `src/sem.rs`).
+fn approx(a: &Outcome, b: &Outcome) -> bool {
+    match a {
+        Outcome::Timeout(w) => events(b).starts_with(w),
+        _ => a == b,
+    }
 }
 
 fn fault_name(f: Fault) -> &'static str {
@@ -120,7 +144,7 @@ fn run(s: &Stm, env: Env, fuel: u64, mode: Mode, funs: &[Fun]) -> Outcome {
                 env.temps.insert(*t, v as i64);
                 Outcome::Done(env)
             }
-            Err(f) => Outcome::Fault(fault_name(f)),
+            Err(f) => Outcome::Fault(fault_name(f), env.events.clone()),
         },
         Stm::Store(a, v) => match eval(a, &env, mode).and_then(|a| Ok((a, eval(v, &env, mode)?))) {
             Ok((a, v)) => {
@@ -128,7 +152,7 @@ fn run(s: &Stm, env: Env, fuel: u64, mode: Mode, funs: &[Fun]) -> Outcome {
                 env.mem.insert(a as i64, v as i64);
                 Outcome::Done(env)
             }
-            Err(f) => Outcome::Fault(fault_name(f)),
+            Err(f) => Outcome::Fault(fault_name(f), env.events.clone()),
         },
         Stm::Seq(a, b) => match run(a, env, fuel, mode, funs) {
             Outcome::Done(env) => run(b, env, fuel, mode, funs),
@@ -137,30 +161,30 @@ fn run(s: &Stm, env: Env, fuel: u64, mode: Mode, funs: &[Fun]) -> Outcome {
         Stm::If(c, a, b) => match eval(c, &env, mode) {
             Ok(0) => run(b, env, fuel, mode, funs),
             Ok(_) => run(a, env, fuel, mode, funs),
-            Err(f) => Outcome::Fault(fault_name(f)),
+            Err(f) => Outcome::Fault(fault_name(f), env.events.clone()),
         },
         Stm::While(c, b) => match eval(c, &env, mode) {
             Ok(0) => Outcome::Done(env),
-            Ok(_) if fuel == 0 => Outcome::Timeout,
+            Ok(_) if fuel == 0 => Outcome::Timeout(env.events),
             Ok(_) => match run(b, env, fuel - 1, mode, funs) {
                 Outcome::Done(env) => run(s, env, fuel - 1, mode, funs),
                 Outcome::Break(0, env) => Outcome::Done(env),
                 Outcome::Break(n, env) => Outcome::Break(n - 1, env),
                 o => o,
             },
-            Err(f) => Outcome::Fault(fault_name(f)),
+            Err(f) => Outcome::Fault(fault_name(f), env.events.clone()),
         },
         // the callee starts with only its parameters set and shares memory;
         // a call uses one unit of fuel, and a missing function never returns
         Stm::Call(d, k, a) => match eval_args(a, &env, mode) {
-            Err(f) => Outcome::Fault(fault_name(f)),
+            Err(f) => Outcome::Fault(fault_name(f), env.events.clone()),
             Ok(vs) => {
-                let Some(fun) = funs.get(*k as usize) else { return Outcome::Timeout };
+                let Some(fun) = funs.get(*k as usize) else { return Outcome::Timeout(env.events) };
                 if fuel == 0 {
-                    return Outcome::Timeout;
+                    return Outcome::Timeout(env.events);
                 }
                 CALLS.with(|c| c.set(c.get() + 1));
-                let mut callee = Env { temps: HashMap::new(), mem: env.mem.clone() };
+                let mut callee = Env { temps: HashMap::new(), mem: env.mem.clone(), events: env.events.clone() };
                 for (p, v) in fun.params.iter().zip(&vs) {
                     callee.temps.insert(*p, *v as i64);
                 }
@@ -169,9 +193,9 @@ fn run(s: &Stm, env: Env, fuel: u64, mode: Mode, funs: &[Fun]) -> Outcome {
                     o => return o,
                 };
                 match eval(&fun.result, &end, mode) {
-                    Err(f) => Outcome::Fault(fault_name(f)),
+                    Err(f) => Outcome::Fault(fault_name(f), end.events),
                     Ok(v) => {
-                        let mut env = Env { temps: env.temps, mem: end.mem };
+                        let mut env = Env { temps: env.temps, mem: end.mem, events: end.events };
                         if let Some(t) = d {
                             env.temps.insert(*t, v as i64);
                         }
@@ -179,6 +203,18 @@ fn run(s: &Stm, env: Env, fuel: u64, mode: Mode, funs: &[Fun]) -> Outcome {
                     }
                 }
             }
+        },
+        // the runtime library: no fuel
+        Stm::RtCall(_, f, a) => match eval_args(a, &env, mode) {
+            Err(e) => Outcome::Fault(fault_name(e), env.events.clone()),
+            Ok(vs) => match f {
+                Rt::Flush => {
+                    let mut env = env;
+                    env.events.push(Event::Flush);
+                    Outcome::Done(env)
+                }
+                Rt::Exit => Outcome::Exit(vs.first().copied().unwrap_or(0), env.events),
+            },
         },
     }
 }
@@ -200,7 +236,7 @@ fn size(s: &Stm) -> u64 {
         Stm::If(c, a, b) => 1 + size_e(c) + size(a) + size(b),
         Stm::While(c, b) => 1 + size_e(c) + size(b),
         Stm::Break(_) => 1,
-        Stm::Call(_, _, a) => {
+        Stm::Call(_, _, a) | Stm::RtCall(_, _, a) => {
             let mut n = 1;
             let mut a = a;
             while let Args::Cons(e, rest) = a {
@@ -435,8 +471,8 @@ fn for_loops_run_from_lo_to_hi() {
         let step = seq(mv(2, bin(Add, t(2), c(1))), mv(0, bin(Add, t(0), c(1))));
         let naive = seq(mv(0, c(max - 1)), while_(bin(Le, t(0), c(max)), step));
         let expect = match mode.overflow {
-            Overflow::Trap => Outcome::Fault("overflow"),
-            Overflow::Wrap => Outcome::Timeout,
+            Overflow::Trap => Outcome::Fault("overflow", vec![]),
+            Overflow::Wrap => Outcome::Timeout(vec![]),
         };
         assert_eq!(exec(&naive, Env::default(), 64, mode), expect);
     }
@@ -451,7 +487,7 @@ fn for_loops_run_from_lo_to_hi() {
     let div0 = || bin(Div, c(1), c(0));
     let ovf = || bin(Mul, c(i64::MIN), c(2));
     let prog = mk_for(0, 1, div0(), ovf(), Stm::Nop);
-    assert_eq!(exec(&prog, Env::default(), 64, TRAP64), Outcome::Fault("div0"));
+    assert_eq!(exec(&prog, Env::default(), 64, TRAP64), Outcome::Fault("div0", vec![]));
     // `Break(0)` in the body ends the `for`
     let body = seq(if_(bin(Eq, t(0), c(4)), Stm::Break(0), Stm::Nop), mv(2, bin(Add, t(2), c(1))));
     let out = exec(&mk_for(0, 1, c(1), c(10), body), Env::default(), 64, WRAP64);
@@ -505,20 +541,24 @@ fn calls_bind_parameters_and_share_memory() {
     let out = run(&call(Some(3), 0, vec![c(6), c(7)]), env, 8, WRAP64, &funs);
     // the caller's temporaries stay, its destination gets the result, and
     // the callee's store is visible
-    let end = Env { temps: HashMap::from([(0, 10), (7, 100), (3, 42)]), mem: HashMap::from([(0, 6)]) };
+    let end = Env {
+        temps: HashMap::from([(0, 10), (7, 100), (3, 42)]),
+        mem: HashMap::from([(0, 6)]),
+        ..Env::default()
+    };
     assert_eq!(out, Outcome::Done(end));
     // the arguments are evaluated left to right, before the call
     let div0 = || bin(Div, c(1), c(0));
     let ovf = || bin(Mul, c(i64::MIN), c(2));
     let out = run(&call(None, 0, vec![div0(), ovf()]), Env::default(), 8, TRAP64, &funs);
-    assert_eq!(out, Outcome::Fault("div0"));
+    assert_eq!(out, Outcome::Fault("div0", vec![]));
     // a fault in the result is the call's
     let g = Fun { params: vec![0], body: Stm::Nop, result: bin(Div, c(1), t(0)) };
     let out = run(&call(Some(0), 0, vec![c(0)]), Env::default(), 8, WRAP64, &[g]);
-    assert_eq!(out, Outcome::Fault("div0"));
+    assert_eq!(out, Outcome::Fault("div0", vec![]));
     // a call uses one unit of fuel, and a missing function never returns
-    assert_eq!(run(&call(None, 0, vec![c(1), c(2)]), Env::default(), 0, WRAP64, &funs), Outcome::Timeout);
-    assert_eq!(run(&call(None, 1, vec![]), Env::default(), 8, WRAP64, &funs), Outcome::Timeout);
+    assert_eq!(run(&call(None, 0, vec![c(1), c(2)]), Env::default(), 0, WRAP64, &funs), Outcome::Timeout(vec![]));
+    assert_eq!(run(&call(None, 1, vec![]), Env::default(), 8, WRAP64, &funs), Outcome::Timeout(vec![]));
 }
 
 /// fact(n) = (if n <= 1 then r := 1 else (r := fact(n - 1); r := n * r); r)
@@ -533,13 +573,13 @@ fn recursion_uses_fuel() {
     let funs = [fact()];
     let prog = call(Some(2), 0, vec![c(5)]);
     // five nested calls need fuel 5
-    assert_eq!(run(&prog, Env::default(), 4, WRAP64, &funs), Outcome::Timeout);
+    assert_eq!(run(&prog, Env::default(), 4, WRAP64, &funs), Outcome::Timeout(vec![]));
     let end = Env { temps: HashMap::from([(2, 120)]), ..Env::default() };
     assert_eq!(run(&prog, Env::default(), 5, WRAP64, &funs), Outcome::Done(end));
     // endless recursion times out for every fuel
     let forever = [Fun { params: vec![], body: call(None, 0, vec![]), result: c(0) }];
     for fuel in [0, 10, 100] {
-        assert_eq!(run(&call(None, 0, vec![]), Env::default(), fuel, WRAP64, &forever), Outcome::Timeout);
+        assert_eq!(run(&call(None, 0, vec![]), Env::default(), fuel, WRAP64, &forever), Outcome::Timeout(vec![]));
     }
 }
 
@@ -554,6 +594,36 @@ fn optimize_prog_optimises_every_function() {
     assert_eq!(format!("{:?}", opt.funs[0].result), "Temp(1)");
     let end = Env { temps: HashMap::from([(2, 7)]), ..Env::default() };
     assert_eq!(run(&opt.main, Env::default(), 4, WRAP64, &opt.funs), Outcome::Done(end));
+}
+
+// ----- the outside world ---------------------------------------------------
+
+fn flush() -> Stm {
+    Stm::RtCall(None, Rt::Flush, Args::Nil)
+}
+
+#[test]
+fn events_and_exit_are_observable() {
+    use BinOp::*;
+    // `while 1 do flush()` and `while 1 do ()` both run out of every fuel,
+    // but only the first produces events: they are not equivalent
+    let loud = while_(c(1), flush());
+    let quiet = while_(c(1), Stm::Nop);
+    assert_eq!(exec(&loud, Env::default(), 3, WRAP64), Outcome::Timeout(vec![Event::Flush; 3]));
+    assert_eq!(exec(&quiet, Env::default(), 3, WRAP64), Outcome::Timeout(vec![]));
+    // the events before a fault are kept
+    let prog = seq(flush(), mv(0, bin(Div, c(1), c(0))));
+    assert_eq!(exec(&prog, Env::default(), 0, WRAP64), Outcome::Fault("div0", vec![Event::Flush]));
+    // `exit` in a function ends the whole program
+    let exit3 = Stm::RtCall(None, Rt::Exit, args_of(vec![c(3)]));
+    let f = Fun { params: vec![], body: seq(flush(), exit3), result: c(0) };
+    let main = seq(call(None, 0, vec![]), mv(0, c(99)));
+    assert_eq!(run(&main, Env::default(), 4, WRAP64, &[f]), Outcome::Exit(3, vec![Event::Flush]));
+    // unrolling keeps every flush, in order
+    let lp = || seq(mv(0, c(0)), while_(bin(Lt, t(0), c(3)), seq(flush(), mv(0, bin(Add, t(0), c(1))))));
+    let out = optimize(&vec![Pass::Unroll { max_body: 100 }], lp(), WRAP64);
+    assert_eq!(events(&exec(&out, Env::default(), 8, WRAP64)), &[Event::Flush, Event::Flush, Event::Flush]);
+    assert_eq!(exec(&out, Env::default(), 8, WRAP64), exec(&lp(), Env::default(), 8, WRAP64));
 }
 
 #[test]
@@ -574,6 +644,10 @@ fn check_prog_follows_the_type_checker() {
     assert!(!ok(vec![g()], while_(c(1), call(None, 0, vec![]))));
     // `Break(1)` in a `while` condition belongs to the enclosing loop
     assert!(ok(vec![], while_(c(1), mk_while_pre(Stm::Break(1), c(1), Stm::Nop))));
+    // the runtime functions take their own numbers of arguments
+    assert!(ok(vec![], Stm::RtCall(None, Rt::Exit, args_of(vec![c(0)]))));
+    assert!(!ok(vec![], Stm::RtCall(None, Rt::Exit, Args::Nil)));
+    assert!(!ok(vec![], Stm::RtCall(Some(0), Rt::Flush, Args::Nil)));
 }
 
 #[test]
@@ -657,7 +731,12 @@ fn gen_stm_in(r: &mut Rng, depth: u32, callees: std::ops::Range<u32>) -> Stm {
         1 => Stm::Store(gen_exp(r, 1), gen_exp(r, 2)),
         2 => seq(gen_stm(r, depth - 1), gen_stm(r, depth - 1)),
         3 => if_(gen_exp(r, 2), gen_stm(r, depth - 1), gen_stm(r, depth - 1)),
-        4 => Stm::Nop,
+        // `flush()`, a conditional `exit`, or nothing
+        4 => match r.below(4) {
+            0 => Stm::RtCall(None, Rt::Flush, Args::Nil),
+            1 => if_(gen_exp(r, 1), Stm::RtCall(None, Rt::Exit, args_of(vec![gen_exp(r, 1)])), Stm::Nop),
+            _ => Stm::Nop,
+        },
         // a conditional `break`; outside a loop it ends the program
         5 => if_(gen_exp(r, 1), Stm::Break([0, 0, 1][r.below(3) as usize]), Stm::Nop),
         // a `for` on temporaries of its own; the bounds are small, or may fault
@@ -754,14 +833,10 @@ fn random_programs_with_functions_are_equivalent() {
             let a = run(&prog.main, env.clone(), fuel, mode, &prog.funs);
             let b = run(&opt.main, env.clone(), fuel, mode, &opt.funs);
             // as for statements: the same fuel one way, twice the other way
-            if a != Outcome::Timeout {
-                finished += 1;
-                assert_eq!(b, a, "{mode:?} {shown}\n=> {opt:?}\n{env:?}");
-            }
-            if b != Outcome::Timeout {
-                let a2 = run(&prog.main, env.clone(), 2 * fuel, mode, &prog.funs);
-                assert_eq!(a2, b, "{mode:?} {shown}\n=> {opt:?}\n{env:?}");
-            }
+            finished += !matches!(a, Outcome::Timeout(_)) as u32;
+            assert!(approx(&a, &b), "{mode:?} {shown}\n=> {opt:?}\n{env:?}\n{a:?}\n{b:?}");
+            let a2 = run(&prog.main, env.clone(), 2 * fuel, mode, &prog.funs);
+            assert!(approx(&b, &a2), "{mode:?} {shown}\n=> {opt:?}\n{env:?}\n{b:?}\n{a2:?}");
         }
     }
     let calls = CALLS.with(|c| c.get()) - calls_before;
@@ -783,6 +858,7 @@ fn random_programs_are_equivalent() {
     let fuel = 64;
     let mut r = Rng(0x5eed_1234_abcd_0001);
     let (mut finished, mut faulted, mut broke, mut changed) = (0, 0, 0, 0);
+    let (mut exited, mut flushed) = (0, 0);
     for _ in 0..4000 {
         let mode = MODES[r.below(4) as usize];
         let prog = gen_stm(&mut r, 3);
@@ -798,25 +874,28 @@ fn random_programs_are_equivalent() {
             let env = gen_env(&mut r);
             let a = exec(orig, env.clone(), fuel, mode);
             let b = exec(opt, env.clone(), fuel, mode);
-            // the optimised program finishes like the original, with the
-            // same fuel ...
-            if a != Outcome::Timeout {
+            // the optimised program gets as far as the original with the
+            // same fuel: it finishes the same way, or, if the original runs
+            // out of fuel, it has at least the original's events ...
+            if !matches!(a, Outcome::Timeout(_)) {
                 finished += 1;
-                faulted += matches!(a, Outcome::Fault(_)) as u32;
+                faulted += matches!(a, Outcome::Fault(..)) as u32;
                 broke += matches!(a, Outcome::Break(..)) as u32;
-                assert_eq!(b, a, "{mode:?} {shown}\n=> {opt:?}\n{env:?}");
+                exited += matches!(a, Outcome::Exit(..)) as u32;
             }
-            // ... and the original finishes like the optimised one with
+            flushed += !events(&a).is_empty() as u32;
+            assert!(approx(&a, &b), "{mode:?} {shown}\n=> {opt:?}\n{env:?}\n{a:?}\n{b:?}");
+            // ... and the original gets as far as the optimised one with
             // twice the fuel (one unrolling pass)
-            if b != Outcome::Timeout {
-                let a2 = exec(orig, env.clone(), 2 * fuel, mode);
-                assert_eq!(a2, b, "{mode:?} {shown}\n=> {opt:?}\n{env:?}");
-            }
+            let a2 = exec(orig, env.clone(), 2 * fuel, mode);
+            assert!(approx(&b, &a2), "{mode:?} {shown}\n=> {opt:?}\n{env:?}\n{b:?}\n{a2:?}");
         }
     }
     // make sure the test is not vacuous
     assert!(finished > 4000, "only {finished} finished runs");
     assert!(faulted > 500, "only {faulted} faulting runs");
     assert!(broke > 500, "only {broke} runs ending in a break");
+    assert!(exited > 100, "only {exited} runs ending in exit");
+    assert!(flushed > 500, "only {flushed} runs with events");
     assert!(changed > 1000, "only {changed} programs changed");
 }

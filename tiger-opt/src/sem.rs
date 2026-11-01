@@ -7,11 +7,17 @@
 //!
 //! Expressions evaluate left to right to a value or a fault.  Statements run
 //! under a fuel bound that each loop iteration and each call uses up, so an
-//! execution ends in `Done`, `Fault`, or `Timeout` (out of fuel; a
-//! diverging program times out for every fuel), or in `Break(n, ·)` when a
-//! `break` leaves the statement with `n` more loops to leave: each
-//! enclosing `While` ends with `Done` on `Break(0, ·)` and passes
-//! `Break(n + 1, ·)` on as `Break(n, ·)`.
+//! execution ends in `Done`, `Fault`, `Exit` (from `exit`), or `Timeout`
+//! (out of fuel; a diverging program times out for every fuel), or in
+//! `Break(n, ·)` when a `break` leaves the statement with `n` more loops to
+//! leave: each enclosing `While` ends with `Done` on `Break(0, ·)` and
+//! passes `Break(n + 1, ·)` on as `Break(n, ·)`.
+//!
+//! The state includes the outside world (`World`): the events so far and
+//! the input not yet read.  Every outcome keeps it, so the events before a
+//! fault, an `exit` or the end of the fuel are observable.  `approx` orders
+//! outcomes by how far a run got; `lemma_exec_mono` shows that more fuel
+//! never loses progress.
 //!
 //! Statements run against a table of functions, `fs`.  A call evaluates its
 //! arguments left to right and runs the function's body from a state of its
@@ -72,20 +78,94 @@ pub enum Evs {
     Err(Fault),
 }
 
-/// Machine state: temporaries and memory.  Absent entries read as `0`.
-/// Values are stored as `i64` and truncated to the target width when read.
+/// An observable event.
+pub enum Event {
+    /// Bytes written to standard output.
+    Out(Seq<u8>),
+    /// Standard output flushed.
+    Flush,
+    /// A byte read from standard input, or the end of the input.
+    In(Option<u8>),
+}
+
+/// The program's dealings with the outside world: the events so far, and
+/// the input not yet read.
+pub struct World {
+    pub events: Seq<Event>,
+    pub input: Seq<u8>,
+}
+
+/// Machine state: temporaries, memory and the outside world.  Absent
+/// entries read as `0`.  Values are stored as `i64` and truncated to the
+/// target width when read.
 pub struct Env {
     pub temps: Map<Temp, i64>,
     pub mem: Map<i64, i64>,
+    pub world: World,
 }
 
+/// How a run ends.  Every outcome keeps the outside world, so the events
+/// before a fault, an `exit` or the end of the fuel are observable too.
 pub enum Outcome {
     Done(Env),
     /// A `break` left the statement in this state, and still has to leave
     /// this many enclosing loops after the innermost one.
     Break(nat, Env),
-    Fault(Fault),
-    Timeout,
+    Fault(Fault, World),
+    /// `exit(code)` ended the program.
+    Exit(int, World),
+    /// Out of fuel.
+    Timeout(World),
+}
+
+pub open spec fn events_of(o: Outcome) -> Seq<Event> {
+    match o {
+        Outcome::Done(env) => env.world.events,
+        Outcome::Break(_, env) => env.world.events,
+        Outcome::Fault(_, w) => w.events,
+        Outcome::Exit(_, w) => w.events,
+        Outcome::Timeout(w) => w.events,
+    }
+}
+
+/// `a` is a prefix of `b`.
+pub open spec fn prefix(a: Seq<Event>, b: Seq<Event>) -> bool {
+    a.len() <= b.len() && forall|i: int| 0 <= i < a.len() ==> a[i] == b[i]
+}
+
+/// `o2` gets at least as far as `o1`: if `o1` ran out of fuel, `o2` has at
+/// least its events; otherwise the two are the same.
+pub open spec fn approx(o1: Outcome, o2: Outcome) -> bool {
+    match o1 {
+        Outcome::Timeout(w) => prefix(w.events, events_of(o2)),
+        _ => o1 == o2,
+    }
+}
+
+pub proof fn lemma_prefix_trans(a: Seq<Event>, b: Seq<Event>, c: Seq<Event>)
+    requires
+        prefix(a, b),
+        prefix(b, c),
+    ensures
+        prefix(a, c),
+{
+    assert forall|i: int| 0 <= i < a.len() implies a[i] == c[i] by {
+        assert(a[i] == b[i]);
+    }
+}
+
+pub proof fn lemma_approx_trans(o1: Outcome, o2: Outcome, o3: Outcome)
+    requires
+        approx(o1, o2),
+        approx(o2, o3),
+    ensures
+        approx(o1, o3),
+{
+    if let Outcome::Timeout(w) = o1 {
+        if let Outcome::Timeout(w2) = o2 {
+            lemma_prefix_trans(w.events, w2.events, events_of(o3));
+        }
+    }
 }
 
 pub open spec fn bits(w: Width) -> nat {
@@ -232,12 +312,12 @@ pub open spec fn eval_args(a: Args, env: Env, mode: Mode) -> Evs
 /// about nested map updates; `lemma_set_temp` gives its meaning.
 #[verifier::opaque]
 pub open spec fn set_temp(env: Env, t: Temp, v: int) -> Env {
-    Env { temps: env.temps.insert(t, v as i64), mem: env.mem }
+    Env { temps: env.temps.insert(t, v as i64), mem: env.mem, world: env.world }
 }
 
 #[verifier::opaque]
 pub open spec fn set_mem(env: Env, addr: int, v: int) -> Env {
-    Env { temps: env.temps, mem: env.mem.insert(addr as i64, v as i64) }
+    Env { temps: env.temps, mem: env.mem.insert(addr as i64, v as i64), world: env.world }
 }
 
 /// Bind parameters to values, in order.  (A well-formed program passes one
@@ -252,19 +332,19 @@ pub open spec fn bind(ps: Seq<Temp>, vs: Seq<int>, env: Env) -> Env
     }
 }
 
-/// The state a call of `fun` starts in: the parameters bound to `vs`, no
-/// other temporary, and the caller's memory.
-pub open spec fn entry(fun: Fun, vs: Seq<int>, mem: Map<i64, i64>) -> Env {
-    bind(fun.params@, vs, Env { temps: Map::empty(), mem })
+/// The state a call of `fun` from `env` starts in: the parameters bound to
+/// `vs`, no other temporary, and the caller's memory and world.
+pub open spec fn entry(fun: Fun, vs: Seq<int>, env: Env) -> Env {
+    bind(fun.params@, vs, Env { temps: Map::empty(), mem: env.mem, world: env.world })
 }
 
 /// How a call ends after the body of `fun` ended in `env1`: its result is
 /// assigned to `d`, if given, and the callee's memory is kept.
 pub open spec fn returned(fun: Fun, env: Env, d: Option<Temp>, env1: Env, mode: Mode) -> Outcome {
     match eval(fun.result, env1, mode) {
-        Ev::Err(f) => Outcome::Fault(f),
+        Ev::Err(f) => Outcome::Fault(f, env1.world),
         Ev::Val(v) => {
-            let back = Env { temps: env.temps, mem: env1.mem };
+            let back = Env { temps: env.temps, mem: env1.mem, world: env1.world };
             Outcome::Done(
                 match d {
                     Some(t) => set_temp(back, t, v),
@@ -272,6 +352,27 @@ pub open spec fn returned(fun: Fun, env: Env, d: Option<Temp>, env1: Env, mode: 
                 },
             )
         },
+    }
+}
+
+/// The runtime library (`RUNTIME_SPEC.md`).  Its calls use no fuel.
+pub open spec fn rt_exec(f: Rt, vs: Seq<int>, env: Env) -> Outcome {
+    match f {
+        Rt::Flush => Outcome::Done(
+            Env {
+                temps: env.temps,
+                mem: env.mem,
+                world: World { events: env.world.events.push(Event::Flush), input: env.world.input },
+            },
+        ),
+        Rt::Exit => Outcome::Exit(
+            if vs.len() > 0 {
+                vs[0]
+            } else {
+                0
+            },
+            env.world,
+        ),
     }
 }
 
@@ -283,12 +384,12 @@ pub open spec fn exec(s: Stm, env: Env, fuel: nat, mode: Mode, fs: Seq<Fun>) -> 
         Stm::Break(n) => Outcome::Break(n as nat, env),
         Stm::Move(t, e) => match eval(e, env, mode) {
             Ev::Val(v) => Outcome::Done(set_temp(env, t, v)),
-            Ev::Err(f) => Outcome::Fault(f),
+            Ev::Err(f) => Outcome::Fault(f, env.world),
         },
         Stm::Store(a, v) => match eval(a, env, mode) {
-            Ev::Err(f) => Outcome::Fault(f),
+            Ev::Err(f) => Outcome::Fault(f, env.world),
             Ev::Val(x) => match eval(v, env, mode) {
-                Ev::Err(f) => Outcome::Fault(f),
+                Ev::Err(f) => Outcome::Fault(f, env.world),
                 Ev::Val(y) => Outcome::Done(set_mem(env, x, y)),
             },
         },
@@ -303,13 +404,13 @@ pub open spec fn exec(s: Stm, env: Env, fuel: nat, mode: Mode, fs: Seq<Fun>) -> 
             } else {
                 exec(*b, env, fuel, mode, fs)
             },
-            Ev::Err(f) => Outcome::Fault(f),
+            Ev::Err(f) => Outcome::Fault(f, env.world),
         },
         Stm::While(c, b) => match eval(c, env, mode) {
             Ev::Val(v) => if v == 0 {
                 Outcome::Done(env)
             } else if fuel == 0 {
-                Outcome::Timeout
+                Outcome::Timeout(env.world)
             } else {
                 match exec(*b, env, (fuel - 1) as nat, mode, fs) {
                     Outcome::Done(env1) => exec(s, env1, (fuel - 1) as nat, mode, fs),
@@ -322,23 +423,27 @@ pub open spec fn exec(s: Stm, env: Env, fuel: nat, mode: Mode, fs: Seq<Fun>) -> 
                     o => o,
                 }
             },
-            Ev::Err(f) => Outcome::Fault(f),
+            Ev::Err(f) => Outcome::Fault(f, env.world),
         },
         // a call uses one unit of fuel; a function not in the table, which a
         // well-formed program does not call, never returns
         Stm::Call(d, k, a) => match eval_args(a, env, mode) {
-            Evs::Err(f) => Outcome::Fault(f),
+            Evs::Err(f) => Outcome::Fault(f, env.world),
             Evs::Vals(vs) => if k >= fs.len() || fuel == 0 {
-                Outcome::Timeout
+                Outcome::Timeout(env.world)
             } else {
                 let fun = fs[k as int];
-                match exec(fun.body, entry(fun, vs, env.mem), (fuel - 1) as nat, mode, fs) {
+                match exec(fun.body, entry(fun, vs, env), (fuel - 1) as nat, mode, fs) {
                     Outcome::Done(env1) => returned(fun, env, d, env1, mode),
                     // no `break` leaves the body of a well-formed program
                     Outcome::Break(_, env1) => returned(fun, env, d, env1, mode),
                     o => o,
                 }
             },
+        },
+        Stm::RtCall(_, f, a) => match eval_args(a, env, mode) {
+            Evs::Err(e) => Outcome::Fault(e, env.world),
+            Evs::Vals(vs) => rt_exec(f, vs, env),
         },
     }
 }
@@ -362,6 +467,35 @@ pub proof fn lemma_set_mem(env: Env, addr: int, v: int, w: Width)
         forall|r: Temp| #[trigger] read_temp(set_mem(env, addr, v), r, w) == read_temp(env, r, w),
 {
     reveal(set_mem);
+}
+
+/// Writing a temporary or memory leaves the outside world alone.
+pub proof fn lemma_set_world(env: Env, t: Temp, addr: int, v: int)
+    ensures
+        set_temp(env, t, v).world == env.world,
+        set_mem(env, addr, v).world == env.world,
+{
+    reveal(set_temp);
+    reveal(set_mem);
+}
+
+proof fn lemma_bind_world(ps: Seq<Temp>, vs: Seq<int>, env: Env)
+    ensures
+        bind(ps, vs, env).world == env.world,
+    decreases ps.len(),
+{
+    if ps.len() > 0 && vs.len() > 0 {
+        lemma_set_world(env, ps[0], 0, vs[0]);
+        lemma_bind_world(ps.drop_first(), vs.drop_first(), set_temp(env, ps[0], vs[0]));
+    }
+}
+
+/// A call starts in the caller's world.
+pub proof fn lemma_entry_world(fun: Fun, vs: Seq<int>, env: Env)
+    ensures
+        entry(fun, vs, env).world == env.world,
+{
+    lemma_bind_world(fun.params@, vs, Env { temps: Map::empty(), mem: env.mem, world: env.world });
 }
 
 // ----- expressions that cannot fault ---------------------------------------
@@ -559,11 +693,11 @@ pub proof fn lemma_no_write(s: Stm, t: Temp, env: Env, fuel: nat, mode: Mode, fs
                 if k < fs.len() && fuel > 0 {
                     let fun = fs[k as int];
                     if let Some(env1) = end_env(
-                        exec(fun.body, entry(fun, vs, env.mem), (fuel - 1) as nat, mode, fs),
+                        exec(fun.body, entry(fun, vs, env), (fuel - 1) as nat, mode, fs),
                     ) {
                         lemma_eval_in_range(fun.result, env1, mode);
                         if let Ev::Val(v) = eval(fun.result, env1, mode) {
-                            lemma_set_temp(Env { temps: env.temps, mem: env1.mem }, d, v, w);
+                            lemma_set_temp(Env { temps: env.temps, mem: env1.mem, world: env1.world }, d, v, w);
                         }
                     }
                 }
@@ -573,47 +707,135 @@ pub proof fn lemma_no_write(s: Stm, t: Temp, env: Env, fuel: nat, mode: Mode, fs
     }
 }
 
-/// More fuel does not change a finished execution.
+/// A run never takes back events: it ends with the events it started with,
+/// and maybe more.
+pub proof fn lemma_events_grow(s: Stm, env: Env, fuel: nat, mode: Mode, fs: Seq<Fun>)
+    ensures
+        prefix(env.world.events, events_of(exec(s, env, fuel, mode, fs))),
+    decreases fuel, s,
+{
+    let ev = env.world.events;
+    match s {
+        Stm::Move(t, e) => {
+            if let Ev::Val(v) = eval(e, env, mode) {
+                lemma_set_world(env, t, 0, v);
+            }
+        },
+        Stm::Store(a, v) => {
+            if let (Ev::Val(x), Ev::Val(y)) = (eval(a, env, mode), eval(v, env, mode)) {
+                lemma_set_world(env, 0, x, y);
+            }
+        },
+        Stm::Seq(a, b) => {
+            lemma_events_grow(*a, env, fuel, mode, fs);
+            if let Outcome::Done(env1) = exec(*a, env, fuel, mode, fs) {
+                lemma_events_grow(*b, env1, fuel, mode, fs);
+                lemma_prefix_trans(ev, env1.world.events, events_of(exec(*b, env1, fuel, mode, fs)));
+            }
+        },
+        Stm::If(_, a, b) => {
+            lemma_events_grow(*a, env, fuel, mode, fs);
+            lemma_events_grow(*b, env, fuel, mode, fs);
+        },
+        Stm::While(c, b) => {
+            if fuel > 0 {
+                let f1 = (fuel - 1) as nat;
+                lemma_events_grow(*b, env, f1, mode, fs);
+                if let Outcome::Done(env1) = exec(*b, env, f1, mode, fs) {
+                    lemma_events_grow(s, env1, f1, mode, fs);
+                    lemma_prefix_trans(ev, env1.world.events, events_of(exec(s, env1, f1, mode, fs)));
+                }
+            }
+        },
+        Stm::Call(d, k, a) => {
+            if let Evs::Vals(vs) = eval_args(a, env, mode) {
+                if k < fs.len() && fuel > 0 {
+                    let fun = fs[k as int];
+                    let env0 = entry(fun, vs, env);
+                    lemma_entry_world(fun, vs, env);
+                    lemma_events_grow(fun.body, env0, (fuel - 1) as nat, mode, fs);
+                    if let Some(env1) = end_env(exec(fun.body, env0, (fuel - 1) as nat, mode, fs)) {
+                        if let (Ev::Val(v), Some(t)) = (eval(fun.result, env1, mode), d) {
+                            lemma_set_world(Env { temps: env.temps, mem: env1.mem, world: env1.world }, t, 0, v);
+                        }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// More fuel never loses progress: a finished run stays the same, and a run
+/// that ran out of fuel gets at least as far.
 pub proof fn lemma_exec_mono(s: Stm, env: Env, f1: nat, f2: nat, mode: Mode, fs: Seq<Fun>)
     requires
         f1 <= f2,
-        exec(s, env, f1, mode, fs) != Outcome::Timeout,
     ensures
-        exec(s, env, f2, mode, fs) == exec(s, env, f1, mode, fs),
+        approx(exec(s, env, f1, mode, fs), exec(s, env, f2, mode, fs)),
     decreases f1, s,
 {
     match s {
         Stm::Seq(a, b) => {
             lemma_exec_mono(*a, env, f1, f2, mode, fs);
-            if let Outcome::Done(env1) = exec(*a, env, f1, mode, fs) {
-                lemma_exec_mono(*b, env1, f1, f2, mode, fs);
+            match exec(*a, env, f1, mode, fs) {
+                Outcome::Done(env1) => lemma_exec_mono(*b, env1, f1, f2, mode, fs),
+                Outcome::Timeout(w) => {
+                    // the rest after `a` only adds events
+                    if let Outcome::Done(env2) = exec(*a, env, f2, mode, fs) {
+                        lemma_events_grow(*b, env2, f2, mode, fs);
+                        lemma_prefix_trans(w.events, env2.world.events, events_of(exec(*b, env2, f2, mode, fs)));
+                    }
+                },
+                _ => {},
             }
         },
         Stm::If(c, a, b) => {
-            if let Ev::Val(v) = eval(c, env, mode) {
-                if v != 0 {
-                    lemma_exec_mono(*a, env, f1, f2, mode, fs);
-                } else {
-                    lemma_exec_mono(*b, env, f1, f2, mode, fs);
-                }
-            }
+            lemma_exec_mono(*a, env, f1, f2, mode, fs);
+            lemma_exec_mono(*b, env, f1, f2, mode, fs);
         },
         Stm::While(c, b) => {
             if let Ev::Val(v) = eval(c, env, mode) {
                 if v != 0 {
-                    lemma_exec_mono(*b, env, (f1 - 1) as nat, (f2 - 1) as nat, mode, fs);
-                    if let Outcome::Done(env1) = exec(*b, env, (f1 - 1) as nat, mode, fs) {
-                        lemma_exec_mono(s, env1, (f1 - 1) as nat, (f2 - 1) as nat, mode, fs);
+                    lemma_events_grow(s, env, f2, mode, fs);
+                    if f1 > 0 {
+                        let (g1, g2) = ((f1 - 1) as nat, (f2 - 1) as nat);
+                        lemma_exec_mono(*b, env, g1, g2, mode, fs);
+                        match exec(*b, env, g1, mode, fs) {
+                            Outcome::Done(env1) => lemma_exec_mono(s, env1, g1, g2, mode, fs),
+                            Outcome::Timeout(w) => {
+                                // the rest of the loop only adds events
+                                if let Outcome::Done(env2) = exec(*b, env, g2, mode, fs) {
+                                    lemma_events_grow(s, env2, g2, mode, fs);
+                                    lemma_prefix_trans(
+                                        w.events,
+                                        env2.world.events,
+                                        events_of(exec(s, env2, g2, mode, fs)),
+                                    );
+                                }
+                            },
+                            _ => {},
+                        }
                     }
                 }
             }
         },
-        Stm::Call(_, k, a) => {
+        Stm::Call(d, k, a) => {
+            lemma_events_grow(s, env, f2, mode, fs);
             if let Evs::Vals(vs) = eval_args(a, env, mode) {
                 if k < fs.len() && f1 > 0 {
                     let fun = fs[k as int];
-                    let env0 = entry(fun, vs, env.mem);
-                    lemma_exec_mono(fun.body, env0, (f1 - 1) as nat, (f2 - 1) as nat, mode, fs);
+                    let env0 = entry(fun, vs, env);
+                    let (g1, g2) = ((f1 - 1) as nat, (f2 - 1) as nat);
+                    lemma_exec_mono(fun.body, env0, g1, g2, mode, fs);
+                    if let Outcome::Timeout(w) = exec(fun.body, env0, g1, mode, fs) {
+                        // returning only adds the callee's events
+                        if let Some(env2) = end_env(exec(fun.body, env0, g2, mode, fs)) {
+                            if let (Ev::Val(v), Some(t)) = (eval(fun.result, env2, mode), d) {
+                                lemma_set_world(Env { temps: env.temps, mem: env2.mem, world: env2.world }, t, 0, v);
+                            }
+                        }
+                    }
                 }
             }
         },

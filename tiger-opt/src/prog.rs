@@ -39,13 +39,13 @@ pub open spec fn funs_equiv(fp: Seq<Fun>, fq: Seq<Fun>, mode: Mode) -> bool {
     &&& forall|k: int| 0 <= k < fp.len() ==> #[trigger] fun_equiv(fp[k], fq[k], mode)
 }
 
-/// Every finished run of `p` is matched by a run of `q` that finishes the
-/// same way, each program with its own functions.  Opaque, like `matches`.
+/// Every run of `p` is matched by a run of `q` that gets at least as far,
+/// each program with its own functions.  Opaque, like `matches`.
 #[verifier::opaque]
 pub open spec fn prog_matches(p: Prog, q: Prog, mode: Mode) -> bool {
     forall|env: Env, f: nat|
-        #[trigger] exec(p.main, env, f, mode, p.funs@) != Outcome::Timeout ==> exists|f2: nat|
-            #[trigger] exec(q.main, env, f2, mode, q.funs@) == exec(p.main, env, f, mode, p.funs@)
+        #![trigger exec(p.main, env, f, mode, p.funs@)]
+        exists|f2: nat| #[trigger] approx(exec(p.main, env, f, mode, p.funs@), exec(q.main, env, f2, mode, q.funs@))
 }
 
 pub open spec fn prog_equiv(p: Prog, q: Prog, mode: Mode) -> bool {
@@ -53,20 +53,16 @@ pub open spec fn prog_equiv(p: Prog, q: Prog, mode: Mode) -> bool {
 }
 
 pub open spec fn prog_match_fuel(p: Prog, q: Prog, mode: Mode, env: Env, f: nat) -> nat {
-    choose|f2: nat| #[trigger] exec(q.main, env, f2, mode, q.funs@) == exec(p.main, env, f, mode, p.funs@)
+    choose|f2: nat| #[trigger] approx(exec(p.main, env, f, mode, p.funs@), exec(q.main, env, f2, mode, q.funs@))
 }
 
 proof fn use_prog_matches(p: Prog, q: Prog, mode: Mode, env: Env, f: nat)
     requires
         prog_matches(p, q, mode),
-        exec(p.main, env, f, mode, p.funs@) != Outcome::Timeout,
     ensures
-        exec(q.main, env, prog_match_fuel(p, q, mode, env, f), mode, q.funs@) == exec(
-            p.main,
-            env,
-            f,
-            mode,
-            p.funs@,
+        approx(
+            exec(p.main, env, f, mode, p.funs@),
+            exec(q.main, env, prog_match_fuel(p, q, mode, env, f), mode, q.funs@),
         ),
 {
     reveal(prog_matches);
@@ -75,8 +71,8 @@ proof fn use_prog_matches(p: Prog, q: Prog, mode: Mode, env: Env, f: nat)
 proof fn intro_prog_matches(p: Prog, q: Prog, mode: Mode)
     requires
         forall|env: Env, f: nat|
-            #[trigger] exec(p.main, env, f, mode, p.funs@) != Outcome::Timeout ==> exists|f2: nat|
-                #[trigger] exec(q.main, env, f2, mode, q.funs@) == exec(p.main, env, f, mode, p.funs@),
+            #![trigger exec(p.main, env, f, mode, p.funs@)]
+            exists|f2: nat| #[trigger] approx(exec(p.main, env, f, mode, p.funs@), exec(q.main, env, f2, mode, q.funs@)),
     ensures
         prog_matches(p, q, mode),
 {
@@ -92,9 +88,12 @@ proof fn lemma_prog_matches_sound(p: Prog, q: Prog, mode: Mode, env: Env)
             terminates_with(p.main, env, r, mode, p.funs@) ==> terminates_with(q.main, env, r, mode, q.funs@),
         forall|n: nat, r: Env|
             breaks_with(p.main, env, n, r, mode, p.funs@) ==> breaks_with(q.main, env, n, r, mode, q.funs@),
-        forall|e: Fault|
-            faults_with(p.main, env, e, mode, p.funs@) ==> faults_with(q.main, env, e, mode, q.funs@),
+        forall|e: Fault, w: World|
+            faults_with(p.main, env, e, w, mode, p.funs@) ==> faults_with(q.main, env, e, w, mode, q.funs@),
+        forall|c: int, w: World|
+            exits_with(p.main, env, c, w, mode, p.funs@) ==> exits_with(q.main, env, c, w, mode, q.funs@),
         diverges(q.main, env, mode, q.funs@) ==> diverges(p.main, env, mode, p.funs@),
+        forall|t: Seq<Event>| produces(p.main, env, t, mode, p.funs@) ==> produces(q.main, env, t, mode, q.funs@),
 {
     let (fp, fq) = (p.funs@, q.funs@);
     assert forall|r: Env| terminates_with(p.main, env, r, mode, fp) implies terminates_with(
@@ -118,27 +117,56 @@ proof fn lemma_prog_matches_sound(p: Prog, q: Prog, mode: Mode, env: Env)
         let f = choose|f: nat| #[trigger] exec(p.main, env, f, mode, fp) == Outcome::Break(n, r);
         use_prog_matches(p, q, mode, env, f);
     }
-    assert forall|e: Fault| faults_with(p.main, env, e, mode, fp) implies faults_with(
+    assert forall|e: Fault, w: World| faults_with(p.main, env, e, w, mode, fp) implies faults_with(
         q.main,
         env,
         e,
+        w,
         mode,
         fq,
     ) by {
-        let f = choose|f: nat| #[trigger] exec(p.main, env, f, mode, fp) == Outcome::Fault(e);
+        let f = choose|f: nat| #[trigger] exec(p.main, env, f, mode, fp) == Outcome::Fault(e, w);
+        use_prog_matches(p, q, mode, env, f);
+    }
+    assert forall|c: int, w: World| exits_with(p.main, env, c, w, mode, fp) implies exits_with(
+        q.main,
+        env,
+        c,
+        w,
+        mode,
+        fq,
+    ) by {
+        let f = choose|f: nat| #[trigger] exec(p.main, env, f, mode, fp) == Outcome::Exit(c, w);
         use_prog_matches(p, q, mode, env, f);
     }
     if diverges(q.main, env, mode, fq) && !diverges(p.main, env, mode, fp) {
-        let f = choose|f: nat| #[trigger] exec(p.main, env, f, mode, fp) != Outcome::Timeout;
+        let f = choose|f: nat| !(#[trigger] exec(p.main, env, f, mode, fp) is Timeout);
         use_prog_matches(p, q, mode, env, f);
-        assert(exec(q.main, env, prog_match_fuel(p, q, mode, env, f), mode, fq) == Outcome::Timeout);
+        assert(exec(q.main, env, prog_match_fuel(p, q, mode, env, f), mode, fq) is Timeout);
+    }
+    assert forall|t: Seq<Event>| produces(p.main, env, t, mode, fp) implies produces(
+        q.main,
+        env,
+        t,
+        mode,
+        fq,
+    ) by {
+        let f = choose|f: nat| prefix(t, #[trigger] events_of(exec(p.main, env, f, mode, fp)));
+        use_prog_matches(p, q, mode, env, f);
+        let f2 = prog_match_fuel(p, q, mode, env, f);
+        let (op, oq) = (exec(p.main, env, f, mode, fp), exec(q.main, env, f2, mode, fq));
+        if let Outcome::Timeout(w) = op {
+            lemma_prefix_trans(t, w.events, events_of(oq));
+        }
+        assert(prefix(t, events_of(oq)));
     }
 }
 
 /// Equivalent programs have the same observable behaviour from every state:
-/// they terminate with the same states, fault with the same errors, and
-/// diverge together.  (A `break` cannot leave a checked program; equivalent
-/// programs would agree on it too.)
+/// they terminate with the same states, fault and exit the same way after
+/// the same events, diverge together, and get through the same finite
+/// sequences of events.  (A `break` cannot leave a well-formed program;
+/// equivalent programs would agree on it too.)
 pub proof fn theorem_prog_equiv_sound(p: Prog, q: Prog, mode: Mode, env: Env)
     requires
         prog_equiv(p, q, mode),
@@ -147,9 +175,13 @@ pub proof fn theorem_prog_equiv_sound(p: Prog, q: Prog, mode: Mode, env: Env)
             terminates_with(p.main, env, r, mode, p.funs@) <==> terminates_with(q.main, env, r, mode, q.funs@),
         forall|n: nat, r: Env|
             breaks_with(p.main, env, n, r, mode, p.funs@) <==> breaks_with(q.main, env, n, r, mode, q.funs@),
-        forall|e: Fault|
-            faults_with(p.main, env, e, mode, p.funs@) <==> faults_with(q.main, env, e, mode, q.funs@),
+        forall|e: Fault, w: World|
+            faults_with(p.main, env, e, w, mode, p.funs@) <==> faults_with(q.main, env, e, w, mode, q.funs@),
+        forall|c: int, w: World|
+            exits_with(p.main, env, c, w, mode, p.funs@) <==> exits_with(q.main, env, c, w, mode, q.funs@),
         diverges(p.main, env, mode, p.funs@) <==> diverges(q.main, env, mode, q.funs@),
+        forall|t: Seq<Event>|
+            produces(p.main, env, t, mode, p.funs@) <==> produces(q.main, env, t, mode, q.funs@),
 {
     lemma_prog_matches_sound(p, q, mode, env);
     lemma_prog_matches_sound(q, p, mode, env);
@@ -175,28 +207,42 @@ proof fn lemma_funs_equiv_sym(fp: Seq<Fun>, fq: Seq<Fun>, mode: Mode)
     }
 }
 
-/// A run of `s` under `fp` that finishes, run under `fq` instead, finishes
-/// the same way with the fuel returned.
+/// A run of `s` under `fp`, run under `fq` instead, gets at least as far
+/// with the fuel returned.
 proof fn lemma_replace(s: Stm, env: Env, f: nat, mode: Mode, fp: Seq<Fun>, fq: Seq<Fun>) -> (g: nat)
     requires
         funs_equiv(fp, fq, mode),
-        exec(s, env, f, mode, fp) != Outcome::Timeout,
     ensures
-        exec(s, env, g, mode, fq) == exec(s, env, f, mode, fp),
+        approx(exec(s, env, f, mode, fp), exec(s, env, g, mode, fq)),
     decreases f, s,
 {
+    lemma_approx_refl(exec(s, env, f, mode, fp));
     match s {
         Stm::Seq(a, b) => {
             let ga = lemma_replace(*a, env, f, mode, fp, fq);
-            if let Outcome::Done(env1) = exec(*a, env, f, mode, fp) {
-                let gb = lemma_replace(*b, env1, f, mode, fp, fq);
-                // both parts with the larger fuel
-                let g = max(ga, gb);
-                lemma_exec_mono(*a, env, ga, g, mode, fq);
-                lemma_exec_mono(*b, env1, gb, g, mode, fq);
-                g
-            } else {
-                ga
+            match exec(*a, env, f, mode, fp) {
+                Outcome::Done(env1) => {
+                    let gb = lemma_replace(*b, env1, f, mode, fp, fq);
+                    // both parts with the larger fuel
+                    let g = max(ga, gb);
+                    lemma_exec_mono(*a, env, ga, g, mode, fq);
+                    lemma_exec_mono(*b, env1, gb, g, mode, fq);
+                    lemma_approx_trans(
+                        exec(*b, env1, f, mode, fp),
+                        exec(*b, env1, gb, mode, fq),
+                        exec(*b, env1, g, mode, fq),
+                    );
+                    g
+                },
+                Outcome::Timeout(w) => {
+                    // under `fq`, `a` gets at least as far, and `b` only adds events
+                    if let Outcome::Done(env2) = exec(*a, env, ga, mode, fq) {
+                        lemma_events_grow(*b, env2, ga, mode, fq);
+                        lemma_prefix_trans(w.events, env2.world.events, events_of(exec(*b, env2, ga, mode, fq)));
+                    }
+                    ga
+                },
+                _ => ga,
             }
         },
         Stm::If(c, a, b) => match eval(c, env, mode) {
@@ -209,19 +255,32 @@ proof fn lemma_replace(s: Stm, env: Env, f: nat, mode: Mode, fp: Seq<Fun>, fq: S
         },
         Stm::While(c, b) => {
             if let Ev::Val(v) = eval(c, env, mode) {
-                if v != 0 {
-                    // { f > 0 }, as the run does not time out
+                if v != 0 && f > 0 {
                     let f1 = (f - 1) as nat;
                     let g1 = lemma_replace(*b, env, f1, mode, fp, fq);
-                    if let Outcome::Done(env1) = exec(*b, env, f1, mode, fp) {
-                        let g2 = lemma_replace(s, env1, f1, mode, fp, fq);
-                        // the body and the rest of the loop with the larger fuel
-                        let g = max(g1, g2);
-                        lemma_exec_mono(*b, env, g1, g, mode, fq);
-                        lemma_exec_mono(s, env1, g2, g, mode, fq);
-                        g + 1
-                    } else {
-                        g1 + 1
+                    match exec(*b, env, f1, mode, fp) {
+                        Outcome::Done(env1) => {
+                            let g2 = lemma_replace(s, env1, f1, mode, fp, fq);
+                            // the body and the rest of the loop with the larger fuel
+                            let g = max(g1, g2);
+                            lemma_exec_mono(*b, env, g1, g, mode, fq);
+                            lemma_exec_mono(s, env1, g2, g, mode, fq);
+                            lemma_approx_trans(
+                                exec(s, env1, f1, mode, fp),
+                                exec(s, env1, g2, mode, fq),
+                                exec(s, env1, g, mode, fq),
+                            );
+                            g + 1
+                        },
+                        Outcome::Timeout(w) => {
+                            // the rest of the loop only adds events
+                            if let Outcome::Done(env2) = exec(*b, env, g1, mode, fq) {
+                                lemma_events_grow(s, env2, g1, mode, fq);
+                                lemma_prefix_trans(w.events, env2.world.events, events_of(exec(s, env2, g1, mode, fq)));
+                            }
+                            g1 + 1
+                        },
+                        _ => g1 + 1,
                     }
                 } else {
                     f
@@ -232,21 +291,42 @@ proof fn lemma_replace(s: Stm, env: Env, f: nat, mode: Mode, fp: Seq<Fun>, fq: S
         },
         Stm::Call(d, k, a) => {
             if let Evs::Vals(vs) = eval_args(a, env, mode) {
-                // { k is in the table, f > 0 }, as the run does not time out
-                let (fun_p, fun_q) = (fp[k as int], fq[k as int]);
-                assert(fun_equiv(fun_p, fun_q, mode));
-                let env0 = entry(fun_p, vs, env.mem);
-                assert(entry(fun_q, vs, env.mem) == env0);
-                // the old body under the new table ...
-                let g1 = lemma_replace(fun_p.body, env0, (f - 1) as nat, mode, fp, fq);
-                // ... and the new body in its place
-                use_matches(fun_p.body, fun_q.body, mode, env0, g1, fq);
-                let g2 = match_fuel(fun_p.body, fun_q.body, mode, env0, g1, fq);
-                // { the same results }
-                if let Some(env1) = end_env(exec(fun_p.body, env0, (f - 1) as nat, mode, fp)) {
-                    assert(eval(fun_q.result, env1, mode) == eval(fun_p.result, env1, mode));
+                if k < fp.len() && f > 0 {
+                    let (fun_p, fun_q) = (fp[k as int], fq[k as int]);
+                    assert(fun_equiv(fun_p, fun_q, mode));
+                    let env0 = entry(fun_p, vs, env);
+                    assert(entry(fun_q, vs, env) == env0);
+                    let f1 = (f - 1) as nat;
+                    // the old body under the new table ...
+                    let g1 = lemma_replace(fun_p.body, env0, f1, mode, fp, fq);
+                    // ... and the new body in its place
+                    use_matches(fun_p.body, fun_q.body, mode, env0, g1, fq);
+                    let g2 = match_fuel(fun_p.body, fun_q.body, mode, env0, g1, fq);
+                    lemma_approx_trans(
+                        exec(fun_p.body, env0, f1, mode, fp),
+                        exec(fun_p.body, env0, g1, mode, fq),
+                        exec(fun_q.body, env0, g2, mode, fq),
+                    );
+                    match exec(fun_p.body, env0, f1, mode, fp) {
+                        Outcome::Timeout(_) => {
+                            // returning keeps the callee's events
+                            if let Some(env2) = end_env(exec(fun_q.body, env0, g2, mode, fq)) {
+                                if let (Ev::Val(v), Some(t)) = (eval(fun_q.result, env2, mode), d) {
+                                    lemma_set_world(Env { temps: env.temps, mem: env2.mem, world: env2.world }, t, 0, v);
+                                }
+                            }
+                        },
+                        o => {
+                            // { the same results }
+                            if let Some(env1) = end_env(o) {
+                                assert(eval(fun_q.result, env1, mode) == eval(fun_p.result, env1, mode));
+                            }
+                        },
+                    }
+                    g2 + 1
+                } else {
+                    f
                 }
-                g2 + 1
             } else {
                 f
             }
@@ -266,23 +346,34 @@ pub proof fn theorem_prog_equiv(p: Prog, q: Prog, mode: Mode)
 {
     let (fp, fq) = (p.funs@, q.funs@);
     lemma_funs_equiv_sym(fp, fq, mode);
-    assert forall|env: Env, f: nat| #[trigger]
-        exec(p.main, env, f, mode, fp) != Outcome::Timeout implies exists|f2: nat|
-        #[trigger] exec(q.main, env, f2, mode, fq) == exec(p.main, env, f, mode, fp) by {
+    assert forall|env: Env, f: nat|
+        #![trigger exec(p.main, env, f, mode, fp)]
+        exists|f2: nat| #[trigger] approx(exec(p.main, env, f, mode, fp), exec(q.main, env, f2, mode, fq)) by {
         // the new main statement under the old functions ...
         use_matches(p.main, q.main, mode, env, f, fp);
         let f1 = match_fuel(p.main, q.main, mode, env, f, fp);
         // ... and under the new ones
         let f2 = lemma_replace(q.main, env, f1, mode, fp, fq);
+        lemma_approx_trans(
+            exec(p.main, env, f, mode, fp),
+            exec(q.main, env, f1, mode, fp),
+            exec(q.main, env, f2, mode, fq),
+        );
     }
     intro_prog_matches(p, q, mode);
-    assert forall|env: Env, f: nat| #[trigger]
-        exec(q.main, env, f, mode, fq) != Outcome::Timeout implies exists|f2: nat|
-        #[trigger] exec(p.main, env, f2, mode, fp) == exec(q.main, env, f, mode, fq) by {
+    assert forall|env: Env, f: nat|
+        #![trigger exec(q.main, env, f, mode, fq)]
+        exists|f2: nat| #[trigger] approx(exec(q.main, env, f, mode, fq), exec(p.main, env, f2, mode, fp)) by {
         // the new main statement under the old functions ...
         let f1 = lemma_replace(q.main, env, f, mode, fq, fp);
         // ... and the old main statement in its place
         use_matches(q.main, p.main, mode, env, f1, fp);
+        let f2 = match_fuel(q.main, p.main, mode, env, f1, fp);
+        lemma_approx_trans(
+            exec(q.main, env, f, mode, fq),
+            exec(q.main, env, f1, mode, fp),
+            exec(p.main, env, f2, mode, fp),
+        );
     }
     intro_prog_matches(q, p, mode);
 }

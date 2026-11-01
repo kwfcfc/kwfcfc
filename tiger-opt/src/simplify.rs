@@ -487,6 +487,15 @@ pub fn simplify_stm(s: Stm, mode: Mode) -> (r: Stm)
             }
             Stm::Call(d, k, a2)
         },
+        Stm::RtCall(d, f, a) => {
+            let ghost a0 = a;
+            let a2 = simplify_args(a, mode);
+            proof {
+                lemma_lockstep_rtcall(d, f, a0, a2, mode);
+                lemma_keeps_rtcall(d, f, a0, a2);
+            }
+            Stm::RtCall(d, f, a2)
+        },
         Stm::Move(t, e) => {
             let ghost e0 = e;
             let e2 = simplify_exp(e, mode);

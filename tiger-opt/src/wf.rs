@@ -243,6 +243,14 @@ pub proof fn lemma_keeps_call(d: Option<Temp>, k: FunId, a: Args, a2: Args)
 {
 }
 
+pub proof fn lemma_keeps_rtcall(d: Option<Temp>, f: Rt, a: Args, a2: Args)
+    requires
+        args_len(a2) == args_len(a),
+    ensures
+        keeps_wf(Stm::RtCall(d, f, a), Stm::RtCall(d, f, a2)),
+{
+}
+
 /// Whether calls are fine depends only on how many functions there are and
 /// on their parameters.
 pub proof fn lemma_calls_ok_tables(s: Stm, fp: Seq<Fun>, fq: Seq<Fun>)

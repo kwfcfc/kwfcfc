@@ -44,6 +44,34 @@ pub enum Exp {
     BinOp(BinOp, Box<Exp>, Box<Exp>),
 }
 
+/// A function of the runtime library.  So far only those that take and
+/// return integers; the string functions come with pointers.
+#[derive(Clone, Copy, Debug)]
+pub enum Rt {
+    /// `flush()`: flush standard output.
+    Flush,
+    /// `exit(i)`: end the program with code `i`.
+    Exit,
+}
+
+/// How many arguments a runtime function takes.
+pub open spec fn rt_arity(f: Rt) -> nat {
+    match f {
+        Rt::Flush => 0,
+        Rt::Exit => 1,
+    }
+}
+
+pub fn rt_arity_of(f: Rt) -> (r: usize)
+    ensures
+        r == rt_arity(f),
+{
+    match f {
+        Rt::Flush => 0,
+        Rt::Exit => 1,
+    }
+}
+
 /// The arguments of a call.  A list rather than a `Vec`, so that argument
 /// lists with the same elements are equal, as for `Exp`.
 #[derive(Debug)]
@@ -73,6 +101,9 @@ pub enum Stm {
     /// `Call(d, f, args)` evaluates `args` left to right, runs function
     /// `f` on them, and assigns its result to `d`, if given.
     Call(Option<Temp>, FunId, Args),
+    /// `RtCall(d, f, args)`: a call of the runtime library.  Neither function
+    /// so far returns a value, so `d` is `None` in a well-formed program.
+    RtCall(Option<Temp>, Rt, Args),
 }
 
 /// A function.  It runs `body` with its parameters bound to the arguments
@@ -128,6 +159,7 @@ pub open spec fn size(s: Stm) -> nat
         Stm::While(c, b) => 1 + size_e(c) + size(*b),
         Stm::Break(_) => 1,
         Stm::Call(_, _, a) => 1 + size_args(a),
+        Stm::RtCall(_, _, a) => 1 + size_args(a),
     }
 }
 
@@ -154,6 +186,7 @@ pub open spec fn writes(s: Stm, t: Temp) -> bool
     match s {
         Stm::Move(d, _) => d == t,
         Stm::Call(d, _, _) => d == Some(t),
+        Stm::RtCall(d, _, _) => d == Some(t),
         Stm::Seq(a, b) => writes(*a, t) || writes(*b, t),
         Stm::If(_, a, b) => writes(*a, t) || writes(*b, t),
         Stm::While(_, b) => writes(*b, t),
@@ -203,6 +236,7 @@ pub open spec fn calls_ok(s: Stm, fs: Seq<Fun>) -> bool
 {
     match s {
         Stm::Call(_, k, a) => (k as int) < fs.len() && args_len(a) == fs[k as int].params@.len(),
+        Stm::RtCall(d, f, a) => d is None && args_len(a) == rt_arity(f),
         Stm::Seq(a, b) => calls_ok(*a, fs) && calls_ok(*b, fs),
         Stm::If(_, a, b) => calls_ok(*a, fs) && calls_ok(*b, fs),
         Stm::While(_, b) => calls_ok(*b, fs),
@@ -301,6 +335,7 @@ pub fn copy_stm(s: &Stm) -> (r: Stm)
         Stm::While(c, b) => Stm::While(copy_exp(c), Box::new(copy_stm(b))),
         Stm::Break(n) => Stm::Break(*n),
         Stm::Call(d, f, a) => Stm::Call(*d, *f, copy_args(a)),
+        Stm::RtCall(d, f, a) => Stm::RtCall(*d, *f, copy_args(a)),
     }
 }
 
@@ -312,6 +347,7 @@ pub fn writes_temp(s: &Stm, t: Temp) -> (r: bool)
     match s {
         Stm::Move(d, _) => *d == t,
         Stm::Call(d, _, _) => *d == Some(t),
+        Stm::RtCall(d, _, _) => *d == Some(t),
         Stm::Seq(a, b) => writes_temp(a, t) || writes_temp(b, t),
         Stm::If(_, a, b) => writes_temp(a, t) || writes_temp(b, t),
         Stm::While(_, b) => writes_temp(b, t),
@@ -379,6 +415,7 @@ pub fn check_calls(s: &Stm, fs: &Vec<Fun>) -> (r: bool)
 {
     match s {
         Stm::Call(_, k, a) => (*k as usize) < fs.len() && args_count_is(a, fs[*k as usize].params.len()),
+        Stm::RtCall(d, f, a) => d.is_none() && args_count_is(a, rt_arity_of(*f)),
         Stm::Seq(a, b) | Stm::If(_, a, b) => check_calls(a, fs) && check_calls(b, fs),
         Stm::While(_, b) => check_calls(b, fs),
         _ => true,
@@ -470,7 +507,7 @@ pub fn stm_size(s: &Stm) -> (r: u64)
             if n < SIZE_SAT { n } else { SIZE_SAT }
         },
         Stm::Break(_) => 1,
-        Stm::Call(_, _, a) => {
+        Stm::Call(_, _, a) | Stm::RtCall(_, _, a) => {
             let n = args_size(a);
             if n < SIZE_SAT { n + 1 } else { SIZE_SAT }
         },
