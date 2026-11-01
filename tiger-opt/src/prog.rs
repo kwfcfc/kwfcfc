@@ -1,0 +1,383 @@
+//! Whole programs: a table of functions and a main statement.
+//!
+//! The passes are proved for statements under every table of functions
+//! (`equiv` quantifies over it).  Optimising a program, though, changes the
+//! table too: `optimize_prog` optimises every function's body and result as
+//! well as the main statement.  `theorem_prog_equiv` covers that: replacing
+//! every function by an equivalent one and the main statement by an
+//! equivalent one gives an equivalent program.
+//!
+//! The proof (`lemma_replace`) runs a statement under the new table instead
+//! of the old one, by induction on fuel.  At a call it switches to the new
+//! body, which may need a different amount of fuel (an unrolled loop needs
+//! less), so the lemma returns the fuel it needs rather than keeping it.
+use crate::ir::*;
+use crate::pipeline::*;
+#[allow(unused_imports)] // used only in specifications and proofs
+use crate::refine::*;
+use crate::sem::*;
+use crate::simplify::*;
+use vstd::prelude::*;
+
+verus! {
+
+// ===== equivalence of programs ===========================================================
+
+/// `b` can stand in for `a`: the same parameters, an equivalent body, and an
+/// equivalent result.
+pub open spec fn fun_equiv(a: Fun, b: Fun, mode: Mode) -> bool {
+    &&& a.params@ == b.params@
+    &&& equiv(a.body, b.body, mode)
+    &&& exp_equiv(a.result, b.result, mode)
+}
+
+/// `fq` replaces each function of `fp` by one that can stand in for it.
+pub open spec fn funs_equiv(fp: Seq<Fun>, fq: Seq<Fun>, mode: Mode) -> bool {
+    &&& fp.len() == fq.len()
+    &&& forall|k: int| 0 <= k < fp.len() ==> #[trigger] fun_equiv(fp[k], fq[k], mode)
+}
+
+/// Every finished run of `p` is matched by a run of `q` that finishes the
+/// same way, each program with its own functions.  Opaque, like `matches`.
+#[verifier::opaque]
+pub open spec fn prog_matches(p: Prog, q: Prog, mode: Mode) -> bool {
+    forall|env: Env, f: nat|
+        #[trigger] exec(p.main, env, f, mode, p.funs@) != Outcome::Timeout ==> exists|f2: nat|
+            #[trigger] exec(q.main, env, f2, mode, q.funs@) == exec(p.main, env, f, mode, p.funs@)
+}
+
+pub open spec fn prog_equiv(p: Prog, q: Prog, mode: Mode) -> bool {
+    prog_matches(p, q, mode) && prog_matches(q, p, mode)
+}
+
+pub open spec fn prog_match_fuel(p: Prog, q: Prog, mode: Mode, env: Env, f: nat) -> nat {
+    choose|f2: nat| #[trigger] exec(q.main, env, f2, mode, q.funs@) == exec(p.main, env, f, mode, p.funs@)
+}
+
+proof fn use_prog_matches(p: Prog, q: Prog, mode: Mode, env: Env, f: nat)
+    requires
+        prog_matches(p, q, mode),
+        exec(p.main, env, f, mode, p.funs@) != Outcome::Timeout,
+    ensures
+        exec(q.main, env, prog_match_fuel(p, q, mode, env, f), mode, q.funs@) == exec(
+            p.main,
+            env,
+            f,
+            mode,
+            p.funs@,
+        ),
+{
+    reveal(prog_matches);
+}
+
+proof fn intro_prog_matches(p: Prog, q: Prog, mode: Mode)
+    requires
+        forall|env: Env, f: nat|
+            #[trigger] exec(p.main, env, f, mode, p.funs@) != Outcome::Timeout ==> exists|f2: nat|
+                #[trigger] exec(q.main, env, f2, mode, q.funs@) == exec(p.main, env, f, mode, p.funs@),
+    ensures
+        prog_matches(p, q, mode),
+{
+    reveal(prog_matches);
+}
+
+/// One direction of `theorem_prog_equiv_sound`.
+proof fn lemma_prog_matches_sound(p: Prog, q: Prog, mode: Mode, env: Env)
+    requires
+        prog_matches(p, q, mode),
+    ensures
+        forall|r: Env|
+            terminates_with(p.main, env, r, mode, p.funs@) ==> terminates_with(q.main, env, r, mode, q.funs@),
+        forall|n: nat, r: Env|
+            breaks_with(p.main, env, n, r, mode, p.funs@) ==> breaks_with(q.main, env, n, r, mode, q.funs@),
+        forall|e: Fault|
+            faults_with(p.main, env, e, mode, p.funs@) ==> faults_with(q.main, env, e, mode, q.funs@),
+        diverges(q.main, env, mode, q.funs@) ==> diverges(p.main, env, mode, p.funs@),
+{
+    let (fp, fq) = (p.funs@, q.funs@);
+    assert forall|r: Env| terminates_with(p.main, env, r, mode, fp) implies terminates_with(
+        q.main,
+        env,
+        r,
+        mode,
+        fq,
+    ) by {
+        let f = choose|f: nat| #[trigger] exec(p.main, env, f, mode, fp) == Outcome::Done(r);
+        use_prog_matches(p, q, mode, env, f);
+    }
+    assert forall|n: nat, r: Env| breaks_with(p.main, env, n, r, mode, fp) implies breaks_with(
+        q.main,
+        env,
+        n,
+        r,
+        mode,
+        fq,
+    ) by {
+        let f = choose|f: nat| #[trigger] exec(p.main, env, f, mode, fp) == Outcome::Break(n, r);
+        use_prog_matches(p, q, mode, env, f);
+    }
+    assert forall|e: Fault| faults_with(p.main, env, e, mode, fp) implies faults_with(
+        q.main,
+        env,
+        e,
+        mode,
+        fq,
+    ) by {
+        let f = choose|f: nat| #[trigger] exec(p.main, env, f, mode, fp) == Outcome::Fault(e);
+        use_prog_matches(p, q, mode, env, f);
+    }
+    if diverges(q.main, env, mode, fq) && !diverges(p.main, env, mode, fp) {
+        let f = choose|f: nat| #[trigger] exec(p.main, env, f, mode, fp) != Outcome::Timeout;
+        use_prog_matches(p, q, mode, env, f);
+        assert(exec(q.main, env, prog_match_fuel(p, q, mode, env, f), mode, fq) == Outcome::Timeout);
+    }
+}
+
+/// Equivalent programs have the same observable behaviour from every state:
+/// they terminate with the same states, fault with the same errors, and
+/// diverge together.  (A `break` cannot leave a checked program; equivalent
+/// programs would agree on it too.)
+pub proof fn theorem_prog_equiv_sound(p: Prog, q: Prog, mode: Mode, env: Env)
+    requires
+        prog_equiv(p, q, mode),
+    ensures
+        forall|r: Env|
+            terminates_with(p.main, env, r, mode, p.funs@) <==> terminates_with(q.main, env, r, mode, q.funs@),
+        forall|n: nat, r: Env|
+            breaks_with(p.main, env, n, r, mode, p.funs@) <==> breaks_with(q.main, env, n, r, mode, q.funs@),
+        forall|e: Fault|
+            faults_with(p.main, env, e, mode, p.funs@) <==> faults_with(q.main, env, e, mode, q.funs@),
+        diverges(p.main, env, mode, p.funs@) <==> diverges(q.main, env, mode, q.funs@),
+{
+    lemma_prog_matches_sound(p, q, mode, env);
+    lemma_prog_matches_sound(q, p, mode, env);
+}
+
+// ===== replacing the functions ===========================================================
+
+proof fn lemma_funs_equiv_sym(fp: Seq<Fun>, fq: Seq<Fun>, mode: Mode)
+    requires
+        funs_equiv(fp, fq, mode),
+    ensures
+        funs_equiv(fq, fp, mode),
+{
+    assert forall|k: int| 0 <= k < fq.len() implies #[trigger] fun_equiv(fq[k], fp[k], mode) by {
+        assert(fun_equiv(fp[k], fq[k], mode));
+        assert forall|env: Env| #[trigger] eval(fp[k].result, env, mode) == eval(
+            fq[k].result,
+            env,
+            mode,
+        ) by {
+            assert(eval(fq[k].result, env, mode) == eval(fp[k].result, env, mode));
+        }
+    }
+}
+
+pub open spec fn max(a: nat, b: nat) -> nat {
+    if a >= b {
+        a
+    } else {
+        b
+    }
+}
+
+/// A run of `s` under `fp` that finishes, run under `fq` instead, finishes
+/// the same way with the fuel returned.
+proof fn lemma_replace(s: Stm, env: Env, f: nat, mode: Mode, fp: Seq<Fun>, fq: Seq<Fun>) -> (g: nat)
+    requires
+        funs_equiv(fp, fq, mode),
+        exec(s, env, f, mode, fp) != Outcome::Timeout,
+    ensures
+        exec(s, env, g, mode, fq) == exec(s, env, f, mode, fp),
+    decreases f, s,
+{
+    match s {
+        Stm::Seq(a, b) => {
+            let ga = lemma_replace(*a, env, f, mode, fp, fq);
+            if let Outcome::Done(env1) = exec(*a, env, f, mode, fp) {
+                let gb = lemma_replace(*b, env1, f, mode, fp, fq);
+                // both parts with the larger fuel
+                let g = max(ga, gb);
+                lemma_exec_mono(*a, env, ga, g, mode, fq);
+                lemma_exec_mono(*b, env1, gb, g, mode, fq);
+                g
+            } else {
+                ga
+            }
+        },
+        Stm::If(c, a, b) => match eval(c, env, mode) {
+            Ev::Val(v) => if v != 0 {
+                lemma_replace(*a, env, f, mode, fp, fq)
+            } else {
+                lemma_replace(*b, env, f, mode, fp, fq)
+            },
+            Ev::Err(_) => f,
+        },
+        Stm::While(c, b) => {
+            if let Ev::Val(v) = eval(c, env, mode) {
+                if v != 0 {
+                    // { f > 0 }, as the run does not time out
+                    let f1 = (f - 1) as nat;
+                    let g1 = lemma_replace(*b, env, f1, mode, fp, fq);
+                    if let Outcome::Done(env1) = exec(*b, env, f1, mode, fp) {
+                        let g2 = lemma_replace(s, env1, f1, mode, fp, fq);
+                        // the body and the rest of the loop with the larger fuel
+                        let g = max(g1, g2);
+                        lemma_exec_mono(*b, env, g1, g, mode, fq);
+                        lemma_exec_mono(s, env1, g2, g, mode, fq);
+                        g + 1
+                    } else {
+                        g1 + 1
+                    }
+                } else {
+                    f
+                }
+            } else {
+                f
+            }
+        },
+        Stm::Call(d, k, a) => {
+            if let Evs::Vals(vs) = eval_args(a, env, mode) {
+                // { k is in the table, f > 0 }, as the run does not time out
+                let (fun_p, fun_q) = (fp[k as int], fq[k as int]);
+                assert(fun_equiv(fun_p, fun_q, mode));
+                let env0 = entry(fun_p, vs, env.mem);
+                assert(entry(fun_q, vs, env.mem) == env0);
+                // the old body under the new table ...
+                let g1 = lemma_replace(fun_p.body, env0, (f - 1) as nat, mode, fp, fq);
+                // ... and the new body in its place
+                use_matches(fun_p.body, fun_q.body, mode, env0, g1, fq);
+                let g2 = match_fuel(fun_p.body, fun_q.body, mode, env0, g1, fq);
+                // { the same results }
+                if let Some(env1) = end_env(exec(fun_p.body, env0, (f - 1) as nat, mode, fp)) {
+                    assert(eval(fun_q.result, env1, mode) == eval(fun_p.result, env1, mode));
+                }
+                g2 + 1
+            } else {
+                f
+            }
+        },
+        _ => f,
+    }
+}
+
+/// **Replacing the functions and the main statement by equivalent ones
+/// gives an equivalent program.**
+pub proof fn theorem_prog_equiv(p: Prog, q: Prog, mode: Mode)
+    requires
+        funs_equiv(p.funs@, q.funs@, mode),
+        equiv(p.main, q.main, mode),
+    ensures
+        prog_equiv(p, q, mode),
+{
+    let (fp, fq) = (p.funs@, q.funs@);
+    lemma_funs_equiv_sym(fp, fq, mode);
+    assert forall|env: Env, f: nat| #[trigger]
+        exec(p.main, env, f, mode, fp) != Outcome::Timeout implies exists|f2: nat|
+        #[trigger] exec(q.main, env, f2, mode, fq) == exec(p.main, env, f, mode, fp) by {
+        // the new main statement under the old functions ...
+        use_matches(p.main, q.main, mode, env, f, fp);
+        let f1 = match_fuel(p.main, q.main, mode, env, f, fp);
+        // ... and under the new ones
+        let f2 = lemma_replace(q.main, env, f1, mode, fp, fq);
+    }
+    intro_prog_matches(p, q, mode);
+    assert forall|env: Env, f: nat| #[trigger]
+        exec(q.main, env, f, mode, fq) != Outcome::Timeout implies exists|f2: nat|
+        #[trigger] exec(p.main, env, f2, mode, fp) == exec(q.main, env, f, mode, fq) by {
+        // the new main statement under the old functions ...
+        let f1 = lemma_replace(q.main, env, f, mode, fq, fp);
+        // ... and the old main statement in its place
+        use_matches(q.main, p.main, mode, env, f1, fp);
+    }
+    intro_prog_matches(q, p, mode);
+}
+
+// ===== optimising a program ==============================================================
+
+fn copy_temps(v: &Vec<Temp>) -> (r: Vec<Temp>)
+    ensures
+        r@ == v@,
+{
+    let mut r: Vec<Temp> = Vec::new();
+    let mut i: usize = 0;
+    while i < v.len()
+        invariant
+            i <= v.len(),
+            r@ == v@.subrange(0, i as int),
+        decreases v.len() - i,
+    {
+        r.push(v[i]);
+        i = i + 1;
+        proof {
+            assert(r@ =~= v@.subrange(0, i as int));
+        }
+    }
+    proof {
+        assert(v@.subrange(0, v@.len() as int) =~= v@);
+    }
+    r
+}
+
+/// Run `passes` on the main statement and on every function body, and
+/// simplify every function's result.
+pub fn optimize_prog(passes: &Vec<Pass>, p: Prog, mode: Mode) -> (q: Prog)
+    ensures
+        prog_equiv(p, q, mode),
+        q.funs@.len() == p.funs@.len(),
+        size(q.main) <= growth_bound(passes@) * size(p.main),
+        forall|k: int|
+            0 <= k < p.funs@.len() ==> size(#[trigger] q.funs@[k].body) <= growth_bound(passes@)
+                * size(p.funs@[k].body),
+{
+    let ghost p0 = p;
+    let Prog { funs: old, main: old_main } = p;
+    let ghost bound = growth_bound(passes@);
+    let mut funs: Vec<Fun> = Vec::new();
+    let mut i: usize = 0;
+    while i < old.len()
+        invariant
+            old@ == p0.funs@,
+            i <= old@.len(),
+            funs@.len() == i,
+            bound == growth_bound(passes@),
+            forall|k: int| 0 <= k < i ==> #[trigger] fun_equiv(old@[k], funs@[k], mode),
+            forall|k: int| 0 <= k < i ==> size(#[trigger] funs@[k].body) <= bound * size(old@[k].body),
+        decreases old@.len() - i,
+    {
+        let fun = &old[i];
+        let body = optimize(passes, copy_stm(&fun.body), mode);
+        let result = simplify_exp(copy_exp(&fun.result), mode);
+        let params = copy_temps(&fun.params);
+        let ghost prev = funs@;
+        let new = Fun { params, body, result };
+        proof {
+            assert(fun_equiv(old@[i as int], new, mode));
+        }
+        funs.push(new);
+        proof {
+            assert(funs@ == prev.push(new));
+            assert forall|k: int| 0 <= k < i + 1 implies #[trigger] fun_equiv(old@[k], funs@[k], mode) by {
+                if k < i {
+                    assert(funs@[k] == prev[k]);
+                }
+            }
+            assert forall|k: int| 0 <= k < i + 1 implies size(#[trigger] funs@[k].body) <= bound * size(
+                old@[k].body,
+            ) by {
+                if k < i {
+                    assert(funs@[k] == prev[k]);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    let main = optimize(passes, old_main, mode);
+    let q = Prog { funs, main };
+    proof {
+        theorem_prog_equiv(p0, q, mode);
+    }
+    q
+}
+
+} // verus!

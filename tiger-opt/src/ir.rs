@@ -7,14 +7,20 @@
 //!   `JUMP`/`CJUMP` and labels, and relational operators are ordinary
 //!   binary operators producing `0`/`1`;
 //! * expressions are pure (no `ESEQ`, no `CALL`), as they are after
-//!   canonicalisation; `MEM` reads and `MOVE(MEM ..)` writes are modelled
-//!   against a memory map.
+//!   canonicalisation: a call is a statement, `Call(d, f, args)`, like
+//!   `MOVE(TEMP d, CALL(f, args))`.  `MEM` reads and `MOVE(MEM ..)` writes
+//!   are modelled against a memory map.
+//!
+//! A program (`Prog`) is a table of functions and a main statement.
 use vstd::prelude::*;
 
 verus! {
 
 /// A temporary (virtual register).
 pub type Temp = u32;
+
+/// A function: an index into the program's table.
+pub type FunId = u32;
 
 #[derive(Clone, Copy, Debug)]
 pub enum BinOp {
@@ -38,6 +44,14 @@ pub enum Exp {
     BinOp(BinOp, Box<Exp>, Box<Exp>),
 }
 
+/// The arguments of a call.  A list rather than a `Vec`, so that argument
+/// lists with the same elements are equal, as for `Exp`.
+#[derive(Debug)]
+pub enum Args {
+    Nil,
+    Cons(Exp, Box<Args>),
+}
+
 #[derive(Debug)]
 pub enum Stm {
     Nop,
@@ -56,6 +70,25 @@ pub enum Stm {
     /// condition run inside the `while`'s IR loop, so it becomes `Break(1)`.
     /// The type checker rejects a `break` outside a loop.
     Break(u32),
+    /// `Call(d, f, args)` evaluates `args` left to right, runs function
+    /// `f` on them, and assigns its result to `d`, if given.
+    Call(Option<Temp>, FunId, Args),
+}
+
+/// A function.  It runs `body` with its parameters bound to the arguments
+/// and no other temporaries, then evaluates `result`.
+#[derive(Debug)]
+pub struct Fun {
+    pub params: Vec<Temp>,
+    pub body: Stm,
+    pub result: Exp,
+}
+
+/// A program: its functions, indexed by `FunId`, and its main statement.
+#[derive(Debug)]
+pub struct Prog {
+    pub funs: Vec<Fun>,
+    pub main: Stm,
 }
 
 // ----- size: the code-size measure the growth theorems are stated in ------
@@ -72,6 +105,15 @@ pub open spec fn size_e(e: Exp) -> nat
     }
 }
 
+pub open spec fn size_args(a: Args) -> nat
+    decreases a,
+{
+    match a {
+        Args::Nil => 0,
+        Args::Cons(e, r) => size_e(e) + size_args(*r),
+    }
+}
+
 /// Number of IR nodes in a statement.  `Nop` and `Seq` are glue and emit no
 /// code, so they count zero.
 pub open spec fn size(s: Stm) -> nat
@@ -85,6 +127,7 @@ pub open spec fn size(s: Stm) -> nat
         Stm::If(c, a, b) => 1 + size_e(c) + size(*a) + size(*b),
         Stm::While(c, b) => 1 + size_e(c) + size(*b),
         Stm::Break(_) => 1,
+        Stm::Call(_, _, a) => 1 + size_args(a),
     }
 }
 
@@ -110,6 +153,7 @@ pub open spec fn writes(s: Stm, t: Temp) -> bool
 {
     match s {
         Stm::Move(d, _) => d == t,
+        Stm::Call(d, _, _) => d == Some(t),
         Stm::Seq(a, b) => writes(*a, t) || writes(*b, t),
         Stm::If(_, a, b) => writes(*a, t) || writes(*b, t),
         Stm::While(_, b) => writes(*b, t),
@@ -170,6 +214,30 @@ pub fn copy_exp(e: &Exp) -> (r: Exp)
     }
 }
 
+pub fn copy_args(a: &Args) -> (r: Args)
+    ensures
+        r == *a,
+    decreases *a,
+{
+    match a {
+        Args::Nil => Args::Nil,
+        Args::Cons(e, rest) => Args::Cons(copy_exp(e), Box::new(copy_args(rest))),
+    }
+}
+
+/// The argument list of a `Vec`, in order.
+pub fn args_of(v: Vec<Exp>) -> Args {
+    let mut v = v;
+    let mut r = Args::Nil;
+    while v.len() > 0
+        decreases v.len(),
+    {
+        let e = v.pop().unwrap();
+        r = Args::Cons(e, Box::new(r));
+    }
+    r
+}
+
 pub fn copy_stm(s: &Stm) -> (r: Stm)
     ensures
         r == *s,
@@ -183,6 +251,7 @@ pub fn copy_stm(s: &Stm) -> (r: Stm)
         Stm::If(c, a, b) => Stm::If(copy_exp(c), Box::new(copy_stm(a)), Box::new(copy_stm(b))),
         Stm::While(c, b) => Stm::While(copy_exp(c), Box::new(copy_stm(b))),
         Stm::Break(n) => Stm::Break(*n),
+        Stm::Call(d, f, a) => Stm::Call(*d, *f, copy_args(a)),
     }
 }
 
@@ -193,6 +262,7 @@ pub fn writes_temp(s: &Stm, t: Temp) -> (r: bool)
 {
     match s {
         Stm::Move(d, _) => *d == t,
+        Stm::Call(d, _, _) => *d == Some(t),
         Stm::Seq(a, b) => writes_temp(a, t) || writes_temp(b, t),
         Stm::If(_, a, b) => writes_temp(a, t) || writes_temp(b, t),
         Stm::While(_, b) => writes_temp(b, t),
@@ -243,6 +313,20 @@ pub fn exp_size(e: &Exp) -> (r: u64)
     }
 }
 
+pub fn args_size(a: &Args) -> (r: u64)
+    ensures
+        r == sat(size_args(*a)),
+    decreases *a,
+{
+    match a {
+        Args::Nil => 0,
+        Args::Cons(e, rest) => {
+            let n = exp_size(e) + args_size(rest);
+            if n < SIZE_SAT { n } else { SIZE_SAT }
+        },
+    }
+}
+
 pub fn stm_size(s: &Stm) -> (r: u64)
     ensures
         r == sat(size(*s)),
@@ -271,6 +355,10 @@ pub fn stm_size(s: &Stm) -> (r: u64)
             if n < SIZE_SAT { n } else { SIZE_SAT }
         },
         Stm::Break(_) => 1,
+        Stm::Call(_, _, a) => {
+            let n = args_size(a);
+            if n < SIZE_SAT { n + 1 } else { SIZE_SAT }
+        },
     }
 }
 

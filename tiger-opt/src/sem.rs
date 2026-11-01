@@ -6,11 +6,19 @@
 //! error (`Overflow`), and division by zero is always a runtime error.
 //!
 //! Expressions evaluate left to right to a value or a fault.  Statements run
-//! under a fuel bound that is consumed by loop iterations, so an execution
-//! ends in `Done`, `Fault`, or `Timeout` (out of fuel; a diverging program
-//! times out for every fuel), or in `Break(n, ·)` when a `break` leaves the
-//! statement with `n` more loops to leave: each enclosing `While` ends with
-//! `Done` on `Break(0, ·)` and passes `Break(n + 1, ·)` on as `Break(n, ·)`.
+//! under a fuel bound that each loop iteration and each call uses up, so an
+//! execution ends in `Done`, `Fault`, or `Timeout` (out of fuel; a
+//! diverging program times out for every fuel), or in `Break(n, ·)` when a
+//! `break` leaves the statement with `n` more loops to leave: each
+//! enclosing `While` ends with `Done` on `Break(0, ·)` and passes
+//! `Break(n + 1, ·)` on as `Break(n, ·)`.
+//!
+//! Statements run against a table of functions, `fs`.  A call evaluates its
+//! arguments left to right and runs the function's body from a state of its
+//! own: the parameters are bound to the arguments, no other temporary is
+//! set, and memory is shared with the caller.  The caller then gets the
+//! result in its destination and the callee's memory; its other temporaries
+//! are as before.
 use crate::ir::*;
 use vstd::prelude::*;
 
@@ -50,6 +58,12 @@ pub enum Fault {
 /// Result of evaluating an expression.
 pub enum Ev {
     Val(int),
+    Err(Fault),
+}
+
+/// Result of evaluating the arguments of a call.
+pub enum Evs {
+    Vals(Seq<int>),
     Err(Fault),
 }
 
@@ -193,6 +207,22 @@ pub open spec fn eval(e: Exp, env: Env, mode: Mode) -> Ev
     }
 }
 
+/// The arguments, left to right; the first fault wins.
+pub open spec fn eval_args(a: Args, env: Env, mode: Mode) -> Evs
+    decreases a,
+{
+    match a {
+        Args::Nil => Evs::Vals(Seq::empty()),
+        Args::Cons(e, r) => match eval(e, env, mode) {
+            Ev::Err(f) => Evs::Err(f),
+            Ev::Val(v) => match eval_args(*r, env, mode) {
+                Evs::Err(f) => Evs::Err(f),
+                Evs::Vals(vs) => Evs::Vals(seq![v] + vs),
+            },
+        },
+    }
+}
+
 /// Opaque, so that proofs about long instruction sequences do not reason
 /// about nested map updates; `lemma_set_temp` gives its meaning.
 #[verifier::opaque]
@@ -205,7 +235,42 @@ pub open spec fn set_mem(env: Env, addr: int, v: int) -> Env {
     Env { temps: env.temps, mem: env.mem.insert(addr as i64, v as i64) }
 }
 
-pub open spec fn exec(s: Stm, env: Env, fuel: nat, mode: Mode) -> Outcome
+/// Bind parameters to values, in order.  (Lowering gives a function as
+/// many arguments as parameters.)
+pub open spec fn bind(ps: Seq<Temp>, vs: Seq<int>, env: Env) -> Env
+    decreases ps.len(),
+{
+    if ps.len() == 0 || vs.len() == 0 {
+        env
+    } else {
+        bind(ps.drop_first(), vs.drop_first(), set_temp(env, ps[0], vs[0]))
+    }
+}
+
+/// The state a call of `fun` starts in: the parameters bound to `vs`, no
+/// other temporary, and the caller's memory.
+pub open spec fn entry(fun: Fun, vs: Seq<int>, mem: Map<i64, i64>) -> Env {
+    bind(fun.params@, vs, Env { temps: Map::empty(), mem })
+}
+
+/// How a call ends after the body of `fun` ended in `env1`: its result is
+/// assigned to `d`, if given, and the callee's memory is kept.
+pub open spec fn returned(fun: Fun, env: Env, d: Option<Temp>, env1: Env, mode: Mode) -> Outcome {
+    match eval(fun.result, env1, mode) {
+        Ev::Err(f) => Outcome::Fault(f),
+        Ev::Val(v) => {
+            let back = Env { temps: env.temps, mem: env1.mem };
+            Outcome::Done(
+                match d {
+                    Some(t) => set_temp(back, t, v),
+                    None => back,
+                },
+            )
+        },
+    }
+}
+
+pub open spec fn exec(s: Stm, env: Env, fuel: nat, mode: Mode, fs: Seq<Fun>) -> Outcome
     decreases fuel, s,
 {
     match s {
@@ -222,16 +287,16 @@ pub open spec fn exec(s: Stm, env: Env, fuel: nat, mode: Mode) -> Outcome
                 Ev::Val(y) => Outcome::Done(set_mem(env, x, y)),
             },
         },
-        Stm::Seq(a, b) => match exec(*a, env, fuel, mode) {
-            Outcome::Done(env1) => exec(*b, env1, fuel, mode),
+        Stm::Seq(a, b) => match exec(*a, env, fuel, mode, fs) {
+            Outcome::Done(env1) => exec(*b, env1, fuel, mode, fs),
             // a `break`, a fault or a timeout skips `b`
             o => o,
         },
         Stm::If(c, a, b) => match eval(c, env, mode) {
             Ev::Val(v) => if v != 0 {
-                exec(*a, env, fuel, mode)
+                exec(*a, env, fuel, mode, fs)
             } else {
-                exec(*b, env, fuel, mode)
+                exec(*b, env, fuel, mode, fs)
             },
             Ev::Err(f) => Outcome::Fault(f),
         },
@@ -241,8 +306,8 @@ pub open spec fn exec(s: Stm, env: Env, fuel: nat, mode: Mode) -> Outcome
             } else if fuel == 0 {
                 Outcome::Timeout
             } else {
-                match exec(*b, env, (fuel - 1) as nat, mode) {
-                    Outcome::Done(env1) => exec(s, env1, (fuel - 1) as nat, mode),
+                match exec(*b, env, (fuel - 1) as nat, mode, fs) {
+                    Outcome::Done(env1) => exec(s, env1, (fuel - 1) as nat, mode, fs),
                     // `Break(0)` ends this loop; others go on outwards
                     Outcome::Break(n, env1) => if n == 0 {
                         Outcome::Done(env1)
@@ -253,6 +318,22 @@ pub open spec fn exec(s: Stm, env: Env, fuel: nat, mode: Mode) -> Outcome
                 }
             },
             Ev::Err(f) => Outcome::Fault(f),
+        },
+        // a call uses one unit of fuel; a function not in the table never
+        // returns
+        Stm::Call(d, k, a) => match eval_args(a, env, mode) {
+            Evs::Err(f) => Outcome::Fault(f),
+            Evs::Vals(vs) => if k >= fs.len() || fuel == 0 {
+                Outcome::Timeout
+            } else {
+                let fun = fs[k as int];
+                match exec(fun.body, entry(fun, vs, env.mem), (fuel - 1) as nat, mode, fs) {
+                    Outcome::Done(env1) => returned(fun, env, d, env1, mode),
+                    // the type checker keeps `break` inside function bodies
+                    Outcome::Break(_, env1) => returned(fun, env, d, env1, mode),
+                    o => o,
+                }
+            },
         },
     }
 }
@@ -417,29 +498,6 @@ pub proof fn lemma_total_val(e: Exp, env: Env, mode: Mode)
     }
 }
 
-/// Loop-free statements never run out of fuel.
-pub proof fn lemma_loop_free_no_timeout(s: Stm, env: Env, fuel: nat, mode: Mode)
-    requires
-        loop_free(s),
-    ensures
-        exec(s, env, fuel, mode) != Outcome::Timeout,
-    decreases s,
-{
-    match s {
-        Stm::Seq(a, b) => {
-            lemma_loop_free_no_timeout(*a, env, fuel, mode);
-            if let Outcome::Done(env1) = exec(*a, env, fuel, mode) {
-                lemma_loop_free_no_timeout(*b, env1, fuel, mode);
-            }
-        },
-        Stm::If(_, a, b) => {
-            lemma_loop_free_no_timeout(*a, env, fuel, mode);
-            lemma_loop_free_no_timeout(*b, env, fuel, mode);
-        },
-        _ => {},
-    }
-}
-
 /// The state a run ends in, when it finishes normally or by a `break`.
 pub open spec fn end_env(o: Outcome) -> Option<Env> {
     match o {
@@ -450,11 +508,11 @@ pub open spec fn end_env(o: Outcome) -> Option<Env> {
 }
 
 /// A statement that does not assign `t` leaves it as it was.
-pub proof fn lemma_no_write(s: Stm, t: Temp, env: Env, fuel: nat, mode: Mode)
+pub proof fn lemma_no_write(s: Stm, t: Temp, env: Env, fuel: nat, mode: Mode, fs: Seq<Fun>)
     requires
         !writes(s, t),
     ensures
-        end_env(exec(s, env, fuel, mode)) matches Some(env2) ==> read_temp(env2, t, mode.width)
+        end_env(exec(s, env, fuel, mode, fs)) matches Some(env2) ==> read_temp(env2, t, mode.width)
             == read_temp(env, t, mode.width),
     decreases fuel, s,
 {
@@ -472,21 +530,37 @@ pub proof fn lemma_no_write(s: Stm, t: Temp, env: Env, fuel: nat, mode: Mode)
             }
         },
         Stm::Seq(a, b) => {
-            lemma_no_write(*a, t, env, fuel, mode);
-            if let Outcome::Done(env1) = exec(*a, env, fuel, mode) {
-                lemma_no_write(*b, t, env1, fuel, mode);
+            lemma_no_write(*a, t, env, fuel, mode, fs);
+            if let Outcome::Done(env1) = exec(*a, env, fuel, mode, fs) {
+                lemma_no_write(*b, t, env1, fuel, mode, fs);
             }
         },
         Stm::If(_, a, b) => {
-            lemma_no_write(*a, t, env, fuel, mode);
-            lemma_no_write(*b, t, env, fuel, mode);
+            lemma_no_write(*a, t, env, fuel, mode, fs);
+            lemma_no_write(*b, t, env, fuel, mode, fs);
         },
         Stm::While(c, b) => {
             if fuel > 0 {
                 let f1 = (fuel - 1) as nat;
-                lemma_no_write(*b, t, env, f1, mode);
-                if let Outcome::Done(env1) = exec(*b, env, f1, mode) {
-                    lemma_no_write(s, t, env1, f1, mode);
+                lemma_no_write(*b, t, env, f1, mode, fs);
+                if let Outcome::Done(env1) = exec(*b, env, f1, mode, fs) {
+                    lemma_no_write(s, t, env1, f1, mode, fs);
+                }
+            }
+        },
+        Stm::Call(d, k, a) => {
+            // the callee has temporaries of its own; only `d` changes here
+            if let (Evs::Vals(vs), Some(d)) = (eval_args(a, env, mode), d) {
+                if k < fs.len() && fuel > 0 {
+                    let fun = fs[k as int];
+                    if let Some(env1) = end_env(
+                        exec(fun.body, entry(fun, vs, env.mem), (fuel - 1) as nat, mode, fs),
+                    ) {
+                        lemma_eval_in_range(fun.result, env1, mode);
+                        if let Ev::Val(v) = eval(fun.result, env1, mode) {
+                            lemma_set_temp(Env { temps: env.temps, mem: env1.mem }, d, v, w);
+                        }
+                    }
                 }
             }
         },
@@ -495,37 +569,46 @@ pub proof fn lemma_no_write(s: Stm, t: Temp, env: Env, fuel: nat, mode: Mode)
 }
 
 /// More fuel does not change a finished execution.
-pub proof fn lemma_exec_mono(s: Stm, env: Env, f1: nat, f2: nat, mode: Mode)
+pub proof fn lemma_exec_mono(s: Stm, env: Env, f1: nat, f2: nat, mode: Mode, fs: Seq<Fun>)
     requires
         f1 <= f2,
-        exec(s, env, f1, mode) != Outcome::Timeout,
+        exec(s, env, f1, mode, fs) != Outcome::Timeout,
     ensures
-        exec(s, env, f2, mode) == exec(s, env, f1, mode),
+        exec(s, env, f2, mode, fs) == exec(s, env, f1, mode, fs),
     decreases f1, s,
 {
     match s {
         Stm::Seq(a, b) => {
-            lemma_exec_mono(*a, env, f1, f2, mode);
-            if let Outcome::Done(env1) = exec(*a, env, f1, mode) {
-                lemma_exec_mono(*b, env1, f1, f2, mode);
+            lemma_exec_mono(*a, env, f1, f2, mode, fs);
+            if let Outcome::Done(env1) = exec(*a, env, f1, mode, fs) {
+                lemma_exec_mono(*b, env1, f1, f2, mode, fs);
             }
         },
         Stm::If(c, a, b) => {
             if let Ev::Val(v) = eval(c, env, mode) {
                 if v != 0 {
-                    lemma_exec_mono(*a, env, f1, f2, mode);
+                    lemma_exec_mono(*a, env, f1, f2, mode, fs);
                 } else {
-                    lemma_exec_mono(*b, env, f1, f2, mode);
+                    lemma_exec_mono(*b, env, f1, f2, mode, fs);
                 }
             }
         },
         Stm::While(c, b) => {
             if let Ev::Val(v) = eval(c, env, mode) {
                 if v != 0 {
-                    lemma_exec_mono(*b, env, (f1 - 1) as nat, (f2 - 1) as nat, mode);
-                    if let Outcome::Done(env1) = exec(*b, env, (f1 - 1) as nat, mode) {
-                        lemma_exec_mono(s, env1, (f1 - 1) as nat, (f2 - 1) as nat, mode);
+                    lemma_exec_mono(*b, env, (f1 - 1) as nat, (f2 - 1) as nat, mode, fs);
+                    if let Outcome::Done(env1) = exec(*b, env, (f1 - 1) as nat, mode, fs) {
+                        lemma_exec_mono(s, env1, (f1 - 1) as nat, (f2 - 1) as nat, mode, fs);
                     }
+                }
+            }
+        },
+        Stm::Call(_, k, a) => {
+            if let Evs::Vals(vs) = eval_args(a, env, mode) {
+                if k < fs.len() && f1 > 0 {
+                    let fun = fs[k as int];
+                    let env0 = entry(fun, vs, env.mem);
+                    lemma_exec_mono(fun.body, env0, (f1 - 1) as nat, (f2 - 1) as nat, mode, fs);
                 }
             }
         },

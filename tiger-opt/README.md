@@ -34,7 +34,14 @@ expressions are pure apart from faults:
   exception is a `break` in a `while` condition. The type checker gives it
   to the enclosing loop, but if the condition needs statements, those run
   inside the `while`'s own IR loop, so lowering makes it `Break(1)`. The
-  type checker rejects a `break` outside a loop.
+  type checker rejects a `break` outside a loop;
+- `Call(d, f, args)`, a call of function `f`, whose result goes to the
+  temporary `d` if given. Calls are statements, as after Appel's
+  canonicalisation, so expressions stay pure.
+
+A program (`Prog`) is a table of functions and a main statement. A
+function (`Fun`) has parameters, a body and a result expression, which is
+evaluated after the body.
 
 Tiger's `>`, `>=` and `for`, and a `while` whose condition needs
 statements, have no node of their own; see
@@ -54,21 +61,31 @@ behaviour.** Arithmetic is set by a `Mode`:
 
 Division by zero is always a runtime error. Expressions are evaluated
 left to right. Statements run under a fuel budget that each loop
-iteration uses up, so a run ends in `Done(state)`, `Fault(DivByZero |
+iteration and each call uses up, so a run ends in `Done(state)`, `Fault(DivByZero |
 Overflow)` or `Timeout`, or in `Break(n, state)` when a `break` leaves the
 statement with `n` more loops to leave. `Seq` skips the rest of the
 sequence, and each enclosing `While` ends with `Done(state)` on
 `Break(0, state)` and passes `Break(n + 1, state)` on as
 `Break(n, state)`.
 
-The correctness criterion is `equiv(p, q, mode)` (`src/refine.rs`): every
-run of either program that finishes, whether it terminates, breaks or
-faults, is matched by a run of the other that finishes the same way.
-`theorem_equiv_sound` proves what this means: **from every state, `p` and
-`q` terminate with the same final states, break with the same levels and
-states, fault with the same errors, and diverge together.** `equiv` is reflexive,
-symmetric and transitive. Comparing `Break` outcomes is what makes `equiv`
-hold for loop bodies, not only for whole programs.
+Statements run against a table of functions. A call evaluates its
+arguments left to right and runs the function's body from a state of its
+own: the parameters are bound to the arguments, no other temporary is
+set, and memory is shared with the caller. The caller then gets the
+result in its destination and keeps the callee's memory; its other
+temporaries are unchanged. Since every call uses fuel, recursion can
+diverge without a loop.
+
+The correctness criterion is `equiv(p, q, mode)` (`src/refine.rs`): under
+every table of functions, every run of either statement that finishes,
+whether it terminates, breaks or faults, is matched by a run of the other
+that finishes the same way. `theorem_equiv_sound` proves what this means:
+**from every state, `p` and `q` terminate with the same final states,
+break with the same levels and states, fault with the same errors, and
+diverge together.** `equiv` is reflexive, symmetric and transitive.
+Comparing `Break` outcomes is what makes `equiv` hold for loop bodies,
+not only for whole programs. For whole programs, whose functions the
+optimiser changes too, see [Programs](#programs).
 
 ## From the Tiger AST
 
@@ -166,6 +183,22 @@ order and returns every intermediate program, `trace[0] = p` through
 
 `optimize` returns only the final program, with the same guarantees.
 
+## Programs
+
+`optimize_prog(passes, p, mode)` (`src/prog.rs`) runs the passes on the
+main statement and on every function body, and simplifies every
+function's result. Each piece is `equiv` to the original under every
+table, as above, but a call now runs the optimised body. That is covered
+by `theorem_prog_equiv`: **replacing every function by one with the same
+parameters and an equivalent body and result, and the main statement by
+an equivalent one, gives an equivalent program** (`prog_equiv`, with the
+same soundness theorem as `equiv`). Its proof runs a statement under the
+new functions in place of the old by induction on fuel. At a call it
+switches to the new body, which may need different fuel (an unrolled loop
+needs less), so it states the fuel it needs rather than keeping it.
+`optimize_prog` also keeps every body within the size bound of the
+pipeline.
+
 ## Code generation
 
 `src/lir.rs` models the subset of LLVM IR that codegen emits, following
@@ -223,7 +256,10 @@ on `x * 0` or the `Wrap` check on reassociation is removed. Other tests
 run the Tiger constructs: `>` with faulting operands, a `break` in a
 `while` condition, and `for` up to `MAX`. The naive
 `while i <= hi do (body; i := i + 1)` fails that last test: it overflows
-under `Trap` and never ends under `Wrap`.
+under `Trap` and never ends under `Wrap`. The interpreter runs calls too,
+and a random test optimises programs of three functions and a main
+statement with `optimize_prog`. It fails if `optimize_prog` drops the
+parameters or changes a result.
 
 `tests/codegen.rs` runs generated blocks on a separate interpreter
 written from the LLVM Language Reference. That interpreter reports
@@ -234,10 +270,12 @@ keeps `-1` away from `sdiv` is removed, the test reports
 
 ## Limitations
 
-- The IR covers integer code with structured control flow. It has no
-  functions, calls, strings, arrays or records yet, and there is no
-  lowering from the checked AST.
-- Codegen covers straight-line code only. The emitter from the model to
+- The IR covers integer code with structured control flow and calls of
+  Tiger functions. Strings, arrays, records, escaping variables and static
+  links wait for a memory model. Calls to the runtime library also need
+  the semantics to record input and output. There is no lowering from the
+  checked AST yet.
+- Codegen covers straight-line code only, without calls. The emitter from the model to
   inkwell is not written yet: it waits for LLVM in the dev shell
   (nixos-26.11).
 - The trusted base is Verus/Z3, the `vstd` axioms, and the claim that

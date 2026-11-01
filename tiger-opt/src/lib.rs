@@ -10,6 +10,8 @@
 //!   `while` with statements in its condition, `for`) with their meaning
 //! - [`simplify`], [`fold`], [`unroll`]: the optimisation passes
 //! - [`pipeline`]: running passes in sequence, with per-step guarantees
+//! - [`prog`]: whole programs (functions and a main statement), and
+//!   optimising all of them
 //! - [`lir`]: a model of the LLVM IR subset that code generation emits
 //! - [`codegen`]: translation from the IR to that model
 //!
@@ -19,6 +21,7 @@ pub mod fold;
 pub mod ir;
 pub mod lir;
 pub mod pipeline;
+pub mod prog;
 pub mod refine;
 pub mod sem;
 pub mod simplify;

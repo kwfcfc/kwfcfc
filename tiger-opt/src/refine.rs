@@ -20,9 +20,9 @@ verus! {
 /// `use_matches` and `intro_matches`.
 #[verifier::opaque]
 pub open spec fn matches(p: Stm, q: Stm, mode: Mode) -> bool {
-    forall|env: Env, f: nat|
-        #[trigger] exec(p, env, f, mode) != Outcome::Timeout ==> exists|f2: nat|
-            #[trigger] exec(q, env, f2, mode) == exec(p, env, f, mode)
+    forall|fs: Seq<Fun>, env: Env, f: nat|
+        #[trigger] exec(p, env, f, mode, fs) != Outcome::Timeout ==> exists|f2: nat|
+            #[trigger] exec(q, env, f2, mode, fs) == exec(p, env, f, mode, fs)
 }
 
 pub open spec fn equiv(p: Stm, q: Stm, mode: Mode) -> bool {
@@ -30,104 +30,106 @@ pub open spec fn equiv(p: Stm, q: Stm, mode: Mode) -> bool {
 }
 
 /// The fuel with which `q` matches the run of `p` with fuel `f`.
-pub open spec fn match_fuel(p: Stm, q: Stm, mode: Mode, env: Env, f: nat) -> nat {
-    choose|f2: nat| #[trigger] exec(q, env, f2, mode) == exec(p, env, f, mode)
+pub open spec fn match_fuel(p: Stm, q: Stm, mode: Mode, env: Env, f: nat, fs: Seq<Fun>) -> nat {
+    choose|f2: nat| #[trigger] exec(q, env, f2, mode, fs) == exec(p, env, f, mode, fs)
 }
 
-pub proof fn use_matches(p: Stm, q: Stm, mode: Mode, env: Env, f: nat)
+pub proof fn use_matches(p: Stm, q: Stm, mode: Mode, env: Env, f: nat, fs: Seq<Fun>)
     requires
         matches(p, q, mode),
-        exec(p, env, f, mode) != Outcome::Timeout,
+        exec(p, env, f, mode, fs) != Outcome::Timeout,
     ensures
-        exec(q, env, match_fuel(p, q, mode, env, f), mode) == exec(p, env, f, mode),
+        exec(q, env, match_fuel(p, q, mode, env, f, fs), mode, fs) == exec(p, env, f, mode, fs),
 {
     reveal(matches);
 }
 
 pub proof fn intro_matches(p: Stm, q: Stm, mode: Mode)
     requires
-        forall|env: Env, f: nat|
-            #[trigger] exec(p, env, f, mode) != Outcome::Timeout ==> exists|f2: nat|
-                #[trigger] exec(q, env, f2, mode) == exec(p, env, f, mode),
+        forall|fs: Seq<Fun>, env: Env, f: nat|
+            #[trigger] exec(p, env, f, mode, fs) != Outcome::Timeout ==> exists|f2: nat|
+                #[trigger] exec(q, env, f2, mode, fs) == exec(p, env, f, mode, fs),
     ensures
         matches(p, q, mode),
 {
     reveal(matches);
 }
 
-pub open spec fn terminates_with(p: Stm, env: Env, r: Env, mode: Mode) -> bool {
-    exists|f: nat| #[trigger] exec(p, env, f, mode) == Outcome::Done(r)
+pub open spec fn terminates_with(p: Stm, env: Env, r: Env, mode: Mode, fs: Seq<Fun>) -> bool {
+    exists|f: nat| #[trigger] exec(p, env, f, mode, fs) == Outcome::Done(r)
 }
 
 /// A `break` leaves `p` in state `r`, with `n` more loops to leave after the
 /// innermost enclosing one.  (In a whole program the type checker rules this
 /// out; inside a loop body it ends loops.)
-pub open spec fn breaks_with(p: Stm, env: Env, n: nat, r: Env, mode: Mode) -> bool {
-    exists|f: nat| #[trigger] exec(p, env, f, mode) == Outcome::Break(n, r)
+pub open spec fn breaks_with(p: Stm, env: Env, n: nat, r: Env, mode: Mode, fs: Seq<Fun>) -> bool {
+    exists|f: nat| #[trigger] exec(p, env, f, mode, fs) == Outcome::Break(n, r)
 }
 
-pub open spec fn faults_with(p: Stm, env: Env, e: Fault, mode: Mode) -> bool {
-    exists|f: nat| #[trigger] exec(p, env, f, mode) == Outcome::Fault(e)
+pub open spec fn faults_with(p: Stm, env: Env, e: Fault, mode: Mode, fs: Seq<Fun>) -> bool {
+    exists|f: nat| #[trigger] exec(p, env, f, mode, fs) == Outcome::Fault(e)
 }
 
-pub open spec fn diverges(p: Stm, env: Env, mode: Mode) -> bool {
-    forall|f: nat| #[trigger] exec(p, env, f, mode) == Outcome::Timeout
+pub open spec fn diverges(p: Stm, env: Env, mode: Mode, fs: Seq<Fun>) -> bool {
+    forall|f: nat| #[trigger] exec(p, env, f, mode, fs) == Outcome::Timeout
 }
 
 /// One direction of `theorem_equiv_sound`.
-proof fn lemma_matches_sound(p: Stm, q: Stm, mode: Mode, env: Env)
+proof fn lemma_matches_sound(p: Stm, q: Stm, mode: Mode, env: Env, fs: Seq<Fun>)
     requires
         matches(p, q, mode),
     ensures
-        forall|r: Env| terminates_with(p, env, r, mode) ==> terminates_with(q, env, r, mode),
-        forall|n: nat, r: Env| breaks_with(p, env, n, r, mode) ==> breaks_with(q, env, n, r, mode),
-        forall|e: Fault| faults_with(p, env, e, mode) ==> faults_with(q, env, e, mode),
-        diverges(q, env, mode) ==> diverges(p, env, mode),
+        forall|r: Env| terminates_with(p, env, r, mode, fs) ==> terminates_with(q, env, r, mode, fs),
+        forall|n: nat, r: Env| breaks_with(p, env, n, r, mode, fs) ==> breaks_with(q, env, n, r, mode, fs),
+        forall|e: Fault| faults_with(p, env, e, mode, fs) ==> faults_with(q, env, e, mode, fs),
+        diverges(q, env, mode, fs) ==> diverges(p, env, mode, fs),
 {
-    assert forall|r: Env| terminates_with(p, env, r, mode) implies terminates_with(
+    assert forall|r: Env| terminates_with(p, env, r, mode, fs) implies terminates_with(
         q,
         env,
         r,
         mode,
+        fs,
     ) by {
-        let f = choose|f: nat| #[trigger] exec(p, env, f, mode) == Outcome::Done(r);
-        use_matches(p, q, mode, env, f);
+        let f = choose|f: nat| #[trigger] exec(p, env, f, mode, fs) == Outcome::Done(r);
+        use_matches(p, q, mode, env, f, fs);
     }
-    assert forall|n: nat, r: Env| breaks_with(p, env, n, r, mode) implies breaks_with(
+    assert forall|n: nat, r: Env| breaks_with(p, env, n, r, mode, fs) implies breaks_with(
         q,
         env,
         n,
         r,
         mode,
+        fs,
     ) by {
-        let f = choose|f: nat| #[trigger] exec(p, env, f, mode) == Outcome::Break(n, r);
-        use_matches(p, q, mode, env, f);
+        let f = choose|f: nat| #[trigger] exec(p, env, f, mode, fs) == Outcome::Break(n, r);
+        use_matches(p, q, mode, env, f, fs);
     }
-    assert forall|e: Fault| faults_with(p, env, e, mode) implies faults_with(q, env, e, mode) by {
-        let f = choose|f: nat| #[trigger] exec(p, env, f, mode) == Outcome::Fault(e);
-        use_matches(p, q, mode, env, f);
+    assert forall|e: Fault| faults_with(p, env, e, mode, fs) implies faults_with(q, env, e, mode, fs) by {
+        let f = choose|f: nat| #[trigger] exec(p, env, f, mode, fs) == Outcome::Fault(e);
+        use_matches(p, q, mode, env, f, fs);
     }
-    if diverges(q, env, mode) && !diverges(p, env, mode) {
-        let f = choose|f: nat| #[trigger] exec(p, env, f, mode) != Outcome::Timeout;
-        use_matches(p, q, mode, env, f);
-        assert(exec(q, env, match_fuel(p, q, mode, env, f), mode) == Outcome::Timeout);
+    if diverges(q, env, mode, fs) && !diverges(p, env, mode, fs) {
+        let f = choose|f: nat| #[trigger] exec(p, env, f, mode, fs) != Outcome::Timeout;
+        use_matches(p, q, mode, env, f, fs);
+        assert(exec(q, env, match_fuel(p, q, mode, env, f, fs), mode, fs) == Outcome::Timeout);
     }
 }
 
 /// Equivalent programs have the same observable behaviour from every state:
 /// they terminate with the same states, break with the same states, fault
 /// with the same errors, and diverge together.
-pub proof fn theorem_equiv_sound(p: Stm, q: Stm, mode: Mode, env: Env)
+pub proof fn theorem_equiv_sound(p: Stm, q: Stm, mode: Mode, env: Env, fs: Seq<Fun>)
     requires
         equiv(p, q, mode),
     ensures
-        forall|r: Env| terminates_with(p, env, r, mode) <==> terminates_with(q, env, r, mode),
-        forall|n: nat, r: Env| breaks_with(p, env, n, r, mode) <==> breaks_with(q, env, n, r, mode),
-        forall|e: Fault| faults_with(p, env, e, mode) <==> faults_with(q, env, e, mode),
-        diverges(p, env, mode) <==> diverges(q, env, mode),
+        forall|r: Env| terminates_with(p, env, r, mode, fs) <==> terminates_with(q, env, r, mode, fs),
+        forall|n: nat, r: Env| breaks_with(p, env, n, r, mode, fs) <==> breaks_with(q, env, n, r, mode, fs),
+        forall|e: Fault| faults_with(p, env, e, mode, fs) <==> faults_with(q, env, e, mode, fs),
+        diverges(p, env, mode, fs) <==> diverges(q, env, mode, fs),
 {
-    lemma_matches_sound(p, q, mode, env);
-    lemma_matches_sound(q, p, mode, env);
+    lemma_matches_sound(p, q, mode, env, fs);
+    lemma_matches_sound(q, p, mode, env, fs);
 }
 
 pub proof fn lemma_equiv_refl(p: Stm, mode: Mode)
@@ -152,14 +154,14 @@ proof fn lemma_matches_trans(p: Stm, q: Stm, r: Stm, mode: Mode)
     ensures
         matches(p, r, mode),
 {
-    assert forall|env: Env, f: nat| #[trigger]
-        exec(p, env, f, mode) != Outcome::Timeout implies exists|f2: nat|
-        #[trigger] exec(r, env, f2, mode) == exec(p, env, f, mode) by {
-        use_matches(p, q, mode, env, f);
-        let f1 = match_fuel(p, q, mode, env, f);
-        use_matches(q, r, mode, env, f1);
-        let f2 = match_fuel(q, r, mode, env, f1);
-        assert(exec(r, env, f2, mode) == exec(p, env, f, mode));
+    assert forall|fs: Seq<Fun>, env: Env, f: nat| #[trigger]
+        exec(p, env, f, mode, fs) != Outcome::Timeout implies exists|f2: nat|
+        #[trigger] exec(r, env, f2, mode, fs) == exec(p, env, f, mode, fs) by {
+        use_matches(p, q, mode, env, f, fs);
+        let f1 = match_fuel(p, q, mode, env, f, fs);
+        use_matches(q, r, mode, env, f1, fs);
+        let f2 = match_fuel(q, r, mode, env, f1, fs);
+        assert(exec(r, env, f2, mode, fs) == exec(p, env, f, mode, fs));
     }
     intro_matches(p, r, mode);
 }
@@ -179,7 +181,7 @@ pub proof fn lemma_equiv_trans(p: Stm, q: Stm, r: Stm, mode: Mode)
 
 /// `q` behaves exactly like `p` for every state and fuel.
 pub open spec fn lockstep(p: Stm, q: Stm, mode: Mode) -> bool {
-    forall|env: Env, f: nat| #[trigger] exec(q, env, f, mode) == exec(p, env, f, mode)
+    forall|fs: Seq<Fun>, env: Env, f: nat| #[trigger] exec(q, env, f, mode, fs) == exec(p, env, f, mode, fs)
 }
 
 pub proof fn lemma_lockstep_equiv(p: Stm, q: Stm, mode: Mode)
@@ -188,16 +190,16 @@ pub proof fn lemma_lockstep_equiv(p: Stm, q: Stm, mode: Mode)
     ensures
         equiv(p, q, mode),
 {
-    assert forall|env: Env, f: nat| #[trigger]
-        exec(p, env, f, mode) != Outcome::Timeout implies exists|f2: nat|
-        #[trigger] exec(q, env, f2, mode) == exec(p, env, f, mode) by {
-        assert(exec(q, env, f, mode) == exec(p, env, f, mode));
+    assert forall|fs: Seq<Fun>, env: Env, f: nat| #[trigger]
+        exec(p, env, f, mode, fs) != Outcome::Timeout implies exists|f2: nat|
+        #[trigger] exec(q, env, f2, mode, fs) == exec(p, env, f, mode, fs) by {
+        assert(exec(q, env, f, mode, fs) == exec(p, env, f, mode, fs));
     }
     intro_matches(p, q, mode);
-    assert forall|env: Env, f: nat| #[trigger]
-        exec(q, env, f, mode) != Outcome::Timeout implies exists|f2: nat|
-        #[trigger] exec(p, env, f2, mode) == exec(q, env, f, mode) by {
-        assert(exec(q, env, f, mode) == exec(p, env, f, mode));
+    assert forall|fs: Seq<Fun>, env: Env, f: nat| #[trigger]
+        exec(q, env, f, mode, fs) != Outcome::Timeout implies exists|f2: nat|
+        #[trigger] exec(p, env, f2, mode, fs) == exec(q, env, f, mode, fs) by {
+        assert(exec(q, env, f, mode, fs) == exec(p, env, f, mode, fs));
     }
     intro_matches(q, p, mode);
 }
@@ -252,6 +254,29 @@ pub proof fn lemma_exp_equiv_bin(op: BinOp, a: Exp, a2: Exp, b: Exp, b2: Exp, mo
     }
 }
 
+/// `a2` evaluates exactly like `a`, faults included.
+pub open spec fn args_equiv(a: Args, a2: Args, mode: Mode) -> bool {
+    forall|env: Env| #[trigger] eval_args(a2, env, mode) == eval_args(a, env, mode)
+}
+
+pub proof fn lemma_args_equiv_cons(e: Exp, e2: Exp, r: Args, r2: Args, mode: Mode)
+    requires
+        exp_equiv(e, e2, mode),
+        args_equiv(r, r2, mode),
+    ensures
+        args_equiv(Args::Cons(e, Box::new(r)), Args::Cons(e2, Box::new(r2)), mode),
+{
+    assert forall|env: Env| #[trigger]
+        eval_args(Args::Cons(e2, Box::new(r2)), env, mode) == eval_args(
+            Args::Cons(e, Box::new(r)),
+            env,
+            mode,
+        ) by {
+        assert(eval(e2, env, mode) == eval(e, env, mode));
+        assert(eval_args(r2, env, mode) == eval_args(r, env, mode));
+    }
+}
+
 // ----- congruence of lock-step equivalence -------------------------------
 
 pub proof fn lemma_lockstep_refl(s: Stm, mode: Mode)
@@ -267,9 +292,9 @@ pub proof fn lemma_lockstep_trans(p: Stm, q: Stm, r: Stm, mode: Mode)
     ensures
         lockstep(p, r, mode),
 {
-    assert forall|env: Env, f: nat| #[trigger] exec(r, env, f, mode) == exec(p, env, f, mode) by {
-        assert(exec(q, env, f, mode) == exec(p, env, f, mode));
-        assert(exec(r, env, f, mode) == exec(q, env, f, mode));
+    assert forall|fs: Seq<Fun>, env: Env, f: nat| #[trigger] exec(r, env, f, mode, fs) == exec(p, env, f, mode, fs) by {
+        assert(exec(q, env, f, mode, fs) == exec(p, env, f, mode, fs));
+        assert(exec(r, env, f, mode, fs) == exec(q, env, f, mode, fs));
     }
 }
 
@@ -279,8 +304,8 @@ pub proof fn lemma_lockstep_move(t: Temp, e: Exp, e2: Exp, mode: Mode)
     ensures
         lockstep(Stm::Move(t, e), Stm::Move(t, e2), mode),
 {
-    assert forall|env: Env, f: nat| #[trigger]
-        exec(Stm::Move(t, e2), env, f, mode) == exec(Stm::Move(t, e), env, f, mode) by {
+    assert forall|fs: Seq<Fun>, env: Env, f: nat| #[trigger]
+        exec(Stm::Move(t, e2), env, f, mode, fs) == exec(Stm::Move(t, e), env, f, mode, fs) by {
         assert(eval(e2, env, mode) == eval(e, env, mode));
     }
 }
@@ -292,8 +317,8 @@ pub proof fn lemma_lockstep_store(a: Exp, a2: Exp, v: Exp, v2: Exp, mode: Mode)
     ensures
         lockstep(Stm::Store(a, v), Stm::Store(a2, v2), mode),
 {
-    assert forall|env: Env, f: nat| #[trigger]
-        exec(Stm::Store(a2, v2), env, f, mode) == exec(Stm::Store(a, v), env, f, mode) by {
+    assert forall|fs: Seq<Fun>, env: Env, f: nat| #[trigger]
+        exec(Stm::Store(a2, v2), env, f, mode, fs) == exec(Stm::Store(a, v), env, f, mode, fs) by {
         assert(eval(a2, env, mode) == eval(a, env, mode));
         assert(eval(v2, env, mode) == eval(v, env, mode));
     }
@@ -308,10 +333,10 @@ pub proof fn lemma_lockstep_seq(a: Stm, a2: Stm, b: Stm, b2: Stm, mode: Mode)
 {
     let p = Stm::Seq(Box::new(a), Box::new(b));
     let q = Stm::Seq(Box::new(a2), Box::new(b2));
-    assert forall|env: Env, f: nat| #[trigger] exec(q, env, f, mode) == exec(p, env, f, mode) by {
-        assert(exec(a2, env, f, mode) == exec(a, env, f, mode));
-        if let Outcome::Done(env1) = exec(a, env, f, mode) {
-            assert(exec(b2, env1, f, mode) == exec(b, env1, f, mode));
+    assert forall|fs: Seq<Fun>, env: Env, f: nat| #[trigger] exec(q, env, f, mode, fs) == exec(p, env, f, mode, fs) by {
+        assert(exec(a2, env, f, mode, fs) == exec(a, env, f, mode, fs));
+        if let Outcome::Done(env1) = exec(a, env, f, mode, fs) {
+            assert(exec(b2, env1, f, mode, fs) == exec(b, env1, f, mode, fs));
         }
     }
 }
@@ -330,32 +355,45 @@ pub proof fn lemma_lockstep_if(c: Exp, c2: Exp, a: Stm, a2: Stm, b: Stm, b2: Stm
 {
     let p = Stm::If(c, Box::new(a), Box::new(b));
     let q = Stm::If(c2, Box::new(a2), Box::new(b2));
-    assert forall|env: Env, f: nat| #[trigger] exec(q, env, f, mode) == exec(p, env, f, mode) by {
+    assert forall|fs: Seq<Fun>, env: Env, f: nat| #[trigger] exec(q, env, f, mode, fs) == exec(p, env, f, mode, fs) by {
         assert(eval(c2, env, mode) == eval(c, env, mode));
-        assert(exec(a2, env, f, mode) == exec(a, env, f, mode));
-        assert(exec(b2, env, f, mode) == exec(b, env, f, mode));
+        assert(exec(a2, env, f, mode, fs) == exec(a, env, f, mode, fs));
+        assert(exec(b2, env, f, mode, fs) == exec(b, env, f, mode, fs));
     }
 }
 
-proof fn lemma_lockstep_while_at(c: Exp, c2: Exp, b: Stm, b2: Stm, mode: Mode, env: Env, f: nat)
+pub proof fn lemma_lockstep_call(d: Option<Temp>, k: FunId, a: Args, a2: Args, mode: Mode)
+    requires
+        args_equiv(a, a2, mode),
+    ensures
+        lockstep(Stm::Call(d, k, a), Stm::Call(d, k, a2), mode),
+{
+    assert forall|fs: Seq<Fun>, env: Env, f: nat| #[trigger]
+        exec(Stm::Call(d, k, a2), env, f, mode, fs) == exec(Stm::Call(d, k, a), env, f, mode, fs) by {
+        assert(eval_args(a2, env, mode) == eval_args(a, env, mode));
+    }
+}
+
+proof fn lemma_lockstep_while_at(c: Exp, c2: Exp, b: Stm, b2: Stm, mode: Mode, env: Env, f: nat, fs: Seq<Fun>)
     requires
         exp_equiv(c, c2, mode),
         lockstep(b, b2, mode),
     ensures
-        exec(Stm::While(c2, Box::new(b2)), env, f, mode) == exec(
+        exec(Stm::While(c2, Box::new(b2)), env, f, mode, fs) == exec(
             Stm::While(c, Box::new(b)),
             env,
             f,
             mode,
+            fs,
         ),
     decreases f,
 {
     assert(eval(c2, env, mode) == eval(c, env, mode));
     if f > 0 {
         let f1 = (f - 1) as nat;
-        assert(exec(b2, env, f1, mode) == exec(b, env, f1, mode));
-        if let Outcome::Done(env1) = exec(b, env, f1, mode) {
-            lemma_lockstep_while_at(c, c2, b, b2, mode, env1, f1);
+        assert(exec(b2, env, f1, mode, fs) == exec(b, env, f1, mode, fs));
+        if let Outcome::Done(env1) = exec(b, env, f1, mode, fs) {
+            lemma_lockstep_while_at(c, c2, b, b2, mode, env1, f1, fs);
         }
     }
 }
@@ -369,8 +407,8 @@ pub proof fn lemma_lockstep_while(c: Exp, c2: Exp, b: Stm, b2: Stm, mode: Mode)
 {
     let p = Stm::While(c, Box::new(b));
     let q = Stm::While(c2, Box::new(b2));
-    assert forall|env: Env, f: nat| #[trigger] exec(q, env, f, mode) == exec(p, env, f, mode) by {
-        lemma_lockstep_while_at(c, c2, b, b2, mode, env, f);
+    assert forall|fs: Seq<Fun>, env: Env, f: nat| #[trigger] exec(q, env, f, mode, fs) == exec(p, env, f, mode, fs) by {
+        lemma_lockstep_while_at(c, c2, b, b2, mode, env, f, fs);
     }
 }
 

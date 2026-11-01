@@ -43,6 +43,15 @@ pub open spec fn exp_below(e: Exp, n: Reg) -> bool
     }
 }
 
+pub open spec fn args_below(a: Args, n: Reg) -> bool
+    decreases a,
+{
+    match a {
+        Args::Nil => true,
+        Args::Cons(e, r) => exp_below(e, n) && args_below(*r, n),
+    }
+}
+
 pub open spec fn stm_below(s: Stm, n: Reg) -> bool
     decreases s,
 {
@@ -54,6 +63,7 @@ pub open spec fn stm_below(s: Stm, n: Reg) -> bool
         Stm::If(c, a, b) => exp_below(c, n) && stm_below(*a, n) && stm_below(*b, n),
         Stm::While(c, b) => exp_below(c, n) && stm_below(*b, n),
         Stm::Break(_) => true,
+        Stm::Call(d, _, a) => (d matches Some(t) ==> t < n) && args_below(a, n),
     }
 }
 
@@ -79,6 +89,20 @@ proof fn lemma_exp_below_mono(e: Exp, n: Reg, m: Reg)
             lemma_exp_below_mono(*b, n, m);
         },
         _ => {},
+    }
+}
+
+proof fn lemma_args_below_mono(a: Args, n: Reg, m: Reg)
+    requires
+        args_below(a, n),
+        n <= m,
+    ensures
+        args_below(a, m),
+    decreases a,
+{
+    if let Args::Cons(e, r) = a {
+        lemma_exp_below_mono(e, n, m);
+        lemma_args_below_mono(*r, n, m);
     }
 }
 
@@ -109,6 +133,7 @@ proof fn lemma_stm_below_mono(s: Stm, n: Reg, m: Reg)
             lemma_exp_below_mono(c, n, m);
             lemma_stm_below_mono(*b, n, m);
         },
+        Stm::Call(_, _, a) => lemma_args_below_mono(a, n, m),
         _ => {},
     }
 }
@@ -916,9 +941,18 @@ pub open spec fn straight(s: Stm) -> bool
 /// - if `s` faults with `f`:  `{ st } is { fault f }`
 ///
 /// Straight-line code neither breaks nor times out.
-pub open spec fn stm_code_ok_at(s: Stm, is: Seq<Instr>, base: Reg, mode: Mode, env: Env, st: Env, f: nat) -> bool {
+pub open spec fn stm_code_ok_at(
+    s: Stm,
+    is: Seq<Instr>,
+    base: Reg,
+    mode: Mode,
+    env: Env,
+    st: Env,
+    f: nat,
+    fs: Seq<Fun>,
+) -> bool {
     let w = mode.width;
-    match exec(s, env, f, mode) {
+    match exec(s, env, f, mode, fs) {
         Outcome::Done(env2) => run(is, st, w) is Ok && agree(env2, run(is, st, w)->Ok_0, base, w),
         Outcome::Fault(e) => run(is, st, w) == LRes::Fault(e),
         Outcome::Break(_, _) => false,
@@ -927,8 +961,8 @@ pub open spec fn stm_code_ok_at(s: Stm, is: Seq<Instr>, base: Reg, mode: Mode, e
 }
 
 pub open spec fn stm_code_ok(s: Stm, is: Seq<Instr>, base: Reg, mode: Mode) -> bool {
-    forall|env: Env, st: Env, f: nat|
-        agree(env, st, base, mode.width) ==> #[trigger] stm_code_ok_at(s, is, base, mode, env, st, f)
+    forall|env: Env, st: Env, f: nat, fs: Seq<Fun>|
+        agree(env, st, base, mode.width) ==> #[trigger] stm_code_ok_at(s, is, base, mode, env, st, f, fs)
 }
 
 /// `t := e`: the code for `e`, then a copy into `t`.
@@ -943,7 +977,7 @@ proof fn lemma_move_code(t: Temp, e: Exp, ie: Seq<Instr>, o: Opd, base: Reg, n2:
     let w = mode.width;
     let c = seq![Instr::Mov(t, o)];
     let is = ie + c;
-    assert forall|env: Env, st: Env, f: nat| agree(env, st, base, w) implies #[trigger] stm_code_ok_at(
+    assert forall|env: Env, st: Env, f: nat, fs: Seq<Fun>| agree(env, st, base, w) implies #[trigger] stm_code_ok_at(
         Stm::Move(t, e),
         is,
         base,
@@ -951,6 +985,7 @@ proof fn lemma_move_code(t: Temp, e: Exp, ie: Seq<Instr>, o: Opd, base: Reg, n2:
         env,
         st,
         f,
+        fs,
     ) by {
         lemma_run_append(ie, c, st, w);
         lemma_eval_agree(e, env, st, base, mode);
@@ -990,7 +1025,7 @@ proof fn lemma_store_code(
     let w = mode.width;
     let c = seq![Instr::Store(oa, ov)];
     let is = ia + iv + c;
-    assert forall|env: Env, st: Env, f: nat| agree(env, st, base, w) implies #[trigger] stm_code_ok_at(
+    assert forall|env: Env, st: Env, f: nat, fs: Seq<Fun>| agree(env, st, base, w) implies #[trigger] stm_code_ok_at(
         Stm::Store(a, v),
         is,
         base,
@@ -998,6 +1033,7 @@ proof fn lemma_store_code(
         env,
         st,
         f,
+        fs,
     ) by {
         lemma_run_append(ia + iv, c, st, w);
         lemma_run_append(ia, iv, st, w);
@@ -1038,7 +1074,7 @@ proof fn lemma_seq_code(a: Stm, b: Stm, ia: Seq<Instr>, ib: Seq<Instr>, base: Re
     let w = mode.width;
     let s = Stm::Seq(Box::new(a), Box::new(b));
     let is = ia + ib;
-    assert forall|env: Env, st: Env, f: nat| agree(env, st, base, w) implies #[trigger] stm_code_ok_at(
+    assert forall|env: Env, st: Env, f: nat, fs: Seq<Fun>| agree(env, st, base, w) implies #[trigger] stm_code_ok_at(
         s,
         is,
         base,
@@ -1046,13 +1082,14 @@ proof fn lemma_seq_code(a: Stm, b: Stm, ia: Seq<Instr>, ib: Seq<Instr>, base: Re
         env,
         st,
         f,
+        fs,
     ) by {
         lemma_run_append(ia, ib, st, w);
-        assert(stm_code_ok_at(a, ia, base, mode, env, st, f));
-        if let Outcome::Done(env1) = exec(a, env, f, mode) {
+        assert(stm_code_ok_at(a, ia, base, mode, env, st, f, fs));
+        if let Outcome::Done(env1) = exec(a, env, f, mode, fs) {
             let s1 = run(ia, st, w)->Ok_0;
             // { agree(env1, ·, base) }
-            assert(stm_code_ok_at(b, ib, base, mode, env1, s1, f));
+            assert(stm_code_ok_at(b, ib, base, mode, env1, s1, f, fs));
         }
     }
 }
@@ -1217,21 +1254,21 @@ pub fn compile_block(s: &Stm, mode: Mode) -> (r: Option<Block>)
 /// never has undefined behaviour; it ends in a state that reads the same
 /// values as the IR's from every temporary and has the same memory, or
 /// faults with the same error.
-pub proof fn theorem_block_correct(s: Stm, b: Block, mode: Mode, env: Env, f: nat)
+pub proof fn theorem_block_correct(s: Stm, b: Block, mode: Mode, env: Env, f: nat, fs: Seq<Fun>)
     requires stm_code_ok(s, b.instrs@, b.base, mode),
     ensures
         run(b.instrs@, env, mode.width) != LRes::UB,
-        exec(s, env, f, mode) is Done ==> run(b.instrs@, env, mode.width) is Ok && agree(
-            exec(s, env, f, mode)->Done_0,
+        exec(s, env, f, mode, fs) is Done ==> run(b.instrs@, env, mode.width) is Ok && agree(
+            exec(s, env, f, mode, fs)->Done_0,
             run(b.instrs@, env, mode.width)->Ok_0,
             b.base,
             mode.width,
         ),
-        exec(s, env, f, mode) is Fault ==> run(b.instrs@, env, mode.width) == LRes::Fault(
-            exec(s, env, f, mode)->Fault_0,
+        exec(s, env, f, mode, fs) is Fault ==> run(b.instrs@, env, mode.width) == LRes::Fault(
+            exec(s, env, f, mode, fs)->Fault_0,
         ),
 {
-    assert(stm_code_ok_at(s, b.instrs@, b.base, mode, env, env, f));
+    assert(stm_code_ok_at(s, b.instrs@, b.base, mode, env, env, f, fs));
 }
 
 } // verus!

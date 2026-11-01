@@ -27,23 +27,25 @@ verus! {
 
 #[verifier::opaque]
 pub open spec fn sim_fwd(p: Stm, q: Stm, mode: Mode) -> bool {
-    forall|env: Env, f: nat|
-        #[trigger] exec(p, env, f, mode) != Outcome::Timeout ==> exec(q, env, f, mode) == exec(
+    forall|fs: Seq<Fun>, env: Env, f: nat|
+        #[trigger] exec(p, env, f, mode, fs) != Outcome::Timeout ==> exec(q, env, f, mode, fs) == exec(
             p,
             env,
             f,
             mode,
+            fs,
         )
 }
 
 #[verifier::opaque]
 pub open spec fn sim_bwd(p: Stm, q: Stm, mode: Mode) -> bool {
-    forall|env: Env, f: nat|
-        #[trigger] exec(q, env, f, mode) != Outcome::Timeout ==> exec(p, env, 2 * f, mode) == exec(
+    forall|fs: Seq<Fun>, env: Env, f: nat|
+        #[trigger] exec(q, env, f, mode, fs) != Outcome::Timeout ==> exec(p, env, 2 * f, mode, fs) == exec(
             q,
             env,
             f,
             mode,
+            fs,
         )
 }
 
@@ -53,34 +55,35 @@ pub open spec fn sim(p: Stm, q: Stm, mode: Mode) -> bool {
     sim_fwd(p, q, mode) && sim_bwd(p, q, mode)
 }
 
-proof fn use_fwd(p: Stm, q: Stm, mode: Mode, env: Env, f: nat)
+proof fn use_fwd(p: Stm, q: Stm, mode: Mode, env: Env, f: nat, fs: Seq<Fun>)
     requires
         sim_fwd(p, q, mode),
-        exec(p, env, f, mode) != Outcome::Timeout,
+        exec(p, env, f, mode, fs) != Outcome::Timeout,
     ensures
-        exec(q, env, f, mode) == exec(p, env, f, mode),
+        exec(q, env, f, mode, fs) == exec(p, env, f, mode, fs),
 {
     reveal(sim_fwd);
 }
 
-proof fn use_bwd(p: Stm, q: Stm, mode: Mode, env: Env, f: nat)
+proof fn use_bwd(p: Stm, q: Stm, mode: Mode, env: Env, f: nat, fs: Seq<Fun>)
     requires
         sim_bwd(p, q, mode),
-        exec(q, env, f, mode) != Outcome::Timeout,
+        exec(q, env, f, mode, fs) != Outcome::Timeout,
     ensures
-        exec(p, env, 2 * f, mode) == exec(q, env, f, mode),
+        exec(p, env, 2 * f, mode, fs) == exec(q, env, f, mode, fs),
 {
     reveal(sim_bwd);
 }
 
 proof fn intro_fwd(p: Stm, q: Stm, mode: Mode)
     requires
-        forall|env: Env, f: nat|
-            #[trigger] exec(p, env, f, mode) != Outcome::Timeout ==> exec(q, env, f, mode) == exec(
+        forall|fs: Seq<Fun>, env: Env, f: nat|
+            #[trigger] exec(p, env, f, mode, fs) != Outcome::Timeout ==> exec(q, env, f, mode, fs) == exec(
                 p,
                 env,
                 f,
                 mode,
+                fs,
             ),
     ensures
         sim_fwd(p, q, mode),
@@ -90,9 +93,9 @@ proof fn intro_fwd(p: Stm, q: Stm, mode: Mode)
 
 proof fn intro_bwd(p: Stm, q: Stm, mode: Mode)
     requires
-        forall|env: Env, f: nat|
-            #[trigger] exec(q, env, f, mode) != Outcome::Timeout ==> exec(p, env, 2 * f, mode)
-                == exec(q, env, f, mode),
+        forall|fs: Seq<Fun>, env: Env, f: nat|
+            #[trigger] exec(q, env, f, mode, fs) != Outcome::Timeout ==> exec(p, env, 2 * f, mode, fs)
+                == exec(q, env, f, mode, fs),
     ensures
         sim_bwd(p, q, mode),
 {
@@ -105,16 +108,16 @@ pub proof fn lemma_sim_equiv(p: Stm, q: Stm, mode: Mode)
     ensures
         equiv(p, q, mode),
 {
-    assert forall|env: Env, f: nat| #[trigger]
-        exec(p, env, f, mode) != Outcome::Timeout implies exists|f2: nat|
-        #[trigger] exec(q, env, f2, mode) == exec(p, env, f, mode) by {
-        use_fwd(p, q, mode, env, f);
+    assert forall|fs: Seq<Fun>, env: Env, f: nat| #[trigger]
+        exec(p, env, f, mode, fs) != Outcome::Timeout implies exists|f2: nat|
+        #[trigger] exec(q, env, f2, mode, fs) == exec(p, env, f, mode, fs) by {
+        use_fwd(p, q, mode, env, f, fs);
     }
     intro_matches(p, q, mode);
-    assert forall|env: Env, f: nat| #[trigger]
-        exec(q, env, f, mode) != Outcome::Timeout implies exists|f2: nat|
-        #[trigger] exec(p, env, f2, mode) == exec(q, env, f, mode) by {
-        use_bwd(p, q, mode, env, f);
+    assert forall|fs: Seq<Fun>, env: Env, f: nat| #[trigger]
+        exec(q, env, f, mode, fs) != Outcome::Timeout implies exists|f2: nat|
+        #[trigger] exec(p, env, f2, mode, fs) == exec(q, env, f, mode, fs) by {
+        use_bwd(p, q, mode, env, f, fs);
     }
     intro_matches(q, p, mode);
 }
@@ -124,14 +127,15 @@ proof fn lemma_sim_refl(s: Stm, mode: Mode)
         sim(s, s, mode),
 {
     intro_fwd(s, s, mode);
-    assert forall|env: Env, f: nat| #[trigger]
-        exec(s, env, f, mode) != Outcome::Timeout implies exec(s, env, 2 * f, mode) == exec(
+    assert forall|fs: Seq<Fun>, env: Env, f: nat| #[trigger]
+        exec(s, env, f, mode, fs) != Outcome::Timeout implies exec(s, env, 2 * f, mode, fs) == exec(
             s,
             env,
             f,
             mode,
+            fs,
         ) by {
-        lemma_exec_mono(s, env, f, 2 * f, mode);
+        lemma_exec_mono(s, env, f, 2 * f, mode, fs);
     }
     intro_bwd(s, s, mode);
 }
@@ -145,29 +149,31 @@ proof fn lemma_sim_seq(a: Stm, a2: Stm, b: Stm, b2: Stm, mode: Mode)
 {
     let p = Stm::Seq(Box::new(a), Box::new(b));
     let q = Stm::Seq(Box::new(a2), Box::new(b2));
-    assert forall|env: Env, f: nat| #[trigger]
-        exec(p, env, f, mode) != Outcome::Timeout implies exec(q, env, f, mode) == exec(
+    assert forall|fs: Seq<Fun>, env: Env, f: nat| #[trigger]
+        exec(p, env, f, mode, fs) != Outcome::Timeout implies exec(q, env, f, mode, fs) == exec(
             p,
             env,
             f,
             mode,
+            fs,
         ) by {
-        use_fwd(a, a2, mode, env, f);
-        if let Outcome::Done(env1) = exec(a, env, f, mode) {
-            use_fwd(b, b2, mode, env1, f);
+        use_fwd(a, a2, mode, env, f, fs);
+        if let Outcome::Done(env1) = exec(a, env, f, mode, fs) {
+            use_fwd(b, b2, mode, env1, f, fs);
         }
     }
     intro_fwd(p, q, mode);
-    assert forall|env: Env, f: nat| #[trigger]
-        exec(q, env, f, mode) != Outcome::Timeout implies exec(p, env, 2 * f, mode) == exec(
+    assert forall|fs: Seq<Fun>, env: Env, f: nat| #[trigger]
+        exec(q, env, f, mode, fs) != Outcome::Timeout implies exec(p, env, 2 * f, mode, fs) == exec(
             q,
             env,
             f,
             mode,
+            fs,
         ) by {
-        use_bwd(a, a2, mode, env, f);
-        if let Outcome::Done(env1) = exec(a2, env, f, mode) {
-            use_bwd(b, b2, mode, env1, f);
+        use_bwd(a, a2, mode, env, f, fs);
+        if let Outcome::Done(env1) = exec(a2, env, f, mode, fs) {
+            use_bwd(b, b2, mode, env1, f, fs);
         }
     }
     intro_bwd(p, q, mode);
@@ -182,74 +188,78 @@ proof fn lemma_sim_if(c: Exp, a: Stm, a2: Stm, b: Stm, b2: Stm, mode: Mode)
 {
     let p = Stm::If(c, Box::new(a), Box::new(b));
     let q = Stm::If(c, Box::new(a2), Box::new(b2));
-    assert forall|env: Env, f: nat| #[trigger]
-        exec(p, env, f, mode) != Outcome::Timeout implies exec(q, env, f, mode) == exec(
+    assert forall|fs: Seq<Fun>, env: Env, f: nat| #[trigger]
+        exec(p, env, f, mode, fs) != Outcome::Timeout implies exec(q, env, f, mode, fs) == exec(
             p,
             env,
             f,
             mode,
+            fs,
         ) by {
         if let Ev::Val(v) = eval(c, env, mode) {
             if v != 0 {
-                use_fwd(a, a2, mode, env, f);
+                use_fwd(a, a2, mode, env, f, fs);
             } else {
-                use_fwd(b, b2, mode, env, f);
+                use_fwd(b, b2, mode, env, f, fs);
             }
         }
     }
     intro_fwd(p, q, mode);
-    assert forall|env: Env, f: nat| #[trigger]
-        exec(q, env, f, mode) != Outcome::Timeout implies exec(p, env, 2 * f, mode) == exec(
+    assert forall|fs: Seq<Fun>, env: Env, f: nat| #[trigger]
+        exec(q, env, f, mode, fs) != Outcome::Timeout implies exec(p, env, 2 * f, mode, fs) == exec(
             q,
             env,
             f,
             mode,
+            fs,
         ) by {
         if let Ev::Val(v) = eval(c, env, mode) {
             if v != 0 {
-                use_bwd(a, a2, mode, env, f);
+                use_bwd(a, a2, mode, env, f, fs);
             } else {
-                use_bwd(b, b2, mode, env, f);
+                use_bwd(b, b2, mode, env, f, fs);
             }
         }
     }
     intro_bwd(p, q, mode);
 }
 
-proof fn lemma_sim_while_fwd(c: Exp, b: Stm, b2: Stm, mode: Mode, env: Env, f: nat)
+proof fn lemma_sim_while_fwd(c: Exp, b: Stm, b2: Stm, mode: Mode, env: Env, f: nat, fs: Seq<Fun>)
     requires
         sim_fwd(b, b2, mode),
-        exec(Stm::While(c, Box::new(b)), env, f, mode) != Outcome::Timeout,
+        exec(Stm::While(c, Box::new(b)), env, f, mode, fs) != Outcome::Timeout,
     ensures
-        exec(Stm::While(c, Box::new(b2)), env, f, mode) == exec(
+        exec(Stm::While(c, Box::new(b2)), env, f, mode, fs) == exec(
             Stm::While(c, Box::new(b)),
             env,
             f,
             mode,
+            fs,
         ),
     decreases f,
 {
     if let Ev::Val(v) = eval(c, env, mode) {
         if v != 0 && f > 0 {
             let f1 = (f - 1) as nat;
-            use_fwd(b, b2, mode, env, f1);
-            if let Outcome::Done(env1) = exec(b, env, f1, mode) {
-                lemma_sim_while_fwd(c, b, b2, mode, env1, f1);
+            use_fwd(b, b2, mode, env, f1, fs);
+            if let Outcome::Done(env1) = exec(b, env, f1, mode, fs) {
+                lemma_sim_while_fwd(c, b, b2, mode, env1, f1, fs);
             }
         }
     }
 }
 
-proof fn lemma_sim_while_bwd(c: Exp, b: Stm, b2: Stm, mode: Mode, env: Env, f: nat)
+proof fn lemma_sim_while_bwd(c: Exp, b: Stm, b2: Stm, mode: Mode, env: Env, f: nat, fs: Seq<Fun>)
     requires
         sim_bwd(b, b2, mode),
-        exec(Stm::While(c, Box::new(b2)), env, f, mode) != Outcome::Timeout,
+        exec(Stm::While(c, Box::new(b2)), env, f, mode, fs) != Outcome::Timeout,
     ensures
-        exec(Stm::While(c, Box::new(b)), env, 2 * f, mode) == exec(
+        exec(Stm::While(c, Box::new(b)), env, 2 * f, mode, fs) == exec(
             Stm::While(c, Box::new(b2)),
             env,
             f,
             mode,
+            fs,
         ),
     decreases f,
 {
@@ -257,11 +267,11 @@ proof fn lemma_sim_while_bwd(c: Exp, b: Stm, b2: Stm, mode: Mode, env: Env, f: n
     if let Ev::Val(v) = eval(c, env, mode) {
         if v != 0 && f > 0 {
             let f1 = (f - 1) as nat;
-            use_bwd(b, b2, mode, env, f1);
-            lemma_exec_mono(b, env, 2 * f1, (2 * f - 1) as nat, mode);
-            if let Outcome::Done(env1) = exec(b2, env, f1, mode) {
-                lemma_sim_while_bwd(c, b, b2, mode, env1, f1);
-                lemma_exec_mono(w, env1, 2 * f1, (2 * f - 1) as nat, mode);
+            use_bwd(b, b2, mode, env, f1, fs);
+            lemma_exec_mono(b, env, 2 * f1, (2 * f - 1) as nat, mode, fs);
+            if let Outcome::Done(env1) = exec(b2, env, f1, mode, fs) {
+                lemma_sim_while_bwd(c, b, b2, mode, env1, f1, fs);
+                lemma_exec_mono(w, env1, 2 * f1, (2 * f - 1) as nat, mode, fs);
             }
         }
     }
@@ -275,24 +285,26 @@ proof fn lemma_sim_while(c: Exp, b: Stm, b2: Stm, mode: Mode)
 {
     let p = Stm::While(c, Box::new(b));
     let q = Stm::While(c, Box::new(b2));
-    assert forall|env: Env, f: nat| #[trigger]
-        exec(p, env, f, mode) != Outcome::Timeout implies exec(q, env, f, mode) == exec(
+    assert forall|fs: Seq<Fun>, env: Env, f: nat| #[trigger]
+        exec(p, env, f, mode, fs) != Outcome::Timeout implies exec(q, env, f, mode, fs) == exec(
             p,
             env,
             f,
             mode,
+            fs,
         ) by {
-        lemma_sim_while_fwd(c, b, b2, mode, env, f);
+        lemma_sim_while_fwd(c, b, b2, mode, env, f, fs);
     }
     intro_fwd(p, q, mode);
-    assert forall|env: Env, f: nat| #[trigger]
-        exec(q, env, f, mode) != Outcome::Timeout implies exec(p, env, 2 * f, mode) == exec(
+    assert forall|fs: Seq<Fun>, env: Env, f: nat| #[trigger]
+        exec(q, env, f, mode, fs) != Outcome::Timeout implies exec(p, env, 2 * f, mode, fs) == exec(
             q,
             env,
             f,
             mode,
+            fs,
         ) by {
-        lemma_sim_while_bwd(c, b, b2, mode, env, f);
+        lemma_sim_while_bwd(c, b, b2, mode, env, f, fs);
     }
     intro_bwd(p, q, mode);
 }
@@ -306,9 +318,9 @@ pub open spec fn unrolled(c: Exp, b: Stm) -> Stm {
 }
 
 /// Continue with `s` after an outcome.
-pub open spec fn then(o: Outcome, s: Stm, fuel: nat, mode: Mode) -> Outcome {
+pub open spec fn then(o: Outcome, s: Stm, fuel: nat, mode: Mode, fs: Seq<Fun>) -> Outcome {
     match o {
-        Outcome::Done(env1) => exec(s, env1, fuel, mode),
+        Outcome::Done(env1) => exec(s, env1, fuel, mode, fs),
         o => o,
     }
 }
@@ -316,9 +328,9 @@ pub open spec fn then(o: Outcome, s: Stm, fuel: nat, mode: Mode) -> Outcome {
 /// Continue the loop `w` after an outcome of its body: the next iteration
 /// after `Done`, the end of the loop after `Break(0, ·)`, and one loop fewer
 /// to leave after any other `Break`.
-pub open spec fn then_loop(o: Outcome, w: Stm, fuel: nat, mode: Mode) -> Outcome {
+pub open spec fn then_loop(o: Outcome, w: Stm, fuel: nat, mode: Mode, fs: Seq<Fun>) -> Outcome {
     match o {
-        Outcome::Done(env1) => exec(w, env1, fuel, mode),
+        Outcome::Done(env1) => exec(w, env1, fuel, mode, fs),
         Outcome::Break(n, env1) => if n == 0 {
             Outcome::Done(env1)
         } else {
@@ -328,50 +340,51 @@ pub open spec fn then_loop(o: Outcome, w: Stm, fuel: nat, mode: Mode) -> Outcome
     }
 }
 
-proof fn lemma_exec_seq(a: Stm, b: Stm, env: Env, f: nat, mode: Mode)
+proof fn lemma_exec_seq(a: Stm, b: Stm, env: Env, f: nat, mode: Mode, fs: Seq<Fun>)
     ensures
-        exec(Stm::Seq(Box::new(a), Box::new(b)), env, f, mode) == then(
-            exec(a, env, f, mode),
+        exec(Stm::Seq(Box::new(a), Box::new(b)), env, f, mode, fs) == then(
+            exec(a, env, f, mode, fs),
             b,
             f,
             mode,
+            fs,
         ),
 {
 }
 
-proof fn lemma_exec_while_step(c: Exp, b: Stm, env: Env, f: nat, mode: Mode)
+proof fn lemma_exec_while_step(c: Exp, b: Stm, env: Env, f: nat, mode: Mode, fs: Seq<Fun>)
     requires
         eval(c, env, mode) matches Ev::Val(v) && v != 0,
         f > 0,
     ensures
-        exec(Stm::While(c, Box::new(b)), env, f, mode) == then_loop(
-            exec(b, env, (f - 1) as nat, mode),
+        exec(Stm::While(c, Box::new(b)), env, f, mode, fs) == then_loop(
+            exec(b, env, (f - 1) as nat, mode, fs),
             Stm::While(c, Box::new(b)),
             (f - 1) as nat,
             mode,
+            fs,
         ),
 {
 }
 
-proof fn lemma_exec_if(c: Exp, a: Stm, b: Stm, env: Env, f: nat, mode: Mode)
+proof fn lemma_exec_if(c: Exp, a: Stm, b: Stm, env: Env, f: nat, mode: Mode, fs: Seq<Fun>)
     ensures
-        exec(Stm::If(c, Box::new(a), Box::new(b)), env, f, mode) == match eval(c, env, mode) {
+        exec(Stm::If(c, Box::new(a), Box::new(b)), env, f, mode, fs) == match eval(c, env, mode) {
             Ev::Val(v) => if v != 0 {
-                exec(a, env, f, mode)
+                exec(a, env, f, mode, fs)
             } else {
-                exec(b, env, f, mode)
+                exec(b, env, f, mode, fs)
             },
             Ev::Err(e) => Outcome::Fault(e),
         },
 {
 }
 
-proof fn lemma_unroll_fwd(c: Exp, b: Stm, mode: Mode, env: Env, f: nat)
+proof fn lemma_unroll_fwd(c: Exp, b: Stm, mode: Mode, env: Env, f: nat, fs: Seq<Fun>)
     requires
-        loop_free(b),
-        exec(Stm::While(c, Box::new(b)), env, f, mode) != Outcome::Timeout,
+        exec(Stm::While(c, Box::new(b)), env, f, mode, fs) != Outcome::Timeout,
     ensures
-        exec(unrolled(c, b), env, f, mode) == exec(Stm::While(c, Box::new(b)), env, f, mode),
+        exec(unrolled(c, b), env, f, mode, fs) == exec(Stm::While(c, Box::new(b)), env, f, mode, fs),
     decreases f,
 {
     let w = Stm::While(c, Box::new(b));
@@ -382,31 +395,29 @@ proof fn lemma_unroll_fwd(c: Exp, b: Stm, mode: Mode, env: Env, f: nat)
     if let Ev::Val(v) = eval(c, env, mode) {
         if v != 0 && f > 0 {
             let f1 = (f - 1) as nat;
-            lemma_exec_while_step(c, b, env, f, mode);
-            lemma_exec_while_step(c, body2, env, f, mode);
-            lemma_exec_seq(b, ifc, env, f1, mode);
-            lemma_loop_free_no_timeout(b, env, f1, mode);
+            lemma_exec_while_step(c, b, env, f, mode, fs);
+            lemma_exec_while_step(c, body2, env, f, mode, fs);
+            lemma_exec_seq(b, ifc, env, f1, mode, fs);
             // If a copy of `b` breaks, `w` handles the `Break` by
             // `then_loop`, and so does `w2`, since `Seq` and `If` pass it on.
-            if let Outcome::Done(env1) = exec(b, env, f1, mode) {
-                assert(exec(w, env, f, mode) == exec(w, env1, f1, mode));
-                assert(exec(w2, env, f, mode) == then_loop(exec(ifc, env1, f1, mode), w2, f1, mode));
-                lemma_exec_if(c, b, Stm::Nop, env1, f1, mode);
+            if let Outcome::Done(env1) = exec(b, env, f1, mode, fs) {
+                assert(exec(w, env, f, mode, fs) == exec(w, env1, f1, mode, fs));
+                assert(exec(w2, env, f, mode, fs) == then_loop(exec(ifc, env1, f1, mode, fs), w2, f1, mode, fs));
+                lemma_exec_if(c, b, Stm::Nop, env1, f1, mode, fs);
                 if let Ev::Val(v1) = eval(c, env1, mode) {
                     if v1 != 0 {
                         assert(f1 > 0);
                         let f2 = (f1 - 1) as nat;
-                        lemma_exec_while_step(c, b, env1, f1, mode);
-                        lemma_loop_free_no_timeout(b, env1, f2, mode);
-                        lemma_exec_mono(b, env1, f2, f1, mode);
-                        if let Outcome::Done(env2) = exec(b, env1, f1, mode) {
-                            assert(exec(w, env, f, mode) == exec(w, env2, f2, mode));
-                            assert(exec(w2, env, f, mode) == exec(w2, env2, f1, mode));
-                            lemma_exec_mono(w, env2, f2, f1, mode);
-                            lemma_unroll_fwd(c, b, mode, env2, f1);
+                        lemma_exec_while_step(c, b, env1, f1, mode, fs);
+                        lemma_exec_mono(b, env1, f2, f1, mode, fs);
+                        if let Outcome::Done(env2) = exec(b, env1, f1, mode, fs) {
+                            assert(exec(w, env, f, mode, fs) == exec(w, env2, f2, mode, fs));
+                            assert(exec(w2, env, f, mode, fs) == exec(w2, env2, f1, mode, fs));
+                            lemma_exec_mono(w, env2, f2, f1, mode, fs);
+                            lemma_unroll_fwd(c, b, mode, env2, f1, fs);
                         }
                     } else {
-                        assert(exec(w2, env1, f1, mode) == Outcome::Done(env1));
+                        assert(exec(w2, env1, f1, mode, fs) == Outcome::Done(env1));
                     }
                 }
             }
@@ -414,12 +425,11 @@ proof fn lemma_unroll_fwd(c: Exp, b: Stm, mode: Mode, env: Env, f: nat)
     }
 }
 
-proof fn lemma_unroll_bwd(c: Exp, b: Stm, mode: Mode, env: Env, f: nat)
+proof fn lemma_unroll_bwd(c: Exp, b: Stm, mode: Mode, env: Env, f: nat, fs: Seq<Fun>)
     requires
-        loop_free(b),
-        exec(unrolled(c, b), env, f, mode) != Outcome::Timeout,
+        exec(unrolled(c, b), env, f, mode, fs) != Outcome::Timeout,
     ensures
-        exec(Stm::While(c, Box::new(b)), env, 2 * f, mode) == exec(unrolled(c, b), env, f, mode),
+        exec(Stm::While(c, Box::new(b)), env, 2 * f, mode, fs) == exec(unrolled(c, b), env, f, mode, fs),
     decreases f,
 {
     let w = Stm::While(c, Box::new(b));
@@ -431,29 +441,27 @@ proof fn lemma_unroll_bwd(c: Exp, b: Stm, mode: Mode, env: Env, f: nat)
         if v != 0 && f > 0 {
             let f1 = (f - 1) as nat;
             let g = (2 * f - 1) as nat;
-            lemma_exec_while_step(c, b, env, 2 * f, mode);
-            lemma_exec_while_step(c, body2, env, f, mode);
-            lemma_exec_seq(b, ifc, env, f1, mode);
-            lemma_loop_free_no_timeout(b, env, f1, mode);
-            lemma_exec_mono(b, env, f1, g, mode);
+            lemma_exec_while_step(c, b, env, 2 * f, mode, fs);
+            lemma_exec_while_step(c, body2, env, f, mode, fs);
+            lemma_exec_seq(b, ifc, env, f1, mode, fs);
+            lemma_exec_mono(b, env, f1, g, mode, fs);
             // a `break` in either copy: as in `lemma_unroll_fwd`
-            if let Outcome::Done(env1) = exec(b, env, f1, mode) {
-                assert(exec(w, env, 2 * f, mode) == exec(w, env1, g, mode));
-                assert(exec(w2, env, f, mode) == then_loop(exec(ifc, env1, f1, mode), w2, f1, mode));
-                lemma_exec_if(c, b, Stm::Nop, env1, f1, mode);
+            if let Outcome::Done(env1) = exec(b, env, f1, mode, fs) {
+                assert(exec(w, env, 2 * f, mode, fs) == exec(w, env1, g, mode, fs));
+                assert(exec(w2, env, f, mode, fs) == then_loop(exec(ifc, env1, f1, mode, fs), w2, f1, mode, fs));
+                lemma_exec_if(c, b, Stm::Nop, env1, f1, mode, fs);
                 if let Ev::Val(v1) = eval(c, env1, mode) {
                     if v1 != 0 {
-                        lemma_exec_while_step(c, b, env1, g, mode);
+                        lemma_exec_while_step(c, b, env1, g, mode, fs);
                         assert((g - 1) as nat == 2 * f1);
-                        lemma_loop_free_no_timeout(b, env1, f1, mode);
-                        lemma_exec_mono(b, env1, f1, 2 * f1, mode);
-                        if let Outcome::Done(env2) = exec(b, env1, f1, mode) {
-                            assert(exec(w, env, 2 * f, mode) == exec(w, env2, 2 * f1, mode));
-                            assert(exec(w2, env, f, mode) == exec(w2, env2, f1, mode));
-                            lemma_unroll_bwd(c, b, mode, env2, f1);
+                        lemma_exec_mono(b, env1, f1, 2 * f1, mode, fs);
+                        if let Outcome::Done(env2) = exec(b, env1, f1, mode, fs) {
+                            assert(exec(w, env, 2 * f, mode, fs) == exec(w, env2, 2 * f1, mode, fs));
+                            assert(exec(w2, env, f, mode, fs) == exec(w2, env2, f1, mode, fs));
+                            lemma_unroll_bwd(c, b, mode, env2, f1, fs);
                         }
                     } else {
-                        assert(exec(w2, env1, f1, mode) == Outcome::Done(env1));
+                        assert(exec(w2, env1, f1, mode, fs) == Outcome::Done(env1));
                     }
                 }
             }
@@ -462,31 +470,31 @@ proof fn lemma_unroll_bwd(c: Exp, b: Stm, mode: Mode, env: Env, f: nat)
 }
 
 proof fn lemma_unroll(c: Exp, b: Stm, mode: Mode)
-    requires
-        loop_free(b),
     ensures
         sim(Stm::While(c, Box::new(b)), unrolled(c, b), mode),
 {
     let p = Stm::While(c, Box::new(b));
     let q = unrolled(c, b);
-    assert forall|env: Env, f: nat| #[trigger]
-        exec(p, env, f, mode) != Outcome::Timeout implies exec(q, env, f, mode) == exec(
+    assert forall|fs: Seq<Fun>, env: Env, f: nat| #[trigger]
+        exec(p, env, f, mode, fs) != Outcome::Timeout implies exec(q, env, f, mode, fs) == exec(
             p,
             env,
             f,
             mode,
+            fs,
         ) by {
-        lemma_unroll_fwd(c, b, mode, env, f);
+        lemma_unroll_fwd(c, b, mode, env, f, fs);
     }
     intro_fwd(p, q, mode);
-    assert forall|env: Env, f: nat| #[trigger]
-        exec(q, env, f, mode) != Outcome::Timeout implies exec(p, env, 2 * f, mode) == exec(
+    assert forall|fs: Seq<Fun>, env: Env, f: nat| #[trigger]
+        exec(q, env, f, mode, fs) != Outcome::Timeout implies exec(p, env, 2 * f, mode, fs) == exec(
             q,
             env,
             f,
             mode,
+            fs,
         ) by {
-        lemma_unroll_bwd(c, b, mode, env, f);
+        lemma_unroll_bwd(c, b, mode, env, f, fs);
     }
     intro_bwd(p, q, mode);
 }

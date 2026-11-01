@@ -445,6 +445,26 @@ pub fn simplify_exp(e: Exp, mode: Mode) -> (r: Exp)
     }
 }
 
+pub fn simplify_args(a: Args, mode: Mode) -> (r: Args)
+    ensures
+        args_equiv(a, r, mode),
+        size_args(r) <= size_args(a),
+    decreases a,
+{
+    match a {
+        Args::Nil => Args::Nil,
+        Args::Cons(e, rest) => {
+            let ghost (e0, r0) = (e, *rest);
+            let e2 = simplify_exp(e, mode);
+            let r2 = simplify_args(*rest, mode);
+            proof {
+                lemma_args_equiv_cons(e0, e2, r0, r2, mode);
+            }
+            Args::Cons(e2, Box::new(r2))
+        },
+    }
+}
+
 pub fn simplify_stm(s: Stm, mode: Mode) -> (r: Stm)
     ensures
         lockstep(s, r, mode),
@@ -454,6 +474,14 @@ pub fn simplify_stm(s: Stm, mode: Mode) -> (r: Stm)
     match s {
         Stm::Nop => Stm::Nop,
         Stm::Break(n) => Stm::Break(n),
+        Stm::Call(d, k, a) => {
+            let ghost a0 = a;
+            let a2 = simplify_args(a, mode);
+            proof {
+                lemma_lockstep_call(d, k, a0, a2, mode);
+            }
+            Stm::Call(d, k, a2)
+        },
         Stm::Move(t, e) => {
             let ghost e0 = e;
             let e2 = simplify_exp(e, mode);

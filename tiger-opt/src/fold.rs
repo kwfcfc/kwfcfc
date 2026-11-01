@@ -14,9 +14,9 @@ proof fn lemma_seq_nop_left(b: Stm, mode: Mode)
         lockstep(Stm::Seq(Box::new(Stm::Nop), Box::new(b)), b, mode),
 {
     let p = Stm::Seq(Box::new(Stm::Nop), Box::new(b));
-    assert forall|env: Env, f: nat| #[trigger]
-        exec(b, env, f, mode) == exec(p, env, f, mode) by {
-        assert(exec(Stm::Nop, env, f, mode) == Outcome::Done(env));
+    assert forall|fs: Seq<Fun>, env: Env, f: nat| #[trigger]
+        exec(b, env, f, mode, fs) == exec(p, env, f, mode, fs) by {
+        assert(exec(Stm::Nop, env, f, mode, fs) == Outcome::Done(env));
     }
 }
 
@@ -25,10 +25,10 @@ proof fn lemma_seq_nop_right(a: Stm, mode: Mode)
         lockstep(Stm::Seq(Box::new(a), Box::new(Stm::Nop)), a, mode),
 {
     let p = Stm::Seq(Box::new(a), Box::new(Stm::Nop));
-    assert forall|env: Env, f: nat| #[trigger]
-        exec(a, env, f, mode) == exec(p, env, f, mode) by {
-        if let Outcome::Done(env1) = exec(a, env, f, mode) {
-            assert(exec(Stm::Nop, env1, f, mode) == Outcome::Done(env1));
+    assert forall|fs: Seq<Fun>, env: Env, f: nat| #[trigger]
+        exec(a, env, f, mode, fs) == exec(p, env, f, mode, fs) by {
+        if let Outcome::Done(env1) = exec(a, env, f, mode, fs) {
+            assert(exec(Stm::Nop, env1, f, mode, fs) == Outcome::Done(env1));
         }
     }
 }
