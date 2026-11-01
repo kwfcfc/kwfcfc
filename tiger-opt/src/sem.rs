@@ -188,10 +188,14 @@ pub open spec fn eval(e: Exp, env: Env, mode: Mode) -> Ev
     }
 }
 
+/// Opaque, so that proofs about long instruction sequences do not reason
+/// about nested map updates; `lemma_set_temp` gives its meaning.
+#[verifier::opaque]
 pub open spec fn set_temp(env: Env, t: Temp, v: int) -> Env {
     Env { temps: env.temps.insert(t, v as i64), mem: env.mem }
 }
 
+#[verifier::opaque]
 pub open spec fn set_mem(env: Env, addr: int, v: int) -> Env {
     Env { temps: env.temps, mem: env.mem.insert(addr as i64, v as i64) }
 }
@@ -238,6 +242,27 @@ pub open spec fn exec(s: Stm, env: Env, fuel: nat, mode: Mode) -> Outcome
             Ev::Err(f) => Outcome::Fault(f),
         },
     }
+}
+
+/// Reading after a write: the written temporary reads `v` truncated to `W`
+/// bits, the others read as before, and memory is unchanged.
+pub proof fn lemma_set_temp(env: Env, t: Temp, v: int, w: Width)
+    requires
+        i64::MIN <= v <= i64::MAX,
+    ensures
+        read_temp(set_temp(env, t, v), t, w) == wrap(v, w),
+        forall|r: Temp| r != t ==> #[trigger] read_temp(set_temp(env, t, v), r, w) == read_temp(env, r, w),
+        set_temp(env, t, v).mem == env.mem,
+{
+    reveal(set_temp);
+}
+
+/// A memory write changes no temporary.
+pub proof fn lemma_set_mem(env: Env, addr: int, v: int, w: Width)
+    ensures
+        forall|r: Temp| #[trigger] read_temp(set_mem(env, addr, v), r, w) == read_temp(env, r, w),
+{
+    reveal(set_mem);
 }
 
 // ----- expressions that cannot fault ---------------------------------------
@@ -311,6 +336,18 @@ pub proof fn lemma_wrap_id(v: int, w: Width)
         wrap(v, w) == v,
 {
     vstd::arithmetic::div_mod::lemma_small_mod((v - min_int(w)) as nat, modulus(w) as nat);
+}
+
+/// With wrapping overflow, `finish` is `wrap`.
+pub proof fn lemma_finish_wrap(v: int, mode: Mode)
+    requires
+        mode.overflow == Overflow::Wrap,
+    ensures
+        finish(v, mode) == Ev::Val(wrap(v, mode.width)),
+{
+    if in_range(v, mode.width) {
+        lemma_wrap_id(v, mode.width);
+    }
 }
 
 pub proof fn lemma_eval_in_range(e: Exp, env: Env, mode: Mode)

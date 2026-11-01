@@ -185,4 +185,34 @@ pub proof fn lemma_run_one(i: Instr, st: Env, w: Width)
     assert(seq![i].drop_first() =~= Seq::<Instr>::empty());
 }
 
+/// The instructions of `is` from position `k` on.
+pub open spec fn from(is: Seq<Instr>, k: int) -> Seq<Instr> {
+    is.subrange(k, is.len() as int)
+}
+
+/// Running `is` from position `k` is running instruction `k`, then the
+/// rest.
+pub proof fn lemma_run_from(is: Seq<Instr>, k: int, st: Env, w: Width)
+    requires
+        0 <= k < is.len(),
+    ensures
+        run(from(is, k), st, w) == match step(is[k], st, w) {
+            LRes::Ok(st1) => run(from(is, k + 1), st1, w),
+            r => r,
+        },
+{
+    assert(from(is, k)[0] == is[k]);
+    assert(from(is, k).drop_first() =~= from(is, k + 1));
+}
+
+/// All of `is` is `is` from position `0`, and nothing is left at the end.
+pub proof fn lemma_from_ends(is: Seq<Instr>, st: Env, w: Width)
+    ensures
+        from(is, 0) == is,
+        run(from(is, is.len() as int), st, w) == LRes::Ok(st),
+{
+    assert(from(is, 0) =~= is);
+    assert(from(is, is.len() as int) =~= Seq::<Instr>::empty());
+}
+
 } // verus!

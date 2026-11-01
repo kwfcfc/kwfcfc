@@ -146,6 +146,14 @@ then replaces a divisor of `-1` by `1` with `select` before the `sdiv`,
 and selects `0 - x` for `x / -1`. That negation wraps or traps like any
 other overflow, so `sdiv` never meets its undefined cases.
 
+The proofs are Hoare-style. The correctness of a piece of code is a
+triple (`computes` for expressions, `stm_code_ok` for statements). Three
+rules cover single instructions: `rule_write` (`{ } i { d = v }`, with
+every other register and memory unchanged), `rule_write2` (two results)
+and `rule_guard`. Each operator's proof is a proof outline: one rule
+application per instruction, followed by a comment giving the assertion
+that holds after it.
+
 `theorem_block_correct` proves that the block, started from the IR's
 state:
 

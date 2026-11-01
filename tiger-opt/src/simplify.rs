@@ -45,17 +45,6 @@ proof fn lemma_small_consts(w: Width)
     lemma_wrap_id(1, w);
 }
 
-proof fn lemma_finish_wrap(v: int, mode: Mode)
-    requires
-        mode.overflow == Overflow::Wrap,
-    ensures
-        finish(v, mode) == Ev::Val(wrap(v, mode.width)),
-{
-    if in_range(v, mode.width) {
-        lemma_wrap_id(v, mode.width);
-    }
-}
-
 /// `wrap(wrap(u) + v) == wrap(u + v)`: wrapping addition reassociates.
 proof fn lemma_wrap_add(u: int, v: int, w: Width)
     ensures
