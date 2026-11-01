@@ -440,6 +440,60 @@ pub proof fn lemma_loop_free_no_timeout(s: Stm, env: Env, fuel: nat, mode: Mode)
     }
 }
 
+/// The state a run ends in, when it finishes normally or by a `break`.
+pub open spec fn end_env(o: Outcome) -> Option<Env> {
+    match o {
+        Outcome::Done(env) => Some(env),
+        Outcome::Break(_, env) => Some(env),
+        _ => None,
+    }
+}
+
+/// A statement that does not assign `t` leaves it as it was.
+pub proof fn lemma_no_write(s: Stm, t: Temp, env: Env, fuel: nat, mode: Mode)
+    requires
+        !writes(s, t),
+    ensures
+        end_env(exec(s, env, fuel, mode)) matches Some(env2) ==> read_temp(env2, t, mode.width)
+            == read_temp(env, t, mode.width),
+    decreases fuel, s,
+{
+    let w = mode.width;
+    match s {
+        Stm::Move(d, e) => {
+            lemma_eval_in_range(e, env, mode);
+            if let Ev::Val(v) = eval(e, env, mode) {
+                lemma_set_temp(env, d, v, w);
+            }
+        },
+        Stm::Store(a, v) => {
+            if let (Ev::Val(x), Ev::Val(y)) = (eval(a, env, mode), eval(v, env, mode)) {
+                lemma_set_mem(env, x, y, w);
+            }
+        },
+        Stm::Seq(a, b) => {
+            lemma_no_write(*a, t, env, fuel, mode);
+            if let Outcome::Done(env1) = exec(*a, env, fuel, mode) {
+                lemma_no_write(*b, t, env1, fuel, mode);
+            }
+        },
+        Stm::If(_, a, b) => {
+            lemma_no_write(*a, t, env, fuel, mode);
+            lemma_no_write(*b, t, env, fuel, mode);
+        },
+        Stm::While(c, b) => {
+            if fuel > 0 {
+                let f1 = (fuel - 1) as nat;
+                lemma_no_write(*b, t, env, f1, mode);
+                if let Outcome::Done(env1) = exec(*b, env, f1, mode) {
+                    lemma_no_write(s, t, env1, f1, mode);
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
 /// More fuel does not change a finished execution.
 pub proof fn lemma_exec_mono(s: Stm, env: Env, f1: nat, f2: nat, mode: Mode)
     requires

@@ -5,6 +5,9 @@
 //! - [`ir`]: the IR and its size measure
 //! - [`sem`]: the reference semantics (specification)
 //! - [`refine`]: the correctness criterion and its soundness theorem
+//! - [`tiger`]: the interface from the Tiger AST: what lowering builds for
+//!   each construct, and the constructs built from IR nodes (`>`, `>=`,
+//!   `while` with statements in its condition, `for`) with their meaning
 //! - [`simplify`], [`fold`], [`unroll`]: the optimisation passes
 //! - [`pipeline`]: running passes in sequence, with per-step guarantees
 //! - [`lir`]: a model of the LLVM IR subset that code generation emits
@@ -19,4 +22,5 @@ pub mod pipeline;
 pub mod refine;
 pub mod sem;
 pub mod simplify;
+pub mod tiger;
 pub mod unroll;

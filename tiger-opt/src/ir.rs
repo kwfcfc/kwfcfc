@@ -104,6 +104,19 @@ pub open spec fn loop_free(s: Stm) -> bool {
     loops(s) == 0
 }
 
+/// `s` contains an assignment to temporary `t`.
+pub open spec fn writes(s: Stm, t: Temp) -> bool
+    decreases s,
+{
+    match s {
+        Stm::Move(d, _) => d == t,
+        Stm::Seq(a, b) => writes(*a, t) || writes(*b, t),
+        Stm::If(_, a, b) => writes(*a, t) || writes(*b, t),
+        Stm::While(_, b) => writes(*b, t),
+        _ => false,
+    }
+}
+
 pub open spec fn mk_bin(op: BinOp, a: Exp, b: Exp) -> Exp {
     Exp::BinOp(op, Box::new(a), Box::new(b))
 }
@@ -170,6 +183,20 @@ pub fn copy_stm(s: &Stm) -> (r: Stm)
         Stm::If(c, a, b) => Stm::If(copy_exp(c), Box::new(copy_stm(a)), Box::new(copy_stm(b))),
         Stm::While(c, b) => Stm::While(copy_exp(c), Box::new(copy_stm(b))),
         Stm::Break(n) => Stm::Break(*n),
+    }
+}
+
+pub fn writes_temp(s: &Stm, t: Temp) -> (r: bool)
+    ensures
+        r == writes(*s, t),
+    decreases *s,
+{
+    match s {
+        Stm::Move(d, _) => *d == t,
+        Stm::Seq(a, b) => writes_temp(a, t) || writes_temp(b, t),
+        Stm::If(_, a, b) => writes_temp(a, t) || writes_temp(b, t),
+        Stm::While(_, b) => writes_temp(b, t),
+        _ => false,
     }
 }
 

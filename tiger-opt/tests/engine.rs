@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use tiger_opt::ir::{BinOp, Exp, Stm, copy_exp};
 use tiger_opt::pipeline::{Pass, optimize, run_pipeline};
 use tiger_opt::sem::{Fault, Mode, Overflow, Width};
+use tiger_opt::tiger::{mk_for, mk_ge, mk_gt, mk_while_pre};
 
 // ----- reference interpreter (mirrors src/sem.rs) --------------------------
 
@@ -315,6 +316,112 @@ fn break_leaves_the_given_number_of_loops() {
     assert_eq!(exec(&lone, Env::default(), 1, WRAP64), Outcome::Break(0, Env::default()));
 }
 
+// ----- from the Tiger AST (`src/tiger.rs`) ----------------------------------
+
+#[test]
+fn comparisons_keep_the_operand_order() {
+    let vals = [i64::MIN, -1, 0, 1, i64::MAX];
+    let env = Env::default();
+    for mode in MODES {
+        for x in vals {
+            for y in vals {
+                let (xv, yv) = (eval(&c(x), &env, mode).unwrap(), eval(&c(y), &env, mode).unwrap());
+                let gt = eval(&mk_gt(c(x), c(y)), &env, mode);
+                let ge = eval(&mk_ge(c(x), c(y)), &env, mode);
+                assert_eq!(gt.map_err(fault_name), Ok((xv > yv) as i128));
+                assert_eq!(ge.map_err(fault_name), Ok((xv >= yv) as i128));
+            }
+        }
+    }
+    // the left operand's fault comes first; swapping would report the right one's
+    use BinOp::*;
+    let div0 = || bin(Div, c(1), c(0));
+    let ovf = || bin(Mul, c(i64::MIN), c(2));
+    assert_eq!(eval(&mk_gt(div0(), ovf()), &env, TRAP64).map_err(fault_name), Err("div0"));
+    assert_eq!(eval(&bin(Lt, ovf(), div0()), &env, TRAP64).map_err(fault_name), Err("overflow"));
+}
+
+/// `n := 0; for i := lo to hi do (n := n + 1; last := i)`, with `i` in 0,
+/// the bound in 1, `n` in 2 and `last` in 3.
+fn counting_for(lo: Exp, hi: Exp) -> Stm {
+    use BinOp::*;
+    let body = seq(mv(2, bin(Add, t(2), c(1))), mv(3, t(0)));
+    seq(mv(2, c(0)), mk_for(0, 1, lo, hi, body))
+}
+
+#[test]
+fn for_loops_run_from_lo_to_hi() {
+    use BinOp::*;
+    for mode in MODES {
+        let (min, max) = match mode.width {
+            Width::W32 => (i32::MIN as i64, i32::MAX as i64),
+            Width::W64 => (i64::MIN, i64::MAX),
+        };
+        for (lo, hi) in [(1, 5), (3, 3), (-2, 1), (max - 2, max), (min, min + 2)] {
+            let out = exec(&counting_for(c(lo), c(hi)), Env::default(), 64, mode);
+            let Outcome::Done(env) = out else { panic!("{mode:?} {lo}..{hi}: {out:?}") };
+            assert_eq!(env.temps[&2], hi - lo + 1, "{mode:?} {lo}..{hi}");
+            assert_eq!(env.temps[&3], hi, "{mode:?} {lo}..{hi}");
+        }
+        // an empty range runs no iteration
+        let out = exec(&counting_for(c(5), c(1)), Env::default(), 64, mode);
+        let Outcome::Done(env) = out else { panic!("{out:?}") };
+        assert_eq!(env.temps[&2], 0);
+        // `while i <= hi do (body; i := i + 1)` would be wrong at `hi = MAX`:
+        // it overflows under `Trap`, and wraps around forever under `Wrap`
+        let step = seq(mv(2, bin(Add, t(2), c(1))), mv(0, bin(Add, t(0), c(1))));
+        let naive = seq(mv(0, c(max - 1)), while_(bin(Le, t(0), c(max)), step));
+        let expect = match mode.overflow {
+            Overflow::Trap => Outcome::Fault("overflow"),
+            Overflow::Wrap => Outcome::Timeout,
+        };
+        assert_eq!(exec(&naive, Env::default(), 64, mode), expect);
+    }
+    // the bounds are evaluated once, left to right: `hi` reads `mem[0]`,
+    // which the body changes
+    let body = Stm::Store(c(0), bin(Add, Exp::Mem(Box::new(c(0))), c(1)));
+    let prog = mk_for(0, 1, c(1), Exp::Mem(Box::new(c(0))), body);
+    let env = Env { mem: HashMap::from([(0, 3)]), ..Env::default() };
+    let out = exec(&prog, env, 64, WRAP64);
+    let Outcome::Done(end) = out else { panic!("{out:?}") };
+    assert_eq!(end.mem[&0], 6);
+    let div0 = || bin(Div, c(1), c(0));
+    let ovf = || bin(Mul, c(i64::MIN), c(2));
+    let prog = mk_for(0, 1, div0(), ovf(), Stm::Nop);
+    assert_eq!(exec(&prog, Env::default(), 64, TRAP64), Outcome::Fault("div0"));
+    // `Break(0)` in the body ends the `for`
+    let body = seq(if_(bin(Eq, t(0), c(4)), Stm::Break(0), Stm::Nop), mv(2, bin(Add, t(2), c(1))));
+    let out = exec(&mk_for(0, 1, c(1), c(10), body), Env::default(), 64, WRAP64);
+    let Outcome::Done(env) = out else { panic!("{out:?}") };
+    assert_eq!(env.temps[&2], 3);
+}
+
+#[test]
+fn a_break_in_a_while_condition_leaves_the_enclosing_loop() {
+    use BinOp::*;
+    // i := 0; while i < 10 do (i := i + 1;
+    //   while (if i == 3 then break; 0) do ())
+    // The `break` belongs to the outer loop, so lowering makes it `Break(1)`.
+    let prog = |n: u32| {
+        let pre = if_(bin(Eq, t(0), c(3)), Stm::Break(n), Stm::Nop);
+        let inner = mk_while_pre(pre, c(0), Stm::Nop);
+        seq(mv(0, c(0)), while_(bin(Lt, t(0), c(10)), seq(mv(0, bin(Add, t(0), c(1))), inner)))
+    };
+    let ends_with = |n: u32, i: i64| {
+        let end = Env { temps: HashMap::from([(0, i)]), ..Env::default() };
+        assert_eq!(exec(&prog(n), Env::default(), 64, WRAP64), Outcome::Done(end));
+    };
+    ends_with(1, 3);
+    // as `Break(0)` it would only end the inner loop
+    ends_with(0, 10);
+    // without statements in the condition, `While` runs the same way
+    let body = || mv(1, bin(Sub, t(1), c(1)));
+    let env = Env { temps: HashMap::from([(1, 4)]), ..Env::default() };
+    let plain = exec(&while_(bin(Lt, c(0), t(1)), body()), env.clone(), 64, WRAP64);
+    let pre = exec(&mk_while_pre(Stm::Nop, bin(Lt, c(0), t(1)), body()), env, 64, WRAP64);
+    assert_eq!(plain, pre);
+}
+
 #[test]
 fn pipeline_trace() {
     use BinOp::*;
@@ -379,7 +486,7 @@ fn gen_exp(r: &mut Rng, depth: u32) -> Exp {
 }
 
 fn gen_stm(r: &mut Rng, depth: u32) -> Stm {
-    match if depth == 0 { r.below(2) } else { r.below(7) } {
+    match if depth == 0 { r.below(2) } else { r.below(9) } {
         0 => mv(r.below(3) as u32, gen_exp(r, 2)),
         1 => Stm::Store(gen_exp(r, 1), gen_exp(r, 2)),
         2 => seq(gen_stm(r, depth - 1), gen_stm(r, depth - 1)),
@@ -387,6 +494,23 @@ fn gen_stm(r: &mut Rng, depth: u32) -> Stm {
         4 => Stm::Nop,
         // a conditional `break`; outside a loop it ends the program
         5 => if_(gen_exp(r, 1), Stm::Break([0, 0, 1][r.below(3) as usize]), Stm::Nop),
+        // a `for` on temporaries of its own; the bounds are small, or may fault
+        6 => {
+            let i = 5 + 2 * depth;
+            let bound = |r: &mut Rng| match r.below(4) {
+                0 => gen_exp(r, 1),
+                _ => c(r.below(4) as i64 - 1),
+            };
+            let (lo, hi) = (bound(r), bound(r));
+            mk_for(i, i + 1, lo, hi, gen_stm(r, depth - 1))
+        }
+        // a `while` whose condition needs statements: they count down `k`
+        7 => {
+            let k = 3 + r.below(2) as u32;
+            let pre = seq(mv(k, bin(BinOp::Sub, t(k), c(1))), gen_stm(r, depth - 1));
+            let body = gen_stm(r, depth - 1);
+            seq(mv(k, c(r.below(5) as i64)), mk_while_pre(pre, bin(BinOp::Lt, c(-1), t(k)), body))
+        }
         // a loop on a dedicated counter, so most runs terminate
         _ => {
             let k = 3 + r.below(2) as u32;

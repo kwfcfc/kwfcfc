@@ -36,6 +36,10 @@ expressions are pure apart from faults:
   inside the `while`'s own IR loop, so lowering makes it `Break(1)`. The
   type checker rejects a `break` outside a loop.
 
+Tiger's `>`, `>=` and `for`, and a `while` whose condition needs
+statements, have no node of their own; see
+[From the Tiger AST](#from-the-tiger-ast).
+
 ## The specification
 
 `src/sem.rs` defines what a program means. **The IR has no undefined
@@ -65,6 +69,37 @@ faults, is matched by a run of the other that finishes the same way.
 states, fault with the same errors, and diverge together.** `equiv` is reflexive,
 symmetric and transitive. Comparing `Break` outcomes is what makes `equiv`
 hold for loop bodies, not only for whole programs.
+
+## From the Tiger AST
+
+`src/tiger.rs` is the interface between the Tiger AST and the IR. It
+lists what lowering builds for each construct of the integer fragment,
+and how many loops a `break` leaves. Most constructs map to an IR node
+of their own. The others are built there from IR nodes, with `mk_*`
+functions for lowering, and a lemma states what each one means:
+
+- `a > b` and `a >= b` are `(a <= b) == 0` and `(a < b) == 0`. `lemma_gt`
+  and `lemma_ge` show that they evaluate `a`, then `b`, and then compare.
+  Swapping the operands, as in `b < a`, would change which fault comes
+  first, for example in `(1 / 0) > (MIN * 2)` under `Trap`.
+- A `while` whose condition needs statements `pre` before a pure
+  expression `c` is `while 1 do (pre; if c then body else Break(0))`.
+  `lemma_while_pre` shows that it runs exactly like `tiger_while`, which
+  runs Tiger's loop directly. A `break` in `pre` belongs to the enclosing
+  loop, so lowering emits it there as `Break(1)`. When the condition needs
+  no statements, lowering keeps `While(c, body)`, and `lemma_while_no_pre`
+  proves it equivalent.
+- `for i := lo to hi do body` is `i := lo; h := hi; if i <= h then
+  while 1 do (body; if i == h then Break(0) else i := i + 1)` with a fresh
+  `h`. `lemma_for` shows that it runs exactly like `tiger_for`, which
+  evaluates the bounds once, left to right, and runs the body for `i` =
+  `lo`, ..., `hi`. The loop compares before it increments, so with
+  `hi = MAX` it neither overflows under `Trap` nor wraps around forever
+  under `Wrap`. The lemma requires that `body` assigns neither `i` nor `h`
+  (`writes`). The type checker forbids assigning the loop variable.
+
+`tiger_while` and `tiger_for` use one unit of fuel per iteration, as
+`While` does, so both lemmas are equalities.
 
 ## Passes and what is proved
 
@@ -184,7 +219,11 @@ on random programs under all four modes, and checks equivalence in both
 directions and the size bound. These tests check the specification itself,
 not the proofs: they would catch a spec that says something different from
 what was meant. For example, the random test fails if the `total` check
-on `x * 0` or the `Wrap` check on reassociation is removed.
+on `x * 0` or the `Wrap` check on reassociation is removed. Other tests
+run the Tiger constructs: `>` with faulting operands, a `break` in a
+`while` condition, and `for` up to `MAX`. The naive
+`while i <= hi do (body; i := i + 1)` fails that last test: it overflows
+under `Trap` and never ends under `Wrap`.
 
 `tests/codegen.rs` runs generated blocks on a separate interpreter
 written from the LLVM Language Reference. That interpreter reports
