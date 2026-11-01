@@ -12,6 +12,8 @@
 //! - [`pipeline`]: running passes in sequence, with per-step guarantees
 //! - [`prog`]: whole programs (functions and a main statement), and
 //!   optimising all of them
+//! - [`wf`]: what the type checker guarantees, stated on the IR, with a
+//!   checker for lowered programs
 //! - [`lir`]: a model of the LLVM IR subset that code generation emits
 //! - [`codegen`]: translation from the IR to that model
 //!
@@ -27,3 +29,4 @@ pub mod sem;
 pub mod simplify;
 pub mod tiger;
 pub mod unroll;
+pub mod wf;

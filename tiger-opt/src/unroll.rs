@@ -21,6 +21,8 @@ use crate::ir::*;
 #[allow(unused_imports)] // used only in specifications and proofs
 use crate::refine::*;
 use crate::sem::*;
+#[allow(unused_imports)] // used only in specifications and proofs
+use crate::wf::*;
 use vstd::prelude::*;
 
 verus! {
@@ -525,10 +527,34 @@ proof fn lemma_unrolled_size(c: Exp, b: Stm, max_body: nat)
     assert((max_body + 1) * 1 == max_body + 1);
 }
 
+/// The unrolled loop keeps what the loop guarantees: its `break`s need as
+/// many loops, and it makes the same calls.
+proof fn lemma_unrolled_keeps_wf(c: Exp, b: Stm)
+    ensures
+        keeps_wf(Stm::While(c, Box::new(b)), unrolled(c, b)),
+{
+    let ifc = Stm::If(c, Box::new(b), Box::new(Stm::Nop));
+    let body2 = Stm::Seq(Box::new(b), Box::new(ifc));
+    assert(unrolled(c, b) == Stm::While(c, Box::new(body2)));
+    assert(break_depth(Stm::Nop) == 0);
+    assert(break_depth(ifc) == break_depth(b));
+    assert(break_depth(body2) == break_depth(b));
+    assert forall|fs: Seq<Fun>| calls_ok(Stm::While(c, Box::new(b)), fs) implies #[trigger] calls_ok(
+        unrolled(c, b),
+        fs,
+    ) by {
+        assert(calls_ok(b, fs));
+        assert(calls_ok(Stm::Nop, fs));
+        assert(calls_ok(ifc, fs));
+        assert(calls_ok(body2, fs));
+    }
+}
+
 pub fn unroll_stm(s: Stm, max_body: u64, mode: Ghost<Mode>) -> (r: Stm)
     ensures
         sim(s, r, mode@),
         unroll_size_ok(s, r, max_body as nat),
+        keeps_wf(s, r),
     decreases s,
 {
     let ghost k = max_body as nat + 1;
@@ -539,6 +565,7 @@ pub fn unroll_stm(s: Stm, max_body: u64, mode: Ghost<Mode>) -> (r: Stm)
             let b2 = unroll_stm(*b, max_body, mode);
             proof {
                 lemma_sim_seq(a0, a2, b0, b2, mode@);
+                lemma_keeps_seq(a0, a2, b0, b2);
                 assert(k * loops(a0) + k * loops(b0) == k * (loops(a0) + loops(b0)))
                     by (nonlinear_arith);
                 assert(unroll_size_ok(Stm::Seq(Box::new(a0), Box::new(b0)), Stm::Seq(Box::new(a2), Box::new(b2)), max_body as nat));
@@ -551,6 +578,7 @@ pub fn unroll_stm(s: Stm, max_body: u64, mode: Ghost<Mode>) -> (r: Stm)
             let b2 = unroll_stm(*b, max_body, mode);
             proof {
                 lemma_sim_if(c, a0, a2, b0, b2, mode@);
+                lemma_keeps_if(c, c, a0, a2, b0, b2);
                 assert(k * loops(a0) + k * loops(b0) == k * (loops(a0) + loops(b0)))
                     by (nonlinear_arith);
                 assert(unroll_size_ok(Stm::If(c, Box::new(a0), Box::new(b0)), Stm::If(c, Box::new(a2), Box::new(b2)), max_body as nat));
@@ -564,6 +592,7 @@ pub fn unroll_stm(s: Stm, max_body: u64, mode: Ghost<Mode>) -> (r: Stm)
                 proof {
                     lemma_unroll(c, *b, mode@);
                     lemma_unrolled_size(c, *b, max_body as nat);
+                    lemma_unrolled_keeps_wf(c, *b);
                 }
                 let c2 = copy_exp(&c);
                 let b2 = copy_stm(&b);
@@ -576,6 +605,7 @@ pub fn unroll_stm(s: Stm, max_body: u64, mode: Ghost<Mode>) -> (r: Stm)
                 let b2 = unroll_stm(*b, max_body, mode);
                 proof {
                     lemma_sim_while(c, b0, b2, mode@);
+                    lemma_keeps_while(c, c, b0, b2);
                     assert(k * (1 + loops(b0)) == k + k * loops(b0)) by (nonlinear_arith);
                     assert(k * loops(b0) >= 0) by (nonlinear_arith);
                     assert(unroll_size_ok(Stm::While(c, Box::new(b0)), Stm::While(c, Box::new(b2)), max_body as nat));

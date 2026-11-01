@@ -11,6 +11,7 @@ use tiger_opt::pipeline::{Pass, optimize, run_pipeline};
 use tiger_opt::prog::optimize_prog;
 use tiger_opt::sem::{Fault, Mode, Overflow, Width};
 use tiger_opt::tiger::{mk_for, mk_ge, mk_gt, mk_while_pre};
+use tiger_opt::wf::check_prog;
 
 // ----- reference interpreter (mirrors src/sem.rs) --------------------------
 
@@ -556,6 +557,26 @@ fn optimize_prog_optimises_every_function() {
 }
 
 #[test]
+fn check_prog_follows_the_type_checker() {
+    let ok = |funs: Vec<Fun>, main: Stm| check_prog(&Prog { funs, main });
+    let f = || Fun { params: vec![0, 1], body: Stm::Nop, result: t(0) };
+    assert!(ok(vec![f()], call(Some(0), 0, vec![c(1), c(2)])));
+    // a missing function, or the wrong number of arguments
+    assert!(!ok(vec![f()], call(None, 1, vec![])));
+    assert!(!ok(vec![f()], call(None, 0, vec![c(1)])));
+    // a `break` must be inside a loop of its own function ...
+    assert!(ok(vec![], while_(c(1), Stm::Break(0))));
+    assert!(!ok(vec![], Stm::Break(0)));
+    assert!(!ok(vec![], while_(c(1), Stm::Break(1))));
+    let g = || Fun { params: vec![], body: Stm::Break(0), result: c(0) };
+    assert!(!ok(vec![g()], Stm::Nop));
+    // ... and a loop around the call does not count
+    assert!(!ok(vec![g()], while_(c(1), call(None, 0, vec![]))));
+    // `Break(1)` in a `while` condition belongs to the enclosing loop
+    assert!(ok(vec![], while_(c(1), mk_while_pre(Stm::Break(1), c(1), Stm::Nop))));
+}
+
+#[test]
 fn pipeline_trace() {
     use BinOp::*;
     let prog = seq(
@@ -709,7 +730,7 @@ fn random_programs_with_functions_are_equivalent() {
     ];
     let fuel = 64;
     let mut r = Rng(0x5eed_1234_abcd_0002);
-    let (mut finished, mut changed) = (0, 0);
+    let (mut finished, mut changed, mut wf) = (0, 0, 0);
     let calls_before = CALLS.with(|c| c.get());
     for _ in 0..1500 {
         let mode = MODES[r.below(4) as usize];
@@ -722,6 +743,11 @@ fn random_programs_with_functions_are_equivalent() {
         }
         if format!("{opt:?}") != shown {
             changed += 1;
+        }
+        // optimising keeps a program well-formed
+        if check_prog(&prog) {
+            wf += 1;
+            assert!(check_prog(&opt), "{shown}\n=> {opt:?}");
         }
         for _ in 0..4 {
             let env = gen_env(&mut r);
@@ -742,6 +768,7 @@ fn random_programs_with_functions_are_equivalent() {
     assert!(finished > 2000, "only {finished} finished runs");
     assert!(changed > 500, "only {changed} programs changed");
     assert!(calls > 3000, "only {calls} calls");
+    assert!(wf > 100, "only {wf} well-formed programs");
 }
 
 #[test]

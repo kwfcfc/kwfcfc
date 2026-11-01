@@ -14,6 +14,8 @@ use crate::ir::*;
 use crate::refine::*;
 use crate::sem::*;
 #[allow(unused_imports)] // used only in specifications and proofs
+use crate::wf::*;
+#[allow(unused_imports)] // used only in specifications and proofs
 use vstd::arithmetic::div_mod::*;
 use vstd::prelude::*;
 
@@ -449,6 +451,7 @@ pub fn simplify_args(a: Args, mode: Mode) -> (r: Args)
     ensures
         args_equiv(a, r, mode),
         size_args(r) <= size_args(a),
+        args_len(r) == args_len(a),
     decreases a,
 {
     match a {
@@ -469,6 +472,7 @@ pub fn simplify_stm(s: Stm, mode: Mode) -> (r: Stm)
     ensures
         lockstep(s, r, mode),
         size(r) <= size(s),
+        keeps_wf(s, r),
     decreases s,
 {
     match s {
@@ -479,6 +483,7 @@ pub fn simplify_stm(s: Stm, mode: Mode) -> (r: Stm)
             let a2 = simplify_args(a, mode);
             proof {
                 lemma_lockstep_call(d, k, a0, a2, mode);
+                lemma_keeps_call(d, k, a0, a2);
             }
             Stm::Call(d, k, a2)
         },
@@ -505,6 +510,7 @@ pub fn simplify_stm(s: Stm, mode: Mode) -> (r: Stm)
             let b2 = simplify_stm(*b, mode);
             proof {
                 lemma_lockstep_seq(a0, a2, b0, b2, mode);
+                lemma_keeps_seq(a0, a2, b0, b2);
             }
             Stm::Seq(Box::new(a2), Box::new(b2))
         },
@@ -515,6 +521,7 @@ pub fn simplify_stm(s: Stm, mode: Mode) -> (r: Stm)
             let b2 = simplify_stm(*b, mode);
             proof {
                 lemma_lockstep_if(c0, c2, a0, a2, b0, b2, mode);
+                lemma_keeps_if(c0, c2, a0, a2, b0, b2);
             }
             Stm::If(c2, Box::new(a2), Box::new(b2))
         },
@@ -524,6 +531,7 @@ pub fn simplify_stm(s: Stm, mode: Mode) -> (r: Stm)
             let b2 = simplify_stm(*b, mode);
             proof {
                 lemma_lockstep_while(c0, c2, b0, b2, mode);
+                lemma_keeps_while(c0, c2, b0, b2);
             }
             Stm::While(c2, Box::new(b2))
         },

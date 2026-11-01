@@ -48,6 +48,10 @@
 //! `break` there to the enclosing loop, but the statements run inside the
 //! `while`'s own loop.
 //!
+//! The program that lowering produces passes `wf::check_prog`, as the type
+//! checker guarantees: every call names a function with one argument per
+//! parameter, and every `Break(n)` is inside `n + 1` loops of its function.
+//!
 //! A call's arguments may need statements of their own.  Lowering then
 //! saves each earlier argument in a temporary before the statements of a
 //! later one, which may change the earlier one's temporaries or fault.

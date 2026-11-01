@@ -5,6 +5,8 @@ use crate::ir::*;
 #[allow(unused_imports)] // used only in specifications and proofs
 use crate::refine::*;
 use crate::sem::*;
+#[allow(unused_imports)] // used only in specifications and proofs
+use crate::wf::*;
 use vstd::prelude::*;
 
 verus! {
@@ -63,6 +65,7 @@ pub fn fold_stm(s: Stm, mode: Mode) -> (r: Stm)
     ensures
         lockstep(s, r, mode),
         size(r) <= size(s),
+        keeps_wf(s, r),
     decreases s,
 {
     match s {
@@ -73,17 +76,21 @@ pub fn fold_stm(s: Stm, mode: Mode) -> (r: Stm)
             let ghost mid = Stm::Seq(Box::new(a2), Box::new(b2));
             proof {
                 lemma_lockstep_seq(a0, a2, b0, b2, mode);
+                lemma_keeps_seq(a0, a2, b0, b2);
+                lemma_keeps_seq_part(a2, b2);
             }
             if matches!(a2, Stm::Nop) {
                 proof {
                     lemma_seq_nop_left(b2, mode);
                     lemma_lockstep_trans(Stm::Seq(Box::new(a0), Box::new(b0)), mid, b2, mode);
+                    lemma_keeps_trans(Stm::Seq(Box::new(a0), Box::new(b0)), mid, b2);
                 }
                 b2
             } else if matches!(b2, Stm::Nop) {
                 proof {
                     lemma_seq_nop_right(a2, mode);
                     lemma_lockstep_trans(Stm::Seq(Box::new(a0), Box::new(b0)), mid, a2, mode);
+                    lemma_keeps_trans(Stm::Seq(Box::new(a0), Box::new(b0)), mid, a2);
                 }
                 a2
             } else {
@@ -97,6 +104,7 @@ pub fn fold_stm(s: Stm, mode: Mode) -> (r: Stm)
             proof {
                 lemma_exp_equiv_refl(c0, mode);
                 lemma_lockstep_if(c0, c0, a0, a2, b0, b2, mode);
+                lemma_keeps_if(c0, c0, a0, a2, b0, b2);
             }
             let foldable = match &c {
                 Exp::Const(v) => fits(*v, mode.width),
@@ -115,6 +123,12 @@ pub fn fold_stm(s: Stm, mode: Mode) -> (r: Stm)
                         r,
                         mode,
                     );
+                    lemma_keeps_if_branch(c0, a2, b2);
+                    lemma_keeps_trans(
+                        Stm::If(c0, Box::new(a0), Box::new(b0)),
+                        Stm::If(c0, Box::new(a2), Box::new(b2)),
+                        r,
+                    );
                 }
                 r
             } else {
@@ -125,6 +139,7 @@ pub fn fold_stm(s: Stm, mode: Mode) -> (r: Stm)
             if matches!(c, Exp::Const(0)) {
                 proof {
                     lemma_while_false(*b, mode);
+                    lemma_keeps_nop(Stm::While(c, b));
                 }
                 Stm::Nop
             } else {
@@ -133,6 +148,7 @@ pub fn fold_stm(s: Stm, mode: Mode) -> (r: Stm)
                 proof {
                     lemma_exp_equiv_refl(c, mode);
                     lemma_lockstep_while(c, c, b0, b2, mode);
+                    lemma_keeps_while(c, c, b0, b2);
                 }
                 Stm::While(c, Box::new(b2))
             }

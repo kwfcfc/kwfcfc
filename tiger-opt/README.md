@@ -76,6 +76,17 @@ result in its destination and keeps the callee's memory; its other
 temporaries are unchanged. Since every call uses fuel, recursion can
 diverge without a loop.
 
+The type checker rejects a call of an undeclared function, a call with
+the wrong number of arguments, and a `break` outside a loop of its own
+function. `exec` is total, so it still gives such programs a meaning: a
+missing function never returns, arguments are bound by position, and a
+`break` that leaves a function body ends the body. `src/wf.rs` shows that
+a well-formed program (`wf_prog`) never needs these choices: its calls name
+functions of the table with one argument per parameter, and
+`theorem_wf_no_break` shows that neither its main statement nor any
+function body ends in a `break`. Lowering is not verified, so
+`check_prog`, proved to compute `wf_prog`, checks what it produces.
+
 The correctness criterion is `equiv(p, q, mode)` (`src/refine.rs`): under
 every table of functions, every run of either statement that finishes,
 whether it terminates, breaks or faults, is matched by a run of the other
@@ -197,7 +208,9 @@ new functions in place of the old by induction on fuel. At a call it
 switches to the new body, which may need different fuel (an unrolled loop
 needs less), so it states the fuel it needs rather than keeping it.
 `optimize_prog` also keeps every body within the size bound of the
-pipeline.
+pipeline, and keeps a well-formed program well-formed: every pass keeps
+the loops a `break` needs and the calls a statement makes (`keeps_wf`),
+so code generation can rely on well-formedness.
 
 ## Code generation
 
@@ -259,7 +272,9 @@ run the Tiger constructs: `>` with faulting operands, a `break` in a
 under `Trap` and never ends under `Wrap`. The interpreter runs calls too,
 and a random test optimises programs of three functions and a main
 statement with `optimize_prog`. It fails if `optimize_prog` drops the
-parameters or changes a result.
+parameters or changes a result. It also checks that well-formed programs
+stay well-formed. A separate test checks `check_prog` against the type
+checker's rules.
 
 `tests/codegen.rs` runs generated blocks on a separate interpreter
 written from the LLVM Language Reference. That interpreter reports

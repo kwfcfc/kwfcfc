@@ -161,6 +161,55 @@ pub open spec fn writes(s: Stm, t: Temp) -> bool
     }
 }
 
+pub open spec fn max(a: nat, b: nat) -> nat {
+    if a >= b {
+        a
+    } else {
+        b
+    }
+}
+
+pub open spec fn args_len(a: Args) -> nat
+    decreases a,
+{
+    match a {
+        Args::Nil => 0,
+        Args::Cons(_, r) => 1 + args_len(*r),
+    }
+}
+
+/// How many enclosing loops the `break`s of `s` need: `Break(n)` needs
+/// `n + 1`, and a `While` provides one.
+pub open spec fn break_depth(s: Stm) -> nat
+    decreases s,
+{
+    match s {
+        Stm::Break(n) => n as nat + 1,
+        Stm::Seq(a, b) => max(break_depth(*a), break_depth(*b)),
+        Stm::If(_, a, b) => max(break_depth(*a), break_depth(*b)),
+        Stm::While(_, b) => if break_depth(*b) > 0 {
+            (break_depth(*b) - 1) as nat
+        } else {
+            0
+        },
+        _ => 0,
+    }
+}
+
+/// Every call in `s` names a function of `fs` and passes one argument per
+/// parameter.
+pub open spec fn calls_ok(s: Stm, fs: Seq<Fun>) -> bool
+    decreases s,
+{
+    match s {
+        Stm::Call(_, k, a) => (k as int) < fs.len() && args_len(a) == fs[k as int].params@.len(),
+        Stm::Seq(a, b) => calls_ok(*a, fs) && calls_ok(*b, fs),
+        Stm::If(_, a, b) => calls_ok(*a, fs) && calls_ok(*b, fs),
+        Stm::While(_, b) => calls_ok(*b, fs),
+        _ => true,
+    }
+}
+
 pub open spec fn mk_bin(op: BinOp, a: Exp, b: Exp) -> Exp {
     Exp::BinOp(op, Box::new(a), Box::new(b))
 }
@@ -267,6 +316,72 @@ pub fn writes_temp(s: &Stm, t: Temp) -> (r: bool)
         Stm::If(_, a, b) => writes_temp(a, t) || writes_temp(b, t),
         Stm::While(_, b) => writes_temp(b, t),
         _ => false,
+    }
+}
+
+proof fn lemma_break_depth_bound(s: Stm)
+    ensures
+        break_depth(s) <= u32::MAX as nat + 1,
+    decreases s,
+{
+    match s {
+        Stm::Seq(a, b) => {
+            lemma_break_depth_bound(*a);
+            lemma_break_depth_bound(*b);
+        },
+        Stm::If(_, a, b) => {
+            lemma_break_depth_bound(*a);
+            lemma_break_depth_bound(*b);
+        },
+        Stm::While(_, b) => lemma_break_depth_bound(*b),
+        _ => {},
+    }
+}
+
+pub fn break_depth_of(s: &Stm) -> (r: u64)
+    ensures
+        r == break_depth(*s),
+    decreases *s,
+{
+    proof {
+        lemma_break_depth_bound(*s);
+    }
+    match s {
+        Stm::Break(n) => *n as u64 + 1,
+        Stm::Seq(a, b) | Stm::If(_, a, b) => {
+            let (x, y) = (break_depth_of(a), break_depth_of(b));
+            if x >= y { x } else { y }
+        },
+        Stm::While(_, b) => {
+            let x = break_depth_of(b);
+            if x > 0 { x - 1 } else { 0 }
+        },
+        _ => 0,
+    }
+}
+
+/// `a` has `n` arguments.
+pub fn args_count_is(a: &Args, n: usize) -> (r: bool)
+    ensures
+        r == (args_len(*a) == n),
+    decreases *a,
+{
+    match a {
+        Args::Nil => n == 0,
+        Args::Cons(_, rest) => n > 0 && args_count_is(rest, n - 1),
+    }
+}
+
+pub fn check_calls(s: &Stm, fs: &Vec<Fun>) -> (r: bool)
+    ensures
+        r == calls_ok(*s, fs@),
+    decreases *s,
+{
+    match s {
+        Stm::Call(_, k, a) => (*k as usize) < fs.len() && args_count_is(a, fs[*k as usize].params.len()),
+        Stm::Seq(a, b) | Stm::If(_, a, b) => check_calls(a, fs) && check_calls(b, fs),
+        Stm::While(_, b) => check_calls(b, fs),
+        _ => true,
     }
 }
 

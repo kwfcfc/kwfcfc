@@ -19,6 +19,11 @@
 //! set, and memory is shared with the caller.  The caller then gets the
 //! result in its destination and the callee's memory; its other temporaries
 //! are as before.
+//!
+//! The type checker rejects calls of undeclared functions, calls with the
+//! wrong number of arguments, and a `break` outside a loop of its own
+//! function.  `exec` still says what such programs do, as it must be total,
+//! but `wf.rs` shows that a well-formed program never gets there.
 use crate::ir::*;
 use vstd::prelude::*;
 
@@ -235,8 +240,8 @@ pub open spec fn set_mem(env: Env, addr: int, v: int) -> Env {
     Env { temps: env.temps, mem: env.mem.insert(addr as i64, v as i64) }
 }
 
-/// Bind parameters to values, in order.  (Lowering gives a function as
-/// many arguments as parameters.)
+/// Bind parameters to values, in order.  (A well-formed program passes one
+/// argument per parameter; see `wf.rs`.)
 pub open spec fn bind(ps: Seq<Temp>, vs: Seq<int>, env: Env) -> Env
     decreases ps.len(),
 {
@@ -319,8 +324,8 @@ pub open spec fn exec(s: Stm, env: Env, fuel: nat, mode: Mode, fs: Seq<Fun>) -> 
             },
             Ev::Err(f) => Outcome::Fault(f),
         },
-        // a call uses one unit of fuel; a function not in the table never
-        // returns
+        // a call uses one unit of fuel; a function not in the table, which a
+        // well-formed program does not call, never returns
         Stm::Call(d, k, a) => match eval_args(a, env, mode) {
             Evs::Err(f) => Outcome::Fault(f),
             Evs::Vals(vs) => if k >= fs.len() || fuel == 0 {
@@ -329,7 +334,7 @@ pub open spec fn exec(s: Stm, env: Env, fuel: nat, mode: Mode, fs: Seq<Fun>) -> 
                 let fun = fs[k as int];
                 match exec(fun.body, entry(fun, vs, env.mem), (fuel - 1) as nat, mode, fs) {
                     Outcome::Done(env1) => returned(fun, env, d, env1, mode),
-                    // the type checker keeps `break` inside function bodies
+                    // no `break` leaves the body of a well-formed program
                     Outcome::Break(_, env1) => returned(fun, env, d, env1, mode),
                     o => o,
                 }

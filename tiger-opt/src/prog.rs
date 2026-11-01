@@ -17,6 +17,8 @@ use crate::pipeline::*;
 use crate::refine::*;
 use crate::sem::*;
 use crate::simplify::*;
+#[allow(unused_imports)] // used only in specifications and proofs
+use crate::wf::*;
 use vstd::prelude::*;
 
 verus! {
@@ -173,14 +175,6 @@ proof fn lemma_funs_equiv_sym(fp: Seq<Fun>, fq: Seq<Fun>, mode: Mode)
     }
 }
 
-pub open spec fn max(a: nat, b: nat) -> nat {
-    if a >= b {
-        a
-    } else {
-        b
-    }
-}
-
 /// A run of `s` under `fp` that finishes, run under `fq` instead, finishes
 /// the same way with the fuel returned.
 proof fn lemma_replace(s: Stm, env: Env, f: nat, mode: Mode, fp: Seq<Fun>, fq: Seq<Fun>) -> (g: nat)
@@ -295,6 +289,31 @@ pub proof fn theorem_prog_equiv(p: Prog, q: Prog, mode: Mode)
 
 // ===== optimising a program ==============================================================
 
+/// A program whose main statement and functions keep what the old ones
+/// guarantee, with the same parameters, is well-formed if the old one is.
+proof fn lemma_optimized_wf(p: Prog, q: Prog)
+    requires
+        p.funs@.len() == q.funs@.len(),
+        forall|k: int| 0 <= k < p.funs@.len() ==> #[trigger] p.funs@[k].params@ == q.funs@[k].params@,
+        keeps_wf(p.main, q.main),
+        forall|k: int| 0 <= k < p.funs@.len() ==> #[trigger] keeps_wf(p.funs@[k].body, q.funs@[k].body),
+    ensures
+        wf_prog(p) ==> wf_prog(q),
+{
+    let (fp, fq) = (p.funs@, q.funs@);
+    if wf_prog(p) {
+        // calls are checked against the parameters, which have not changed
+        lemma_calls_ok_tables(q.main, fp, fq);
+        assert(calls_ok(q.main, fp));
+        assert forall|k: int| 0 <= k < fq.len() implies #[trigger] body_ok(fq[k].body, fq) by {
+            assert(body_ok(fp[k].body, fp));
+            assert(keeps_wf(fp[k].body, fq[k].body));
+            assert(calls_ok(fq[k].body, fp));
+            lemma_calls_ok_tables(fq[k].body, fp, fq);
+        }
+    }
+}
+
 fn copy_temps(v: &Vec<Temp>) -> (r: Vec<Temp>)
     ensures
         r@ == v@,
@@ -324,6 +343,7 @@ fn copy_temps(v: &Vec<Temp>) -> (r: Vec<Temp>)
 pub fn optimize_prog(passes: &Vec<Pass>, p: Prog, mode: Mode) -> (q: Prog)
     ensures
         prog_equiv(p, q, mode),
+        wf_prog(p) ==> wf_prog(q),
         q.funs@.len() == p.funs@.len(),
         size(q.main) <= growth_bound(passes@) * size(p.main),
         forall|k: int|
@@ -342,6 +362,7 @@ pub fn optimize_prog(passes: &Vec<Pass>, p: Prog, mode: Mode) -> (q: Prog)
             funs@.len() == i,
             bound == growth_bound(passes@),
             forall|k: int| 0 <= k < i ==> #[trigger] fun_equiv(old@[k], funs@[k], mode),
+            forall|k: int| 0 <= k < i ==> #[trigger] keeps_wf(old@[k].body, funs@[k].body),
             forall|k: int| 0 <= k < i ==> size(#[trigger] funs@[k].body) <= bound * size(old@[k].body),
         decreases old@.len() - i,
     {
@@ -362,6 +383,11 @@ pub fn optimize_prog(passes: &Vec<Pass>, p: Prog, mode: Mode) -> (q: Prog)
                     assert(funs@[k] == prev[k]);
                 }
             }
+            assert forall|k: int| 0 <= k < i + 1 implies #[trigger] keeps_wf(old@[k].body, funs@[k].body) by {
+                if k < i {
+                    assert(funs@[k] == prev[k]);
+                }
+            }
             assert forall|k: int| 0 <= k < i + 1 implies size(#[trigger] funs@[k].body) <= bound * size(
                 old@[k].body,
             ) by {
@@ -376,6 +402,11 @@ pub fn optimize_prog(passes: &Vec<Pass>, p: Prog, mode: Mode) -> (q: Prog)
     let q = Prog { funs, main };
     proof {
         theorem_prog_equiv(p0, q, mode);
+        assert forall|k: int| 0 <= k < p0.funs@.len() implies #[trigger] p0.funs@[k].params@
+            == q.funs@[k].params@ by {
+            assert(fun_equiv(old@[k], funs@[k], mode));
+        }
+        lemma_optimized_wf(p0, q);
     }
     q
 }
