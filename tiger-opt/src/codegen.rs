@@ -47,7 +47,7 @@ pub open spec fn stm_below(s: Stm, n: Reg) -> bool
         Stm::Seq(a, b) => stm_below(*a, n) && stm_below(*b, n),
         Stm::If(c, a, b) => exp_below(c, n) && stm_below(*a, n) && stm_below(*b, n),
         Stm::While(c, b) => exp_below(c, n) && stm_below(*b, n),
-        Stm::Break => true,
+        Stm::Break(_) => true,
     }
 }
 
@@ -910,7 +910,7 @@ pub open spec fn stm_code_ok_at(s: Stm, is: Seq<Instr>, base: Reg, mode: Mode, e
     match exec(s, env, f, mode) {
         Outcome::Done(env2) => run(is, st, w) is Ok && agree(env2, run(is, st, w)->Ok_0, base, w),
         Outcome::Fault(e) => run(is, st, w) == LRes::Fault(e),
-        Outcome::Break(_) => false,
+        Outcome::Break(_, _) => false,
         Outcome::Timeout => false,
     }
 }

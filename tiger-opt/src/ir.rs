@@ -49,9 +49,13 @@ pub enum Stm {
     If(Exp, Box<Stm>, Box<Stm>),
     /// Runs the body while the condition is non-zero.
     While(Exp, Box<Stm>),
-    /// Leaves the innermost enclosing `While`.  The type checker rejects a
-    /// `break` outside a loop (`BreakOutsideLoop`).
-    Break,
+    /// `Break(n)` leaves the `n + 1` innermost enclosing `While`s.  Tiger's
+    /// `break` is `Break(0)`, unless lowering has put IR loops of its own
+    /// between the `break` and its Tiger loop: a `break` in a `while`
+    /// condition belongs to the enclosing loop, but the statements of the
+    /// condition run inside the `while`'s IR loop, so it becomes `Break(1)`.
+    /// The type checker rejects a `break` outside a loop.
+    Break(u32),
 }
 
 // ----- size: the code-size measure the growth theorems are stated in ------
@@ -80,7 +84,7 @@ pub open spec fn size(s: Stm) -> nat
         Stm::Seq(a, b) => size(*a) + size(*b),
         Stm::If(c, a, b) => 1 + size_e(c) + size(*a) + size(*b),
         Stm::While(c, b) => 1 + size_e(c) + size(*b),
-        Stm::Break => 1,
+        Stm::Break(_) => 1,
     }
 }
 
@@ -165,7 +169,7 @@ pub fn copy_stm(s: &Stm) -> (r: Stm)
         Stm::Seq(a, b) => Stm::Seq(Box::new(copy_stm(a)), Box::new(copy_stm(b))),
         Stm::If(c, a, b) => Stm::If(copy_exp(c), Box::new(copy_stm(a)), Box::new(copy_stm(b))),
         Stm::While(c, b) => Stm::While(copy_exp(c), Box::new(copy_stm(b))),
-        Stm::Break => Stm::Break,
+        Stm::Break(n) => Stm::Break(*n),
     }
 }
 
@@ -239,7 +243,7 @@ pub fn stm_size(s: &Stm) -> (r: u64)
             let n = exp_size(c) + stm_size(b) + 1;
             if n < SIZE_SAT { n } else { SIZE_SAT }
         },
-        Stm::Break => 1,
+        Stm::Break(_) => 1,
     }
 }
 

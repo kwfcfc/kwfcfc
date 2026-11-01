@@ -59,10 +59,11 @@ pub open spec fn terminates_with(p: Stm, env: Env, r: Env, mode: Mode) -> bool {
     exists|f: nat| #[trigger] exec(p, env, f, mode) == Outcome::Done(r)
 }
 
-/// A `break` leaves `p` in state `r`.  (In a whole program the type checker
-/// rules this out; inside a loop body it ends the loop.)
-pub open spec fn breaks_with(p: Stm, env: Env, r: Env, mode: Mode) -> bool {
-    exists|f: nat| #[trigger] exec(p, env, f, mode) == Outcome::Break(r)
+/// A `break` leaves `p` in state `r`, with `n` more loops to leave after the
+/// innermost enclosing one.  (In a whole program the type checker rules this
+/// out; inside a loop body it ends loops.)
+pub open spec fn breaks_with(p: Stm, env: Env, n: nat, r: Env, mode: Mode) -> bool {
+    exists|f: nat| #[trigger] exec(p, env, f, mode) == Outcome::Break(n, r)
 }
 
 pub open spec fn faults_with(p: Stm, env: Env, e: Fault, mode: Mode) -> bool {
@@ -79,7 +80,7 @@ proof fn lemma_matches_sound(p: Stm, q: Stm, mode: Mode, env: Env)
         matches(p, q, mode),
     ensures
         forall|r: Env| terminates_with(p, env, r, mode) ==> terminates_with(q, env, r, mode),
-        forall|r: Env| breaks_with(p, env, r, mode) ==> breaks_with(q, env, r, mode),
+        forall|n: nat, r: Env| breaks_with(p, env, n, r, mode) ==> breaks_with(q, env, n, r, mode),
         forall|e: Fault| faults_with(p, env, e, mode) ==> faults_with(q, env, e, mode),
         diverges(q, env, mode) ==> diverges(p, env, mode),
 {
@@ -92,8 +93,14 @@ proof fn lemma_matches_sound(p: Stm, q: Stm, mode: Mode, env: Env)
         let f = choose|f: nat| #[trigger] exec(p, env, f, mode) == Outcome::Done(r);
         use_matches(p, q, mode, env, f);
     }
-    assert forall|r: Env| breaks_with(p, env, r, mode) implies breaks_with(q, env, r, mode) by {
-        let f = choose|f: nat| #[trigger] exec(p, env, f, mode) == Outcome::Break(r);
+    assert forall|n: nat, r: Env| breaks_with(p, env, n, r, mode) implies breaks_with(
+        q,
+        env,
+        n,
+        r,
+        mode,
+    ) by {
+        let f = choose|f: nat| #[trigger] exec(p, env, f, mode) == Outcome::Break(n, r);
         use_matches(p, q, mode, env, f);
     }
     assert forall|e: Fault| faults_with(p, env, e, mode) implies faults_with(q, env, e, mode) by {
@@ -115,7 +122,7 @@ pub proof fn theorem_equiv_sound(p: Stm, q: Stm, mode: Mode, env: Env)
         equiv(p, q, mode),
     ensures
         forall|r: Env| terminates_with(p, env, r, mode) <==> terminates_with(q, env, r, mode),
-        forall|r: Env| breaks_with(p, env, r, mode) <==> breaks_with(q, env, r, mode),
+        forall|n: nat, r: Env| breaks_with(p, env, n, r, mode) <==> breaks_with(q, env, n, r, mode),
         forall|e: Fault| faults_with(p, env, e, mode) <==> faults_with(q, env, e, mode),
         diverges(p, env, mode) <==> diverges(q, env, mode),
 {

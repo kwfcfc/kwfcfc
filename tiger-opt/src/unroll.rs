@@ -10,8 +10,8 @@
 //! This needs no trip-count analysis.  Only innermost loops are unrolled,
 //! so copies are never copied again and the code grows by at most a factor
 //! of two, and by at most `max_body + 1` nodes per loop.  Both copies of
-//! `b` are in the same `While`, so a `break` in either leaves the whole
-//! loop, as in the original.
+//! `b` are in the same `While`, so a `break` in either leaves the same loops
+//! as in the original.
 //!
 //! Unrolling is not lock-step (the unrolled loop finishes with less fuel),
 //! so it is proved by a simulation in both directions: the unrolled program
@@ -314,11 +314,16 @@ pub open spec fn then(o: Outcome, s: Stm, fuel: nat, mode: Mode) -> Outcome {
 }
 
 /// Continue the loop `w` after an outcome of its body: the next iteration
-/// after `Done`, the end of the loop after `Break`.
+/// after `Done`, the end of the loop after `Break(0, ·)`, and one loop fewer
+/// to leave after any other `Break`.
 pub open spec fn then_loop(o: Outcome, w: Stm, fuel: nat, mode: Mode) -> Outcome {
     match o {
         Outcome::Done(env1) => exec(w, env1, fuel, mode),
-        Outcome::Break(env1) => Outcome::Done(env1),
+        Outcome::Break(n, env1) => if n == 0 {
+            Outcome::Done(env1)
+        } else {
+            Outcome::Break((n - 1) as nat, env1)
+        },
         o => o,
     }
 }
@@ -381,8 +386,8 @@ proof fn lemma_unroll_fwd(c: Exp, b: Stm, mode: Mode, env: Env, f: nat)
             lemma_exec_while_step(c, body2, env, f, mode);
             lemma_exec_seq(b, ifc, env, f1, mode);
             lemma_loop_free_no_timeout(b, env, f1, mode);
-            // If a copy of `b` breaks, `w` ends there by `then_loop`, and so
-            // does `w2`, since `Seq` and `If` pass the `Break` on to it.
+            // If a copy of `b` breaks, `w` handles the `Break` by
+            // `then_loop`, and so does `w2`, since `Seq` and `If` pass it on.
             if let Outcome::Done(env1) = exec(b, env, f1, mode) {
                 assert(exec(w, env, f, mode) == exec(w, env1, f1, mode));
                 assert(exec(w2, env, f, mode) == then_loop(exec(ifc, env1, f1, mode), w2, f1, mode));
@@ -431,7 +436,7 @@ proof fn lemma_unroll_bwd(c: Exp, b: Stm, mode: Mode, env: Env, f: nat)
             lemma_exec_seq(b, ifc, env, f1, mode);
             lemma_loop_free_no_timeout(b, env, f1, mode);
             lemma_exec_mono(b, env, f1, g, mode);
-            // a `break` in either copy ends both loops, as in `lemma_unroll_fwd`
+            // a `break` in either copy: as in `lemma_unroll_fwd`
             if let Outcome::Done(env1) = exec(b, env, f1, mode) {
                 assert(exec(w, env, 2 * f, mode) == exec(w, env1, g, mode));
                 assert(exec(w2, env, f, mode) == then_loop(exec(ifc, env1, f1, mode), w2, f1, mode));

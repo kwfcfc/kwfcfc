@@ -8,8 +8,9 @@
 //! Expressions evaluate left to right to a value or a fault.  Statements run
 //! under a fuel bound that is consumed by loop iterations, so an execution
 //! ends in `Done`, `Fault`, or `Timeout` (out of fuel; a diverging program
-//! times out for every fuel), or in `Break` when a `break` leaves the
-//! statement; the innermost enclosing `While` turns that into `Done`.
+//! times out for every fuel), or in `Break(n, ·)` when a `break` leaves the
+//! statement with `n` more loops to leave: each enclosing `While` ends with
+//! `Done` on `Break(0, ·)` and passes `Break(n + 1, ·)` on as `Break(n, ·)`.
 use crate::ir::*;
 use vstd::prelude::*;
 
@@ -61,8 +62,9 @@ pub struct Env {
 
 pub enum Outcome {
     Done(Env),
-    /// A `break` left the statement in this state.
-    Break(Env),
+    /// A `break` left the statement in this state, and still has to leave
+    /// this many enclosing loops after the innermost one.
+    Break(nat, Env),
     Fault(Fault),
     Timeout,
 }
@@ -208,7 +210,7 @@ pub open spec fn exec(s: Stm, env: Env, fuel: nat, mode: Mode) -> Outcome
 {
     match s {
         Stm::Nop => Outcome::Done(env),
-        Stm::Break => Outcome::Break(env),
+        Stm::Break(n) => Outcome::Break(n as nat, env),
         Stm::Move(t, e) => match eval(e, env, mode) {
             Ev::Val(v) => Outcome::Done(set_temp(env, t, v)),
             Ev::Err(f) => Outcome::Fault(f),
@@ -241,8 +243,12 @@ pub open spec fn exec(s: Stm, env: Env, fuel: nat, mode: Mode) -> Outcome
             } else {
                 match exec(*b, env, (fuel - 1) as nat, mode) {
                     Outcome::Done(env1) => exec(s, env1, (fuel - 1) as nat, mode),
-                    // `break` ends this loop, not the enclosing ones
-                    Outcome::Break(env1) => Outcome::Done(env1),
+                    // `Break(0)` ends this loop; others go on outwards
+                    Outcome::Break(n, env1) => if n == 0 {
+                        Outcome::Done(env1)
+                    } else {
+                        Outcome::Break((n - 1) as nat, env1)
+                    },
                     o => o,
                 }
             },

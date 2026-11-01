@@ -5,7 +5,7 @@
 //! interpreter that mirrors that specification, to catch mismatches between
 //! the specification and what was meant (and to show the rules firing).
 use std::collections::HashMap;
-use tiger_opt::ir::{BinOp, Exp, Stm, copy_exp, copy_stm};
+use tiger_opt::ir::{BinOp, Exp, Stm, copy_exp};
 use tiger_opt::pipeline::{Pass, optimize, run_pipeline};
 use tiger_opt::sem::{Fault, Mode, Overflow, Width};
 
@@ -20,7 +20,7 @@ struct Env {
 #[derive(Clone, Debug, PartialEq)]
 enum Outcome {
     Done(Env),
-    Break(Env),
+    Break(u32, Env),
     Fault(&'static str),
     Timeout,
 }
@@ -88,7 +88,7 @@ fn eval(e: &Exp, env: &Env, m: Mode) -> Result<i128, Fault> {
 fn exec(s: &Stm, env: Env, fuel: u64, mode: Mode) -> Outcome {
     match s {
         Stm::Nop => Outcome::Done(env),
-        Stm::Break => Outcome::Break(env),
+        Stm::Break(n) => Outcome::Break(*n, env),
         Stm::Move(t, e) => match eval(e, &env, mode) {
             Ok(v) => {
                 let mut env = env;
@@ -119,7 +119,8 @@ fn exec(s: &Stm, env: Env, fuel: u64, mode: Mode) -> Outcome {
             Ok(_) if fuel == 0 => Outcome::Timeout,
             Ok(_) => match exec(b, env, fuel - 1, mode) {
                 Outcome::Done(env) => exec(s, env, fuel - 1, mode),
-                Outcome::Break(env) => Outcome::Done(env),
+                Outcome::Break(0, env) => Outcome::Done(env),
+                Outcome::Break(n, env) => Outcome::Break(n - 1, env),
                 o => o,
             },
             Err(f) => Outcome::Fault(fault_name(f)),
@@ -143,7 +144,7 @@ fn size(s: &Stm) -> u64 {
         Stm::Seq(a, b) => size(a) + size(b),
         Stm::If(c, a, b) => 1 + size_e(c) + size(a) + size(b),
         Stm::While(c, b) => 1 + size_e(c) + size(b),
-        Stm::Break => 1,
+        Stm::Break(_) => 1,
     }
 }
 
@@ -286,27 +287,32 @@ fn unrolling_bounds_growth() {
 }
 
 #[test]
-fn break_leaves_the_innermost_loop() {
+fn break_leaves_the_given_number_of_loops() {
     use BinOp::*;
-    let break_if = |e: Exp| if_(e, Stm::Break, Stm::Nop);
+    let break_if = |e: Exp, n: u32| if_(e, Stm::Break(n), Stm::Nop);
     // i := 0;
     // while 1 do (j := 0;
-    //             while 1 do (if j == 2 then break; j := j + 1);
-    //             if i == 3 then break; i := i + 1)
-    let inner = while_(c(1), seq(break_if(bin(Eq, t(1), c(2))), mv(1, bin(Add, t(1), c(1)))));
-    let rest = seq(break_if(bin(Eq, t(0), c(3))), mv(0, bin(Add, t(0), c(1))));
-    let outer = while_(c(1), seq(mv(1, c(0)), seq(inner, rest)));
-    let prog = || seq(mv(0, c(0)), copy_stm(&outer));
-    let end = Env { temps: HashMap::from([(0, 3), (1, 2)]), ..Env::default() };
-    assert_eq!(exec(&prog(), Env::default(), 64, WRAP64), Outcome::Done(end.clone()));
-    // a `break` in either copy of an unrolled body leaves the whole loop
-    for max_body in [0, 100] {
-        let out = optimize(&vec![Pass::Unroll { max_body }], prog(), WRAP64);
-        assert_eq!(exec(&out, Env::default(), 64, WRAP64), Outcome::Done(end.clone()));
+    //             while 1 do (if j == 2 then Break(n); j := j + 1);
+    //             if i == 3 then Break(0); i := i + 1)
+    let prog = |n: u32| {
+        let inner = while_(c(1), seq(break_if(bin(Eq, t(1), c(2)), n), mv(1, bin(Add, t(1), c(1)))));
+        let rest = seq(break_if(bin(Eq, t(0), c(3)), 0), mv(0, bin(Add, t(0), c(1))));
+        seq(mv(0, c(0)), while_(c(1), seq(mv(1, c(0)), seq(inner, rest))))
+    };
+    let end = |i: i64| Env { temps: HashMap::from([(0, i), (1, 2)]), ..Env::default() };
+    // `Break(0)` leaves the inner loop only, `Break(1)` both
+    for (n, i) in [(0, 3), (1, 0)] {
+        assert_eq!(exec(&prog(n), Env::default(), 64, WRAP64), Outcome::Done(end(i)));
+        // a `break` in either copy of an unrolled body leaves the same loops
+        for max_body in [0, 100] {
+            let out = optimize(&vec![Pass::Unroll { max_body }], prog(n), WRAP64);
+            assert_eq!(exec(&out, Env::default(), 64, WRAP64), Outcome::Done(end(i)));
+        }
     }
-    // outside a loop, `break` is an outcome of its own, and it skips the rest
-    let lone = seq(Stm::Break, mv(0, c(1)));
-    assert_eq!(exec(&lone, Env::default(), 0, WRAP64), Outcome::Break(Env::default()));
+    // a `break` with loops left to leave is an outcome of its own, and it
+    // skips the rest
+    let lone = seq(while_(c(1), Stm::Break(1)), mv(0, c(1)));
+    assert_eq!(exec(&lone, Env::default(), 1, WRAP64), Outcome::Break(0, Env::default()));
 }
 
 #[test]
@@ -380,7 +386,7 @@ fn gen_stm(r: &mut Rng, depth: u32) -> Stm {
         3 => if_(gen_exp(r, 2), gen_stm(r, depth - 1), gen_stm(r, depth - 1)),
         4 => Stm::Nop,
         // a conditional `break`; outside a loop it ends the program
-        5 => if_(gen_exp(r, 1), Stm::Break, Stm::Nop),
+        5 => if_(gen_exp(r, 1), Stm::Break([0, 0, 1][r.below(3) as usize]), Stm::Nop),
         // a loop on a dedicated counter, so most runs terminate
         _ => {
             let k = 3 + r.below(2) as u32;
@@ -435,7 +441,7 @@ fn random_programs_are_equivalent() {
             if a != Outcome::Timeout {
                 finished += 1;
                 faulted += matches!(a, Outcome::Fault(_)) as u32;
-                broke += matches!(a, Outcome::Break(_)) as u32;
+                broke += matches!(a, Outcome::Break(..)) as u32;
                 assert_eq!(b, a, "{mode:?} {shown}\n=> {opt:?}\n{env:?}");
             }
             // ... and the original finishes like the optimised one with
