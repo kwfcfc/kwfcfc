@@ -15,6 +15,8 @@
 //!   optimising all of them
 //! - [`wf`]: what the type checker guarantees, stated on the IR, with a
 //!   checker for lowered programs
+//! - [`shape`]: the types of a program, which lowering hands over beside
+//!   it as a certificate, with a checker
 //! - [`lir`]: a model of the LLVM IR subset that code generation emits
 //! - [`codegen`]: translation from the IR to that model: expressions and
 //!   straight-line code to basic blocks
@@ -31,6 +33,7 @@ pub mod pipeline;
 pub mod prog;
 pub mod refine;
 pub mod sem;
+pub mod shape;
 pub mod simplify;
 pub mod tiger;
 pub mod unroll;

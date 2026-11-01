@@ -155,9 +155,8 @@ temporaries of their sort (`lemma_eval_args_sorts`), and
 `theorem_wf_no_break` shows that neither its main statement nor any
 function body ends in a `break`. Lowering is not verified, so
 `check_prog`, proved to compute `wf_prog`, checks what it produces. That
-memory is accessed at the right sort and inside its records is not
-checked on the IR; it needs the types, and code generation for memory
-will have to assume it.
+memory is accessed at the right sort and inside its records needs the
+types, which the IR does not have; see [Types](#types).
 
 The correctness criterion is `equiv(p, q, mode)` (`src/refine.rs`): under
 every table of functions and from every state, every run of either
@@ -222,6 +221,37 @@ each one means:
 
 `tiger_while` and `tiger_for` use one unit of fuel per iteration, as
 `While` does, so both lemmas are equalities.
+
+## Types
+
+The IR has no types: its two sorts are all its semantics needs, and
+records and arrays are alike blocks of words in it. Code generation needs
+more. It lays out a record, an array and a string differently, and
+`sem.rs` gives a meaning to accesses that no typed program makes (a field
+past the end of its block, a word of the other sort, an element of a
+string), which LLVM code does not reproduce. So lowering hands over,
+beside the program, the types it knows from the type checker, as a
+certificate (`src/shape.rs`, `Cert`):
+
+- a table of shapes, one per record or array type (the fields' types, or
+  the elements' type), numbered as the type checker numbers its types.
+  Records are told apart by name, as in Tiger, and a type can refer to
+  itself;
+- the types of each function's parameters, pointer temporaries and
+  result, and of the main statement's pointer temporaries. A type is
+  `Int`, `Str`, or `Ref(r)` for record or array type `r`; integer
+  temporaries need none.
+
+`check_shapes`, proved to compute `shapes_ok`, checks a program against
+its certificate with the type checker's rules: `nil` has the record types
+only; `=` and `<>` compare pointers of one record or array type, or
+`nil` and a record, and never strings, which are compared by their
+characters; fields belong to records and elements to arrays; every
+pointer the `Sys` and `Lib` functions take or return is a string; and a
+new record or array has the type of the temporary it is assigned to, so
+the IR node carries no type. The semantics of the IR does not depend on
+the certificate. What a well-typed program guarantees of its runs, and
+that the passes keep a program well-typed, are to come.
 
 ## Passes and what is proved
 
@@ -432,12 +462,26 @@ loops that only a `break` or the fuel ends) and checks each claim of
 the `while` block's branch targets are swapped, or if `Break(n)` always
 leaves the innermost loop.
 
+`tests/shape.rs` checks `check_shapes` against the type checker's rules,
+one rule at a time: a list type that refers to itself, fields and
+elements of the wrong kind or type, `nil` for arrays and strings,
+comparisons of two record types with the same fields or of strings, the
+library's strings, and calls against the types of the function. It also
+checks a program as lowering would produce it, before and after
+`optimize_prog` in all four modes. The tests fail if `nil` is given the
+array types, strings may be compared as pointers, records have elements,
+`Array` takes a pointer, the library's pointers are not strings, or a
+function's parameters are not checked against its certificate.
+
 ## Limitations
 
 - The IR covers Tiger's values (integers, strings, records, arrays),
   structured control flow, calls of Tiger functions and the runtime
   library. Variables of enclosing functions and escaping variables are
   not in it yet. There is no lowering from the checked AST yet.
+- The certificate of types is checked, but what it guarantees of a run
+  is not proved yet, nor that the passes keep it; the test above only
+  observes that they do.
 - Codegen covers integer code with structured control flow, without
   memory or calls; it compiles a statement, not yet a function with
   parameters. The emitter from the model to inkwell is not written yet:

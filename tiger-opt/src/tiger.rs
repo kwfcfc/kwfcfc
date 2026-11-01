@@ -78,6 +78,11 @@
 //! checker guarantees: every call names a function with one argument of
 //! the right sort per parameter and assigns its result to a temporary of
 //! its sort, and every `Break(n)` is inside `n + 1` loops of its function.
+//! Beside the program, lowering hands over the types it knows, as a
+//! certificate (`shape::Cert`): a shape for each record and array type,
+//! numbered as the type checker numbers its types, and the types of each
+//! function's parameters, pointer temporaries and result.  The program
+//! passes `shape::check_shapes` against it.
 //!
 //! A call's arguments may need statements of their own.  Lowering then
 //! saves each earlier argument in a temporary before the statements of a
