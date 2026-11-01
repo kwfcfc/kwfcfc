@@ -282,8 +282,17 @@ state:
 
 A program starts well-typed, so a well-typed program ends well-typed
 (`theorem_shapes_sound`). Code generation for memory will carry the heap
-typing along and lay out each block by its type. That the passes keep a
-program well-typed is still to come.
+typing along and lay out each block by its type.
+
+The passes keep a program well-typed, as they keep it well-formed:
+`keeps_shapes(s, r)` says that `r` is well-typed wherever `s` is, under
+every certificate, and every pass ensures it, next to `keeps_wf`.
+Expressions, addresses and arguments have such relations of their own,
+since `Simplify` rewrites them. Its rules share the contract `rule_ok`,
+which now also requires that the result keeps the types: a folded
+constant is well-typed anywhere, an identity returns one of the operands,
+and reassociation reuses `x`. The other passes only rebuild statements
+from their parts, and `Unroll` copies the loop's own condition and body.
 
 ## Passes and what is proved
 
@@ -369,7 +378,10 @@ needs less), so it states the fuel it needs rather than keeping it.
 `optimize_prog` also keeps every body within the size bound of the
 pipeline, and keeps a well-formed program well-formed: every pass keeps
 the loops a `break` needs and the calls a statement makes (`keeps_wf`),
-so code generation can rely on well-formedness.
+so code generation can rely on well-formedness. In the same way it keeps
+a program well-typed under every certificate (`keeps_shapes`,
+`lemma_keeps_shapes_prog`): the certificate lowering gives for a program
+holds for its optimised form too.
 
 ## Code generation
 
@@ -500,10 +512,11 @@ elements of the wrong kind or type, `nil` for arrays and strings,
 comparisons of two record types with the same fields or of strings, the
 library's strings, and calls against the types of the function. It also
 checks a program as lowering would produce it, before and after
-`optimize_prog` in all four modes. The tests fail if `nil` is given the
-array types, strings may be compared as pointers, records have elements,
-`Array` takes a pointer, the library's pointers are not strings, or a
-function's parameters are not checked against its certificate.
+`optimize_prog` in all four modes, which the proofs now guarantee. The
+tests fail if `nil` is given the array types, strings may be compared as
+pointers, records have elements, `Array` takes a pointer, the library's
+pointers are not strings, or a function's parameters are not checked
+against its certificate.
 
 ## Limitations
 
@@ -511,8 +524,6 @@ function's parameters are not checked against its certificate.
   structured control flow, calls of Tiger functions and the runtime
   library. Variables of enclosing functions and escaping variables are
   not in it yet. There is no lowering from the checked AST yet.
-- That the passes keep a program well-typed is not proved yet; the test
-  above only observes that they do.
 - Codegen covers integer code with structured control flow, without
   memory or calls; it compiles a statement, not yet a function with
   parameters. The emitter from the model to inkwell is not written yet:

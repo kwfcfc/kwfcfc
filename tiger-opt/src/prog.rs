@@ -24,6 +24,8 @@ use crate::refine::*;
 use crate::sem::*;
 use crate::simplify::*;
 #[allow(unused_imports)] // used only in specifications and proofs
+use crate::shape::*;
+#[allow(unused_imports)] // used only in specifications and proofs
 use crate::wf::*;
 use vstd::prelude::*;
 
@@ -488,6 +490,7 @@ pub fn optimize_prog(passes: &Vec<Pass>, p: Prog, mode: Mode) -> (q: Prog)
     ensures
         prog_equiv(p, q, mode),
         wf_prog(p) ==> wf_prog(q),
+        forall|c: Cert| shapes_ok(p, c) ==> #[trigger] shapes_ok(q, c),
         q.strs == p.strs,
         forall|input: Seq<u8>| init_env(q, input) == init_env(p, input),
         q.funs@.len() == p.funs@.len(),
@@ -509,6 +512,16 @@ pub fn optimize_prog(passes: &Vec<Pass>, p: Prog, mode: Mode) -> (q: Prog)
             bound == growth_bound(passes@),
             forall|k: int| 0 <= k < i ==> #[trigger] fun_equiv(old@[k], funs@[k], mode),
             forall|k: int| 0 <= k < i ==> #[trigger] keeps_wf(old@[k].body, funs@[k].body),
+            forall|k: int|
+                0 <= k < i ==> #[trigger] keeps_shapes(
+                    old@[k].body,
+                    funs@[k].body,
+                ),
+            forall|k: int|
+                0 <= k < i ==> #[trigger] keeps_arg(
+                    old@[k].result,
+                    funs@[k].result,
+                ),
             forall|k: int|
                 0 <= k < i ==> #[trigger] arg_sort(old@[k].result) == arg_sort(
                     funs@[k].result,
@@ -534,6 +547,23 @@ pub fn optimize_prog(passes: &Vec<Pass>, p: Prog, mode: Mode) -> (q: Prog)
                 }
             }
             assert forall|k: int| 0 <= k < i + 1 implies #[trigger] keeps_wf(old@[k].body, funs@[k].body) by {
+                if k < i {
+                    assert(funs@[k] == prev[k]);
+                }
+            }
+            assert forall|k: int|
+                0 <= k < i + 1 implies #[trigger] keeps_shapes(
+                old@[k].body,
+                funs@[k].body,
+            ) by {
+                if k < i {
+                    assert(funs@[k] == prev[k]);
+                }
+            }
+            assert forall|k: int| 0 <= k < i + 1 implies #[trigger] keeps_arg(
+                old@[k].result,
+                funs@[k].result,
+            ) by {
                 if k < i {
                     assert(funs@[k] == prev[k]);
                 }
@@ -570,6 +600,21 @@ pub fn optimize_prog(passes: &Vec<Pass>, p: Prog, mode: Mode) -> (q: Prog)
             assert(arg_sort(old@[k].result) == arg_sort(funs@[k].result));
         }
         lemma_optimized_wf(p0, q);
+        // { the same parameters and literals; bodies and results keep the
+        //   types }
+        assert forall|k: int| 0 <= k < n implies #[trigger] keeps_shapes(
+            p0.funs@[k].body,
+            q.funs@[k].body,
+        ) by {
+            assert(keeps_shapes(old@[k].body, funs@[k].body));
+        }
+        assert forall|k: int| 0 <= k < n implies #[trigger] keeps_arg(
+            p0.funs@[k].result,
+            q.funs@[k].result,
+        ) by {
+            assert(keeps_arg(old@[k].result, funs@[k].result));
+        }
+        lemma_keeps_shapes_prog(p0, q);
     }
     q
 }

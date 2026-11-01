@@ -2,7 +2,8 @@
 //!
 //! Each rewrite rule is a separately verified function with the same
 //! contract (`rule_ok`): when it fires, the result evaluates exactly like the
-//! input expression (faults included) and is no larger.  `rewrite_binop`
+//! input expression (faults included), is no larger, and is well-typed
+//! wherever the input is (`shape::keeps_exp`).  `rewrite_binop`
 //! tries the rules in order on a node whose operands are already simplified;
 //! `simplify_exp` and `simplify_stm` apply it bottom-up everywhere.
 //!
@@ -14,6 +15,8 @@ use crate::ir::*;
 use crate::refine::*;
 use crate::sem::*;
 #[allow(unused_imports)] // used only in specifications and proofs
+use crate::shape::*;
+#[allow(unused_imports)] // used only in specifications and proofs
 use crate::wf::*;
 #[allow(unused_imports)] // used only in specifications and proofs
 use vstd::arithmetic::div_mod::*;
@@ -21,11 +24,14 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Contract shared by every rewrite rule.
+/// Contract shared by every rewrite rule: when it fires, its result
+/// evaluates like the input, is no larger, and keeps the types.
 pub open spec fn rule_ok(op: BinOp, a: Exp, b: Exp, r: Option<Exp>, mode: Mode) -> bool {
-    r matches Some(e) ==> exp_equiv(mk_bin(op, a, b), e, mode) && size_e(e) <= size_e(
-        mk_bin(op, a, b),
-    )
+    r matches Some(e) ==> {
+        &&& exp_equiv(mk_bin(op, a, b), e, mode)
+        &&& size_e(e) <= size_e(mk_bin(op, a, b))
+        &&& keeps_exp(mk_bin(op, a, b), e)
+    }
 }
 
 pub open spec fn is_rel(op: BinOp) -> bool {
@@ -156,6 +162,7 @@ pub fn rule_fold(op: BinOp, a: &Exp, b: &Exp, mode: Mode) -> (r: Option<Exp>)
                     if fits(v, mode.width) {
                         proof {
                             lemma_fold(op, *x, *y, v, mode);
+                            lemma_keeps_exp_const(mk_bin(op, *a, *b), v);
                         }
                         return Some(Exp::Const(v));
                     }
@@ -269,18 +276,21 @@ pub fn rule_identity(op: BinOp, a: &Exp, b: &Exp, mode: Mode) -> (r: Option<Exp>
         // x + 0, x - 0, x * 1, x / 1
         proof {
             lemma_unit_right(op, *a, *b, mode);
+            lemma_keeps_exp_operands(op, *a, *b);
         }
         Some(copy_exp(a))
     } else if (add && a_zero) || (mul && a_one) {
         // 0 + x, 1 * x
         proof {
             lemma_unit_left(op, *a, *b, mode);
+            lemma_keeps_exp_operands(op, *a, *b);
         }
         Some(copy_exp(b))
     } else if mul && (a_zero || b_zero) && is_total(a, mode) && is_total(b, mode) {
         // x * 0, 0 * x
         proof {
             lemma_zero(op, *a, *b, mode);
+            lemma_keeps_exp_const(mk_bin(op, *a, *b), 0);
         }
         Some(Exp::Const(0))
     } else if (sub || rel) && exp_eq(a, b) && is_total(a, mode) {
@@ -288,6 +298,7 @@ pub fn rule_identity(op: BinOp, a: &Exp, b: &Exp, mode: Mode) -> (r: Option<Exp>
             // x - x
             proof {
                 lemma_zero(op, *a, *b, mode);
+                lemma_keeps_exp_const(mk_bin(op, *a, *b), 0);
             }
             Some(Exp::Const(0))
         } else {
@@ -295,6 +306,7 @@ pub fn rule_identity(op: BinOp, a: &Exp, b: &Exp, mode: Mode) -> (r: Option<Exp>
             let v: i64 = if matches!(op, BinOp::Le | BinOp::Eq) { 1 } else { 0 };
             proof {
                 lemma_rel_self(op, *a, mode, v);
+                lemma_keeps_exp_const(mk_bin(op, *a, *b), v);
             }
             Some(Exp::Const(v))
         }
@@ -380,6 +392,7 @@ pub fn rule_reassoc(op: BinOp, a: &Exp, b: &Exp, mode: Mode) -> (r: Option<Exp>)
                 let c = c as i64;
                 proof {
                     lemma_reassoc(**x, *c1, *c2, c, mode);
+                    lemma_keeps_exp_reassoc(**x, *c1, *c2, c);
                     assert(*a == mk_bin(BinOp::Add, **x, Exp::Const(*c1)));
                 }
                 return Some(Exp::BinOp(BinOp::Add, Box::new(copy_exp(x)), Box::new(Exp::Const(c))));
@@ -397,6 +410,7 @@ pub fn rewrite_binop(op: BinOp, a: Exp, b: Exp, mode: Mode) -> (r: Exp)
     ensures
         exp_equiv(mk_bin(op, a, b), r, mode),
         size_e(r) <= size_e(mk_bin(op, a, b)),
+        keeps_exp(mk_bin(op, a, b), r),
 {
     let mut res = rule_fold(op, &a, &b, mode);
     if res.is_none() {
@@ -420,6 +434,7 @@ pub fn simplify_exp(e: Exp, mode: Mode) -> (r: Exp)
     ensures
         exp_equiv(e, r, mode),
         size_e(r) <= size_e(e),
+        keeps_exp(e, r),
     decreases e,
 {
     match e {
@@ -432,6 +447,8 @@ pub fn simplify_exp(e: Exp, mode: Mode) -> (r: Exp)
             proof {
                 lemma_exp_equiv_bin(op, a0, a2, b0, b2, mode);
                 lemma_exp_equiv_trans(mk_bin(op, a0, b0), mid, r, mode);
+                lemma_keeps_exp_bin(op, a0, a2, b0, b2);
+                lemma_keeps_exp_trans(mk_bin(op, a0, b0), mid, r);
             }
             r
         },
@@ -440,6 +457,7 @@ pub fn simplify_exp(e: Exp, mode: Mode) -> (r: Exp)
             let a2 = simplify_addr(*a, mode);
             proof {
                 lemma_exp_equiv_load(a0, a2, mode);
+                lemma_keeps_exp_load(a0, a2);
             }
             Exp::Load(Box::new(a2))
         },
@@ -449,6 +467,7 @@ pub fn simplify_exp(e: Exp, mode: Mode) -> (r: Exp)
             let q2 = simplify_pexp(*q, mode);
             proof {
                 lemma_exp_equiv_ptr_eq(p0, p2, q0, q2, mode);
+                lemma_keeps_exp_ptr_eq(p0, p2, q0, q2);
             }
             Exp::PtrEq(Box::new(p2), Box::new(q2))
         },
@@ -462,6 +481,7 @@ pub fn simplify_pexp(p: PExp, mode: Mode) -> (r: PExp)
     ensures
         pexp_equiv(p, r, mode),
         size_p(r) <= size_p(p),
+        keeps_pexp(p, r),
     decreases p,
 {
     match p {
@@ -470,6 +490,7 @@ pub fn simplify_pexp(p: PExp, mode: Mode) -> (r: PExp)
             let a2 = simplify_addr(*a, mode);
             proof {
                 lemma_pexp_equiv_load(a0, a2, mode);
+                lemma_keeps_pexp_load(a0, a2);
             }
             PExp::Load(Box::new(a2))
         },
@@ -481,6 +502,7 @@ pub fn simplify_addr(a: Addr, mode: Mode) -> (r: Addr)
     ensures
         addr_equiv(a, r, mode),
         size_a(r) <= size_a(a),
+        keeps_addr(a, r),
     decreases a,
 {
     match a {
@@ -489,6 +511,7 @@ pub fn simplify_addr(a: Addr, mode: Mode) -> (r: Addr)
             let p2 = simplify_pexp(p, mode);
             proof {
                 lemma_addr_equiv_field(p0, p2, k, mode);
+                lemma_keeps_addr_field(p0, p2, k);
             }
             Addr::Field(p2, k)
         },
@@ -498,6 +521,7 @@ pub fn simplify_addr(a: Addr, mode: Mode) -> (r: Addr)
             let i2 = simplify_exp(i, mode);
             proof {
                 lemma_addr_equiv_elem(p0, p2, i0, i2, mode);
+                lemma_keeps_addr_elem(p0, p2, i0, i2);
             }
             Addr::Elem(p2, i2)
         },
@@ -509,6 +533,7 @@ pub fn simplify_arg(a: Arg, mode: Mode) -> (r: Arg)
         arg_equiv(a, r, mode),
         size_arg(r) <= size_arg(a),
         arg_sort(r) == arg_sort(a),
+        keeps_arg(a, r),
 {
     match a {
         Arg::Int(e) => {
@@ -516,6 +541,7 @@ pub fn simplify_arg(a: Arg, mode: Mode) -> (r: Arg)
             let e2 = simplify_exp(e, mode);
             proof {
                 lemma_arg_equiv_int(e0, e2, mode);
+                lemma_keeps_arg_int(e0, e2);
             }
             Arg::Int(e2)
         },
@@ -524,6 +550,7 @@ pub fn simplify_arg(a: Arg, mode: Mode) -> (r: Arg)
             let p2 = simplify_pexp(p, mode);
             proof {
                 lemma_arg_equiv_ptr(p0, p2, mode);
+                lemma_keeps_arg_ptr(p0, p2);
             }
             Arg::Ptr(p2)
         },
@@ -535,6 +562,7 @@ pub fn simplify_args(a: Args, mode: Mode) -> (r: Args)
         args_equiv(a, r, mode),
         size_args(r) <= size_args(a),
         arg_sorts(r) == arg_sorts(a),
+        keeps_args(a, r),
     decreases a,
 {
     match a {
@@ -545,6 +573,7 @@ pub fn simplify_args(a: Args, mode: Mode) -> (r: Args)
             let r2 = simplify_args(*rest, mode);
             proof {
                 lemma_args_equiv_cons(x0, x2, r0, r2, mode);
+                lemma_keeps_args_cons(x0, x2, r0, r2);
             }
             Args::Cons(x2, Box::new(r2))
         },
@@ -556,6 +585,7 @@ pub fn simplify_stm(s: Stm, mode: Mode) -> (r: Stm)
         lockstep(s, r, mode),
         size(r) <= size(s),
         keeps_wf(s, r),
+        keeps_shapes(s, r),
     decreases s,
 {
     match s {
@@ -567,6 +597,7 @@ pub fn simplify_stm(s: Stm, mode: Mode) -> (r: Stm)
             proof {
                 lemma_lockstep_call(d, k, a0, a2, mode);
                 lemma_keeps_call(d, k, a0, a2);
+                lemma_keeps_shapes_call(d, k, a0, a2);
             }
             Stm::Call(d, k, a2)
         },
@@ -576,6 +607,7 @@ pub fn simplify_stm(s: Stm, mode: Mode) -> (r: Stm)
             proof {
                 lemma_lockstep_rtcall(d, f, a0, a2, mode);
                 lemma_keeps_rtcall(d, f, a0, a2);
+                lemma_keeps_shapes_rtcall(d, f, a0, a2);
             }
             Stm::RtCall(d, f, a2)
         },
@@ -584,6 +616,7 @@ pub fn simplify_stm(s: Stm, mode: Mode) -> (r: Stm)
             let e2 = simplify_exp(e, mode);
             proof {
                 lemma_lockstep_move(t, e0, e2, mode);
+                lemma_keeps_shapes_move(t, e0, e2);
             }
             Stm::Move(t, e2)
         },
@@ -592,6 +625,7 @@ pub fn simplify_stm(s: Stm, mode: Mode) -> (r: Stm)
             let p2 = simplify_pexp(p, mode);
             proof {
                 lemma_lockstep_pmove(t, p0, p2, mode);
+                lemma_keeps_shapes_pmove(t, p0, p2);
             }
             Stm::PMove(t, p2)
         },
@@ -601,6 +635,7 @@ pub fn simplify_stm(s: Stm, mode: Mode) -> (r: Stm)
             let v2 = simplify_arg(v, mode);
             proof {
                 lemma_lockstep_store(a0, a2, v0, v2, mode);
+                lemma_keeps_shapes_store(a0, a2, v0, v2);
             }
             Stm::Store(a2, v2)
         },
@@ -611,6 +646,7 @@ pub fn simplify_stm(s: Stm, mode: Mode) -> (r: Stm)
             proof {
                 lemma_lockstep_seq(a0, a2, b0, b2, mode);
                 lemma_keeps_seq(a0, a2, b0, b2);
+                lemma_keeps_shapes_seq(a0, a2, b0, b2);
             }
             Stm::Seq(Box::new(a2), Box::new(b2))
         },
@@ -622,6 +658,7 @@ pub fn simplify_stm(s: Stm, mode: Mode) -> (r: Stm)
             proof {
                 lemma_lockstep_if(c0, c2, a0, a2, b0, b2, mode);
                 lemma_keeps_if(c0, c2, a0, a2, b0, b2);
+                lemma_keeps_shapes_if(c0, c2, a0, a2, b0, b2);
             }
             Stm::If(c2, Box::new(a2), Box::new(b2))
         },
@@ -632,6 +669,7 @@ pub fn simplify_stm(s: Stm, mode: Mode) -> (r: Stm)
             proof {
                 lemma_lockstep_while(c0, c2, b0, b2, mode);
                 lemma_keeps_while(c0, c2, b0, b2);
+                lemma_keeps_shapes_while(c0, c2, b0, b2);
             }
             Stm::While(c2, Box::new(b2))
         },

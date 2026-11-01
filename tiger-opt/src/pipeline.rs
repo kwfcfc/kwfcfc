@@ -12,6 +12,8 @@ use crate::sem::*;
 use crate::simplify::*;
 use crate::unroll::*;
 #[allow(unused_imports)] // used only in specifications and proofs
+use crate::shape::*;
+#[allow(unused_imports)] // used only in specifications and proofs
 use crate::wf::*;
 use vstd::prelude::*;
 
@@ -52,6 +54,7 @@ pub fn run_pass(pass: Pass, s: Stm, mode: Mode) -> (r: Stm)
         equiv(s, r, mode),
         size(r) <= growth(pass) * size(s),
         keeps_wf(s, r),
+        keeps_shapes(s, r),
 {
     let ghost s0 = s;
     match pass {
@@ -83,10 +86,12 @@ pub fn run_pass(pass: Pass, s: Stm, mode: Mode) -> (r: Stm)
 }
 
 /// Step `i` of a trace is correct: it is equivalent to its predecessor,
-/// keeps its well-formedness, and grows it by at most the pass's factor.
+/// keeps its well-formedness and types, and grows it by at most the
+/// pass's factor.
 pub open spec fn step_ok(passes: Seq<Pass>, trace: Seq<Stm>, i: int, mode: Mode) -> bool {
     &&& equiv(trace[i], trace[i + 1], mode)
     &&& keeps_wf(trace[i], trace[i + 1])
+    &&& keeps_shapes(trace[i], trace[i + 1])
     &&& size(trace[i + 1]) <= growth(passes[i]) * size(trace[i])
 }
 
@@ -94,6 +99,7 @@ pub open spec fn step_ok(passes: Seq<Pass>, trace: Seq<Stm>, i: int, mode: Mode)
 pub open spec fn prefix_ok(passes: Seq<Pass>, trace: Seq<Stm>, i: int, mode: Mode) -> bool {
     &&& equiv(trace[0], trace[i], mode)
     &&& keeps_wf(trace[0], trace[i])
+    &&& keeps_shapes(trace[0], trace[i])
     &&& size(trace[i]) <= growth_bound(passes.take(i)) * size(trace[0])
 }
 
@@ -114,6 +120,7 @@ pub fn run_pipeline(passes: &Vec<Pass>, s: Stm, mode: Mode) -> (trace: Vec<Stm>)
     proof {
         lemma_equiv_refl(s0, mode);
         lemma_keeps_refl(s0);
+        lemma_keeps_shapes_refl(s0);
         assert(passes@.take(0) =~= Seq::<Pass>::empty());
         assert(growth_bound(passes@.take(0)) == 1);
         assert(trace@[0] == s0);
@@ -144,6 +151,7 @@ pub fn run_pipeline(passes: &Vec<Pass>, s: Stm, mode: Mode) -> (trace: Vec<Stm>)
             assert(prefix_ok(passes@, old, ii, mode));
             lemma_equiv_trans(s0, prev, next, mode);
             lemma_keeps_trans(s0, prev, next);
+            lemma_keeps_shapes_trans(s0, prev, next);
             assert(passes@.take(ii + 1).drop_last() =~= passes@.take(ii));
             assert(growth_bound(passes@.take(ii + 1)) == b * g);
             assert(size(next) <= b * g * size(s0)) by (nonlinear_arith)
@@ -190,6 +198,7 @@ pub fn optimize(passes: &Vec<Pass>, s: Stm, mode: Mode) -> (r: Stm)
     ensures
         equiv(s, r, mode),
         keeps_wf(s, r),
+        keeps_shapes(s, r),
         size(r) <= growth_bound(passes@) * size(s),
 {
     let ghost s0 = s;

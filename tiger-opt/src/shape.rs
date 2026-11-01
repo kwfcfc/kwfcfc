@@ -39,6 +39,14 @@
 //!
 //! The semantics of the IR does not depend on the certificate.
 //! `shape_sound.rs` proves what the certificate guarantees of a run.
+//!
+//! The passes keep a program well-typed, as `wf::keeps_wf` keeps it
+//! well-formed: `keeps_shapes(s, r)` says that `r` is well-typed wherever
+//! `s` is, under every certificate.  Expressions, addresses and arguments
+//! have such relations of their own (`keeps_exp`, ...), since `Simplify`
+//! rewrites them, and each relation has the congruence lemmas the passes
+//! use.  `lemma_keeps_shapes_prog` lifts them to programs, so the
+//! certificate of a program also holds for its optimised form.
 use crate::ir::*;
 use vstd::prelude::*;
 
@@ -894,6 +902,581 @@ pub fn check_shapes(p: &Prog, c: &Cert) -> (r: bool)
         k = k + 1;
     }
     true
+}
+
+// ===== passes keep the types =============================================
+//
+// As `wf::keeps_wf` for well-formedness: `keeps_shapes(s, r)` says that `r`
+// is well-typed wherever `s` is, under every certificate, so a pass that
+// keeps it turns a well-typed program into a well-typed one.  The passes
+// rewrite expressions too, so expressions, addresses and arguments have
+// such relations of their own.
+
+/// `r` is well-typed wherever `e` is.
+pub open spec fn keeps_exp(e: Exp, r: Exp) -> bool {
+    forall|c: Cert, n: nat, g: Seq<Ty>|
+        exp_ok(e, c, n, g) ==> #[trigger] exp_ok(r, c, n, g)
+}
+
+/// `r` is `nil` exactly when `p` is, and has the type of `p` wherever `p`
+/// has one.
+pub open spec fn keeps_pexp(p: PExp, r: PExp) -> bool {
+    &&& (r == PExp::Nil) == (p == PExp::Nil)
+    &&& forall|c: Cert, n: nat, g: Seq<Ty>|
+        pty(p, c, n, g) is Some ==> #[trigger] pty(r, c, n, g) == pty(
+            p,
+            c,
+            n,
+            g,
+        )
+}
+
+/// `r` has the type of `a` wherever `a` has one.
+pub open spec fn keeps_addr(a: Addr, r: Addr) -> bool {
+    forall|c: Cert, n: nat, g: Seq<Ty>|
+        addr_ty(a, c, n, g) is Some ==> #[trigger] addr_ty(r, c, n, g)
+            == addr_ty(a, c, n, g)
+}
+
+pub open spec fn keeps_arg(a: Arg, r: Arg) -> bool {
+    forall|c: Cert, n: nat, g: Seq<Ty>, t: Ty|
+        arg_has(a, t, c, n, g) ==> #[trigger] arg_has(r, t, c, n, g)
+}
+
+pub open spec fn keeps_args(a: Args, r: Args) -> bool {
+    forall|c: Cert, n: nat, g: Seq<Ty>, ts: Seq<Ty>|
+        args_have(a, ts, c, n, g) ==> #[trigger] args_have(r, ts, c, n, g)
+}
+
+/// `r` is well-typed wherever `s` is.
+pub open spec fn keeps_shapes(s: Stm, r: Stm) -> bool {
+    forall|c: Cert, n: nat, g: Seq<Ty>|
+        stm_ok(s, c, n, g) ==> #[trigger] stm_ok(r, c, n, g)
+}
+
+// ----- expressions -------------------------------------------------------
+
+pub proof fn lemma_keeps_exp_refl(e: Exp)
+    ensures
+        keeps_exp(e, e),
+{
+}
+
+pub proof fn lemma_keeps_exp_trans(a: Exp, b: Exp, d: Exp)
+    requires
+        keeps_exp(a, b),
+        keeps_exp(b, d),
+    ensures
+        keeps_exp(a, d),
+{
+    assert forall|c: Cert, n: nat, g: Seq<Ty>|
+        exp_ok(a, c, n, g) implies #[trigger] exp_ok(d, c, n, g) by {
+        assert(exp_ok(b, c, n, g));
+    }
+}
+
+/// A constant is well-typed anywhere.
+pub proof fn lemma_keeps_exp_const(e: Exp, v: i64)
+    ensures
+        keeps_exp(e, Exp::Const(v)),
+{
+}
+
+/// Either operand of a well-typed operation is well-typed.
+pub proof fn lemma_keeps_exp_operands(op: BinOp, a: Exp, b: Exp)
+    ensures
+        keeps_exp(mk_bin(op, a, b), a),
+        keeps_exp(mk_bin(op, a, b), b),
+{
+}
+
+/// `(x + c1) + c2` and `x + c` are well-typed together.
+pub proof fn lemma_keeps_exp_reassoc(x: Exp, c1: i64, c2: i64, k: i64)
+    ensures
+        keeps_exp(
+            mk_bin(
+                BinOp::Add,
+                mk_bin(BinOp::Add, x, Exp::Const(c1)),
+                Exp::Const(c2),
+            ),
+            mk_bin(BinOp::Add, x, Exp::Const(k)),
+        ),
+{
+    let inner = mk_bin(BinOp::Add, x, Exp::Const(c1));
+    let r = mk_bin(BinOp::Add, x, Exp::Const(k));
+    assert forall|c: Cert, n: nat, g: Seq<Ty>|
+        exp_ok(mk_bin(BinOp::Add, inner, Exp::Const(c2)), c, n, g)
+            implies #[trigger] exp_ok(r, c, n, g) by {
+        // { x is well-typed, as part of x + c1, and so is the constant }
+        assert(exp_ok(inner, c, n, g));
+        assert(exp_ok(Exp::Const(k), c, n, g));
+    }
+}
+
+pub proof fn lemma_keeps_exp_bin(op: BinOp, a: Exp, a2: Exp, b: Exp, b2: Exp)
+    requires
+        keeps_exp(a, a2),
+        keeps_exp(b, b2),
+    ensures
+        keeps_exp(mk_bin(op, a, b), mk_bin(op, a2, b2)),
+{
+    assert forall|c: Cert, n: nat, g: Seq<Ty>|
+        exp_ok(mk_bin(op, a, b), c, n, g) implies #[trigger] exp_ok(
+        mk_bin(op, a2, b2),
+        c,
+        n,
+        g,
+    ) by {
+        assert(exp_ok(a2, c, n, g) && exp_ok(b2, c, n, g));
+    }
+}
+
+pub proof fn lemma_keeps_exp_load(a: Addr, a2: Addr)
+    requires
+        keeps_addr(a, a2),
+    ensures
+        keeps_exp(Exp::Load(Box::new(a)), Exp::Load(Box::new(a2))),
+{
+    assert forall|c: Cert, n: nat, g: Seq<Ty>|
+        exp_ok(Exp::Load(Box::new(a)), c, n, g) implies #[trigger] exp_ok(
+        Exp::Load(Box::new(a2)),
+        c,
+        n,
+        g,
+    ) by {
+        assert(addr_ty(a2, c, n, g) == addr_ty(a, c, n, g));
+    }
+}
+
+pub proof fn lemma_keeps_exp_ptr_eq(p: PExp, p2: PExp, q: PExp, q2: PExp)
+    requires
+        keeps_pexp(p, p2),
+        keeps_pexp(q, q2),
+    ensures
+        keeps_exp(
+            Exp::PtrEq(Box::new(p), Box::new(q)),
+            Exp::PtrEq(Box::new(p2), Box::new(q2)),
+        ),
+{
+    let e = Exp::PtrEq(Box::new(p), Box::new(q));
+    let r = Exp::PtrEq(Box::new(p2), Box::new(q2));
+    assert forall|c: Cert, n: nat, g: Seq<Ty>|
+        exp_ok(e, c, n, g) implies #[trigger] exp_ok(r, c, n, g) by {
+        // { the same types, and nil where there was nil }
+        if pty(p, c, n, g) is Some {
+            assert(pty(p2, c, n, g) == pty(p, c, n, g));
+        }
+        if pty(q, c, n, g) is Some {
+            assert(pty(q2, c, n, g) == pty(q, c, n, g));
+        }
+    }
+}
+
+pub proof fn lemma_keeps_pexp_refl(p: PExp)
+    ensures
+        keeps_pexp(p, p),
+{
+}
+
+pub proof fn lemma_keeps_pexp_load(a: Addr, a2: Addr)
+    requires
+        keeps_addr(a, a2),
+    ensures
+        keeps_pexp(PExp::Load(Box::new(a)), PExp::Load(Box::new(a2))),
+{
+    let p = PExp::Load(Box::new(a));
+    let r = PExp::Load(Box::new(a2));
+    assert forall|c: Cert, n: nat, g: Seq<Ty>|
+        pty(p, c, n, g) is Some implies #[trigger] pty(r, c, n, g) == pty(
+        p,
+        c,
+        n,
+        g,
+    ) by {
+        assert(addr_ty(a2, c, n, g) == addr_ty(a, c, n, g));
+    }
+}
+
+pub proof fn lemma_keeps_addr_field(p: PExp, p2: PExp, k: u32)
+    requires
+        keeps_pexp(p, p2),
+    ensures
+        keeps_addr(Addr::Field(p, k), Addr::Field(p2, k)),
+{
+    assert forall|c: Cert, n: nat, g: Seq<Ty>|
+        addr_ty(Addr::Field(p, k), c, n, g) is Some implies #[trigger] addr_ty(
+        Addr::Field(p2, k),
+        c,
+        n,
+        g,
+    ) == addr_ty(Addr::Field(p, k), c, n, g) by {
+        assert(pty(p2, c, n, g) == pty(p, c, n, g));
+    }
+}
+
+pub proof fn lemma_keeps_addr_elem(p: PExp, p2: PExp, i: Exp, i2: Exp)
+    requires
+        keeps_pexp(p, p2),
+        keeps_exp(i, i2),
+    ensures
+        keeps_addr(Addr::Elem(p, i), Addr::Elem(p2, i2)),
+{
+    assert forall|c: Cert, n: nat, g: Seq<Ty>|
+        addr_ty(Addr::Elem(p, i), c, n, g) is Some implies #[trigger] addr_ty(
+        Addr::Elem(p2, i2),
+        c,
+        n,
+        g,
+    ) == addr_ty(Addr::Elem(p, i), c, n, g) by {
+        assert(pty(p2, c, n, g) == pty(p, c, n, g));
+        assert(exp_ok(i2, c, n, g));
+    }
+}
+
+pub proof fn lemma_keeps_arg_int(e: Exp, e2: Exp)
+    requires
+        keeps_exp(e, e2),
+    ensures
+        keeps_arg(Arg::Int(e), Arg::Int(e2)),
+{
+    assert forall|c: Cert, n: nat, g: Seq<Ty>, t: Ty|
+        arg_has(Arg::Int(e), t, c, n, g) implies #[trigger] arg_has(
+        Arg::Int(e2),
+        t,
+        c,
+        n,
+        g,
+    ) by {
+        assert(exp_ok(e2, c, n, g));
+    }
+}
+
+pub proof fn lemma_keeps_arg_ptr(p: PExp, p2: PExp)
+    requires
+        keeps_pexp(p, p2),
+    ensures
+        keeps_arg(Arg::Ptr(p), Arg::Ptr(p2)),
+{
+    assert forall|c: Cert, n: nat, g: Seq<Ty>, t: Ty|
+        arg_has(Arg::Ptr(p), t, c, n, g) implies #[trigger] arg_has(
+        Arg::Ptr(p2),
+        t,
+        c,
+        n,
+        g,
+    ) by {
+        if p != PExp::Nil {
+            assert(pty(p2, c, n, g) == pty(p, c, n, g));
+        }
+    }
+}
+
+pub proof fn lemma_keeps_args_refl(a: Args)
+    ensures
+        keeps_args(a, a),
+{
+}
+
+pub proof fn lemma_keeps_args_cons(x: Arg, x2: Arg, r: Args, r2: Args)
+    requires
+        keeps_arg(x, x2),
+        keeps_args(r, r2),
+    ensures
+        keeps_args(Args::Cons(x, Box::new(r)), Args::Cons(x2, Box::new(r2))),
+{
+    let a = Args::Cons(x, Box::new(r));
+    let a2 = Args::Cons(x2, Box::new(r2));
+    assert forall|c: Cert, n: nat, g: Seq<Ty>, ts: Seq<Ty>|
+        args_have(a, ts, c, n, g) implies #[trigger] args_have(
+        a2,
+        ts,
+        c,
+        n,
+        g,
+    ) by {
+        // { the first argument, then the rest }
+        assert(arg_has(x2, ts[0], c, n, g));
+        assert(args_have(r2, ts.drop_first(), c, n, g));
+    }
+}
+
+// ----- statements --------------------------------------------------------
+
+pub proof fn lemma_keeps_shapes_refl(s: Stm)
+    ensures
+        keeps_shapes(s, s),
+{
+}
+
+pub proof fn lemma_keeps_shapes_trans(s: Stm, q: Stm, r: Stm)
+    requires
+        keeps_shapes(s, q),
+        keeps_shapes(q, r),
+    ensures
+        keeps_shapes(s, r),
+{
+    assert forall|c: Cert, n: nat, g: Seq<Ty>|
+        stm_ok(s, c, n, g) implies #[trigger] stm_ok(r, c, n, g) by {
+        assert(stm_ok(q, c, n, g));
+    }
+}
+
+/// `Nop` can replace anything.
+pub proof fn lemma_keeps_shapes_nop(s: Stm)
+    ensures
+        keeps_shapes(s, Stm::Nop),
+{
+}
+
+pub proof fn lemma_keeps_shapes_seq(a: Stm, a2: Stm, b: Stm, b2: Stm)
+    requires
+        keeps_shapes(a, a2),
+        keeps_shapes(b, b2),
+    ensures
+        keeps_shapes(
+            Stm::Seq(Box::new(a), Box::new(b)),
+            Stm::Seq(Box::new(a2), Box::new(b2)),
+        ),
+{
+    let s = Stm::Seq(Box::new(a), Box::new(b));
+    let r = Stm::Seq(Box::new(a2), Box::new(b2));
+    assert forall|c: Cert, n: nat, g: Seq<Ty>|
+        stm_ok(s, c, n, g) implies #[trigger] stm_ok(r, c, n, g) by {
+        assert(stm_ok(a2, c, n, g) && stm_ok(b2, c, n, g));
+    }
+}
+
+/// Either part of a sequence can replace it.
+pub proof fn lemma_keeps_shapes_seq_part(a: Stm, b: Stm)
+    ensures
+        keeps_shapes(Stm::Seq(Box::new(a), Box::new(b)), a),
+        keeps_shapes(Stm::Seq(Box::new(a), Box::new(b)), b),
+{
+}
+
+pub proof fn lemma_keeps_shapes_if(
+    e: Exp,
+    e2: Exp,
+    a: Stm,
+    a2: Stm,
+    b: Stm,
+    b2: Stm,
+)
+    requires
+        keeps_exp(e, e2),
+        keeps_shapes(a, a2),
+        keeps_shapes(b, b2),
+    ensures
+        keeps_shapes(
+            Stm::If(e, Box::new(a), Box::new(b)),
+            Stm::If(e2, Box::new(a2), Box::new(b2)),
+        ),
+{
+    let s = Stm::If(e, Box::new(a), Box::new(b));
+    let r = Stm::If(e2, Box::new(a2), Box::new(b2));
+    assert forall|c: Cert, n: nat, g: Seq<Ty>|
+        stm_ok(s, c, n, g) implies #[trigger] stm_ok(r, c, n, g) by {
+        assert(exp_ok(e2, c, n, g));
+        assert(stm_ok(a2, c, n, g) && stm_ok(b2, c, n, g));
+    }
+}
+
+/// Either branch can replace an `If`.
+pub proof fn lemma_keeps_shapes_if_branch(e: Exp, a: Stm, b: Stm)
+    ensures
+        keeps_shapes(Stm::If(e, Box::new(a), Box::new(b)), a),
+        keeps_shapes(Stm::If(e, Box::new(a), Box::new(b)), b),
+{
+}
+
+pub proof fn lemma_keeps_shapes_while(e: Exp, e2: Exp, b: Stm, b2: Stm)
+    requires
+        keeps_exp(e, e2),
+        keeps_shapes(b, b2),
+    ensures
+        keeps_shapes(
+            Stm::While(e, Box::new(b)),
+            Stm::While(e2, Box::new(b2)),
+        ),
+{
+    let s = Stm::While(e, Box::new(b));
+    let r = Stm::While(e2, Box::new(b2));
+    assert forall|c: Cert, n: nat, g: Seq<Ty>|
+        stm_ok(s, c, n, g) implies #[trigger] stm_ok(r, c, n, g) by {
+        assert(exp_ok(e2, c, n, g) && stm_ok(b2, c, n, g));
+    }
+}
+
+pub proof fn lemma_keeps_shapes_move(t: Temp, e: Exp, e2: Exp)
+    requires
+        keeps_exp(e, e2),
+    ensures
+        keeps_shapes(Stm::Move(t, e), Stm::Move(t, e2)),
+{
+    assert forall|c: Cert, n: nat, g: Seq<Ty>|
+        stm_ok(Stm::Move(t, e), c, n, g) implies #[trigger] stm_ok(
+        Stm::Move(t, e2),
+        c,
+        n,
+        g,
+    ) by {
+        assert(exp_ok(e2, c, n, g));
+    }
+}
+
+pub proof fn lemma_keeps_shapes_pmove(x: Temp, p: PExp, p2: PExp)
+    requires
+        keeps_pexp(p, p2),
+    ensures
+        keeps_shapes(Stm::PMove(x, p), Stm::PMove(x, p2)),
+{
+    assert forall|c: Cert, n: nat, g: Seq<Ty>|
+        stm_ok(Stm::PMove(x, p), c, n, g) implies #[trigger] stm_ok(
+        Stm::PMove(x, p2),
+        c,
+        n,
+        g,
+    ) by {
+        if p != PExp::Nil {
+            assert(pty(p2, c, n, g) == pty(p, c, n, g));
+        }
+    }
+}
+
+pub proof fn lemma_keeps_shapes_store(a: Addr, a2: Addr, v: Arg, v2: Arg)
+    requires
+        keeps_addr(a, a2),
+        keeps_arg(v, v2),
+    ensures
+        keeps_shapes(Stm::Store(a, v), Stm::Store(a2, v2)),
+{
+    assert forall|c: Cert, n: nat, g: Seq<Ty>|
+        stm_ok(Stm::Store(a, v), c, n, g) implies #[trigger] stm_ok(
+        Stm::Store(a2, v2),
+        c,
+        n,
+        g,
+    ) by {
+        // { the place has its type, and the value too }
+        let t = addr_ty(a, c, n, g)->Some_0;
+        assert(addr_ty(a2, c, n, g) == Some(t));
+        assert(arg_has(v2, t, c, n, g));
+    }
+}
+
+pub proof fn lemma_keeps_shapes_call(
+    d: Option<Dst>,
+    k: FunId,
+    a: Args,
+    a2: Args,
+)
+    requires
+        keeps_args(a, a2),
+    ensures
+        keeps_shapes(Stm::Call(d, k, a), Stm::Call(d, k, a2)),
+{
+    assert forall|c: Cert, n: nat, g: Seq<Ty>|
+        stm_ok(Stm::Call(d, k, a), c, n, g) implies #[trigger] stm_ok(
+        Stm::Call(d, k, a2),
+        c,
+        n,
+        g,
+    ) by {
+        assert(args_have(a2, c.funs@[k as int].params@, c, n, g));
+    }
+}
+
+pub proof fn lemma_keeps_shapes_rtcall(d: Option<Dst>, f: Rt, a: Args, a2: Args)
+    requires
+        keeps_args(a, a2),
+    ensures
+        keeps_shapes(Stm::RtCall(d, f, a), Stm::RtCall(d, f, a2)),
+{
+    assert forall|c: Cert, n: nat, g: Seq<Ty>|
+        stm_ok(Stm::RtCall(d, f, a), c, n, g) implies #[trigger] stm_ok(
+        Stm::RtCall(d, f, a2),
+        c,
+        n,
+        g,
+    ) by {
+        // { the arguments keep whichever types the call needs }
+        let ts = str_tys(rt_params(f));
+        assert(args_have(a, ts, c, n, g) ==> args_have(a2, ts, c, n, g));
+        if let Some(Dst::Ptr(x)) = d {
+            if let Some(t) = ptr_ty(g, x) {
+                match shape_of(c, t) {
+                    Some(Shape::Record(fs)) => {
+                        assert(args_have(a, fs@, c, n, g) ==> args_have(
+                            a2,
+                            fs@,
+                            c,
+                            n,
+                            g,
+                        ));
+                    },
+                    Some(Shape::Array(e)) => {
+                        let ts2 = seq![Ty::Int, e];
+                        assert(args_have(a, ts2, c, n, g) ==> args_have(
+                            a2,
+                            ts2,
+                            c,
+                            n,
+                            g,
+                        ));
+                    },
+                    None => {},
+                }
+            }
+        }
+    }
+}
+
+/// A program whose main statement, function bodies and results keep the
+/// types of the old ones, with the same parameters and string literals,
+/// is well-typed wherever the old one is.
+pub proof fn lemma_keeps_shapes_prog(p: Prog, q: Prog)
+    requires
+        q.strs@.len() == p.strs@.len(),
+        q.funs@.len() == p.funs@.len(),
+        keeps_shapes(p.main, q.main),
+        forall|k: int|
+            0 <= k < p.funs@.len() ==> #[trigger] q.funs@[k].params@
+                == p.funs@[k].params@,
+        forall|k: int|
+            0 <= k < p.funs@.len() ==> #[trigger] keeps_shapes(
+                p.funs@[k].body,
+                q.funs@[k].body,
+            ),
+        forall|k: int|
+            0 <= k < p.funs@.len() ==> #[trigger] keeps_arg(
+                p.funs@[k].result,
+                q.funs@[k].result,
+            ),
+    ensures
+        forall|c: Cert| shapes_ok(p, c) ==> #[trigger] shapes_ok(q, c),
+{
+    assert forall|c: Cert| shapes_ok(p, c) implies #[trigger] shapes_ok(
+        q,
+        c,
+    ) by {
+        let n = p.strs@.len();
+        assert(stm_ok(q.main, c, n, c.main@));
+        assert forall|k: int| 0 <= k < q.funs@.len() implies #[trigger] fun_ok(
+            q.funs@[k],
+            c.funs@[k],
+            c,
+            n,
+        ) by {
+            // { the same parameters; a body and a result that keep the types }
+            let (f, f2, ft) = (p.funs@[k], q.funs@[k], c.funs@[k]);
+            assert(fun_ok(f, ft, c, n));
+            assert(f2.params@ == f.params@);
+            assert(keeps_shapes(f.body, f2.body));
+            assert(stm_ok(f2.body, c, n, ft.ptrs@));
+            assert(keeps_arg(f.result, f2.result));
+            assert(arg_has(f2.result, ft.result, c, n, ft.ptrs@));
+        }
+    }
 }
 
 } // verus!
