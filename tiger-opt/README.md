@@ -19,8 +19,8 @@ The optimiser is optional. It is proved to produce an IR program
 *equivalent* to its input, so a correct codegen gives LLVM IR with the same
 behaviour whether or not the optimiser runs. Codegen is verified against
 a model of the LLVM subset it emits (`src/lir.rs`). So far it covers
-straight-line integer code without memory; lowering from the AST does not
-exist yet.
+integer code with structured control flow, without calls or memory;
+lowering from the AST does not exist yet.
 
 ## The IR
 
@@ -235,10 +235,10 @@ larger.
 Faults are observable, so a rule may not remove one. `(a/b) * 0` is
 therefore left alone, because `b` may be zero, and so is `a[i] * 0`,
 because the access may meet `nil` or an index outside the array.
-Comparing pointers cannot fault, so `PtrEq(p, q) * 0` becomes `0`. Under `Trap`, `x+1` can
-fault too, so `(x+1) * 0` is kept as well. For the same reason
-reassociation needs `Wrap`: under `Trap`, `(MAX + 1) + -1` faults but
-`MAX + 0` does not.
+Comparing pointers cannot fault, so `PtrEq(p, q) * 0` becomes `0`.
+Under `Trap`, `x+1` can fault too, so `(x+1) * 0` is kept as well. For
+the same reason reassociation needs `Wrap`: under `Trap`,
+`(MAX + 1) + -1` faults but `MAX + 0` does not.
 
 **FoldBranches** reduces `If` on a constant to the branch taken. It only
 does this when the constant fits `W`, since `2^32` is `0` on a 32-bit
@@ -313,11 +313,18 @@ wraps.
 | `Select`          | `icmp ne 0` + `select`                               |
 | `Guard`           | `icmp ne 0` + `br` to a call of the runtime's        |
 |                   | `noreturn` error handler                             |
+| `Br`, `CondBr`    | `br`, and `icmp ne 0` + `br i1` (block terminators)  |
+| `Ret`             | `ret` (block terminator)                             |
+
+A function is a control-flow graph: basic blocks of instructions, each
+ended by a terminator. `run_cfg` runs it, with a unit of fuel per jump so
+that a loop that never ends runs out of every fuel. The model has no
+pointers, loads or stores yet.
 
 `src/codegen.rs` translates integer expressions that do not touch memory
 or pointers, and straight-line statements (`Nop`, `Move`, `Seq`), to one
-basic block. The model has no pointers, loads or stores yet. Under `Trap`, `+ - *`
-use the overflow intrinsics and a guard. Division guards against zero,
+basic block. Under `Trap`, `+ - *` use the overflow intrinsics and a
+guard. Division guards against zero,
 then replaces a divisor of `-1` by `1` with `select` before the `sdiv`,
 and selects `0 - x` for `x / -1`. That negation wraps or traps like any
 other overflow, so `sdiv` never meets its undefined cases.
@@ -337,7 +344,32 @@ state:
 - ends in a state that agrees with the IR's on every integer temporary
   and on memory, or faults with the same error.
 
-`If`, `While` and `Break` (a control-flow graph) are next.
+`src/cfg.rs` translates structured statements (`If`, `While`, `Break`
+around straight-line code) to a control-flow graph. The code for a
+statement takes consecutive blocks: straight-line code is one block that
+jumps on; `If` and `While` start with a block that computes the condition
+and branches; the body of a `While` jumps back to that block; and
+`Break(n)` jumps to the exit of the `n + 1`-th enclosing loop. As in
+CompCert, the proof has two steps. `stm_cfg_ok` states what the blocks
+hold for a statement, and `compile_cfg` is proved to build blocks of
+which it holds. `lemma_cfg` proves that such blocks run as the statement
+does: from the block where its code starts, they reach the block where
+the next code starts (or the exit of a loop) in a state that agrees with
+the IR's, or fault in the same way, or run out of fuel when the IR does.
+
+The IR and the graph need different fuel. A `While` uses fuel per
+iteration and passes the rest to its body, so fuel bounds the iterations
+of each loop; the graph uses fuel per jump, so fuel bounds the jumps in
+total. `theorem_cfg_correct` relates them in both directions. Started
+from the IR's state, the graph:
+
+- **never has undefined behaviour**;
+- when it ends with some fuel, the IR ends the same way with that fuel:
+  returns in an agreeing state, or faults with the same error;
+- when the IR ends, ends the same way with enough fuel, and when the IR
+  runs out of fuel, runs out of the same fuel;
+
+so the two also diverge together.
 
 ## Executable tests
 
@@ -373,12 +405,17 @@ result, the string functions against the manual (`substring`'s range,
 prefix first), and `getchar` at the end of the input. If `FoldBranches`
 dropped `print`, both random tests would fail.
 
-`tests/codegen.rs` runs generated blocks on a separate interpreter
-written from the LLVM Language Reference, on integer code. That interpreter reports
-`sdiv`'s undefined cases. The test compares its results with the IR on
-random straight-line programs in all four modes. If the `select` that
-keeps `-1` away from `sdiv` is removed, the test reports
-`sdiv overflow`.
+`tests/codegen.rs` runs generated code on a separate interpreter written
+from the LLVM Language Reference, on integer code. That interpreter
+reports `sdiv`'s undefined cases. The test compares its results with the
+IR on random straight-line programs in all four modes. If the `select`
+that keeps `-1` away from `sdiv` is removed, the test reports
+`sdiv overflow`. Another test runs control-flow graphs of random
+structured programs (nested loops, `break`s out of one or two loops,
+loops that only a `break` or the fuel ends) and checks each claim of
+`theorem_cfg_correct` against the IR, with several fuels. It fails if
+the `while` block's branch targets are swapped, or if `Break(n)` always
+leaves the innermost loop.
 
 ## Limitations
 
@@ -386,9 +423,10 @@ keeps `-1` away from `sdiv` is removed, the test reports
   structured control flow, calls of Tiger functions and the runtime
   library. Variables of enclosing functions and escaping variables are
   not in it yet. There is no lowering from the checked AST yet.
-- Codegen covers straight-line integer code only, without memory or
-  calls. The emitter from the model to inkwell is not written yet: it
-  waits for LLVM in the dev shell (nixos-26.11).
+- Codegen covers integer code with structured control flow, without
+  memory or calls; it compiles a statement, not yet a function with
+  parameters. The emitter from the model to inkwell is not written yet:
+  it waits for LLVM in the dev shell (nixos-26.11).
 - The model's memory is unbounded; the runtime's heap cap and the stack
   are resource assumptions (`RUNTIME_SPEC.md` §6).
 - The trusted base is Verus/Z3, the `vstd` axioms, and the claim that

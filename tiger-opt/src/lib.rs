@@ -16,9 +16,13 @@
 //! - [`wf`]: what the type checker guarantees, stated on the IR, with a
 //!   checker for lowered programs
 //! - [`lir`]: a model of the LLVM IR subset that code generation emits
-//! - [`codegen`]: translation from the IR to that model
+//! - [`codegen`]: translation from the IR to that model: expressions and
+//!   straight-line code to basic blocks
+//! - [`cfg`]: translation of structured control flow (`If`, `While`,
+//!   `Break`) to a control-flow graph of those blocks
 //!
 //! See `README.md` for what is proved.
+pub mod cfg;
 pub mod codegen;
 pub mod fold;
 pub mod ir;

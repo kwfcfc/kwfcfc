@@ -1,0 +1,1107 @@
+//! Verified translation of structured statements to a control-flow graph
+//! of basic blocks (`lir::BasicBlock`).
+//!
+//! The code for a statement takes `nblocks(s)` consecutive blocks:
+//!
+//! - straight-line code is one block (`codegen::compile_stm`) that ends
+//!   by jumping on;
+//! - `If(c, a, b)` is a block that computes `c` and branches to the code
+//!   for `a` or for `b`, which follow it;
+//! - `While(c, b)` is a block that computes `c` and branches to the code
+//!   for `b`, which follows it and jumps back, or out of the loop;
+//! - `Break(n)` is a jump to the exit of the `n + 1`-th enclosing loop.
+//!
+//! As in CompCert, the proof has two steps.  `stm_cfg_ok(s, bs, e, next,
+//! brk)` says what the blocks hold: code for `s` from block `e` that jumps
+//! to `next` when `s` finishes and to `brk[n]` on `Break(n)`.
+//! `compile_cfg` builds blocks of which this holds (the structure), and
+//! `lemma_cfg` shows that such blocks run as `s` does (the meaning).
+//!
+//! The IR and the control-flow graph need different fuel.  `While` uses a
+//! unit per iteration, and the body gets what is left, so fuel bounds the
+//! iterations of each loop; the graph uses a unit per jump, so fuel bounds
+//! the jumps in total.  `theorem_cfg_correct` therefore relates them in
+//! both directions: the graph never has undefined behaviour; when it ends
+//! with some fuel, the IR ends the same way with that fuel; and when the
+//! IR ends, the graph ends the same way with enough fuel.  So the two also
+//! diverge together.
+use crate::codegen::*;
+use crate::ir::*;
+use crate::lir::*;
+#[allow(unused_imports)] // used only in specifications and proofs
+use crate::sem::*;
+use vstd::prelude::*;
+
+verus! {
+
+// ===== where the code goes ==============================================
+
+/// How many blocks the code for `s` takes.
+pub open spec fn nblocks(s: Stm) -> nat
+    decreases s,
+{
+    if straight(s) {
+        1
+    } else {
+        match s {
+            Stm::Seq(a, b) => nblocks(*a) + nblocks(*b),
+            Stm::If(_, a, b) => 1 + nblocks(*a) + nblocks(*b),
+            Stm::While(_, b) => 1 + nblocks(*b),
+            _ => 1,
+        }
+    }
+}
+
+/// The instructions `is` compute `c` into `o` from every state.
+pub open spec fn cond_ok(
+    c: Exp,
+    is: Seq<Instr>,
+    o: Opd,
+    base: Reg,
+    mode: Mode,
+) -> bool {
+    forall|st: Env|
+        #[trigger] computes(is, st, o, eval(c, st, mode), base, mode.width)
+}
+
+/// The blocks `bs` hold code for `s` from block `e` on: it jumps to `next`
+/// when `s` finishes, and to `brk[n]` on `Break(n)`.  The temporaries of
+/// `s` are the registers below `base`.
+pub open spec fn stm_cfg_ok(
+    s: Stm,
+    bs: Seq<BasicBlock>,
+    e: Label,
+    next: Label,
+    brk: Seq<Label>,
+    base: Reg,
+    mode: Mode,
+) -> bool
+    decreases s,
+{
+    let blk = bs[e as int];
+    &&& (e as int) < bs.len()
+    &&& if straight(s) {
+        blk.term == Term::Br(next) && stm_code_ok(s, blk.instrs@, base, mode)
+    } else {
+        match s {
+            Stm::Seq(a, b) => {
+                let m = e as nat + nblocks(*a);
+                &&& m <= u32::MAX
+                &&& stm_cfg_ok(*a, bs, e, m as Label, brk, base, mode)
+                &&& stm_cfg_ok(*b, bs, m as Label, next, brk, base, mode)
+            },
+            Stm::If(c, a, b) => {
+                let (la, lb) = (e as nat + 1, e as nat + 1 + nblocks(*a));
+                &&& lb <= u32::MAX
+                &&& exp_below(c, base)
+                &&& match blk.term {
+                    Term::CondBr(o, l1, l2) => {
+                        &&& l1 == la as Label
+                        &&& l2 == lb as Label
+                        &&& cond_ok(c, blk.instrs@, o, base, mode)
+                    },
+                    _ => false,
+                }
+                &&& stm_cfg_ok(*a, bs, la as Label, next, brk, base, mode)
+                &&& stm_cfg_ok(*b, bs, lb as Label, next, brk, base, mode)
+            },
+            Stm::While(c, b) => {
+                let lb = e as nat + 1;
+                // the body jumps back to `e` when it finishes, and its
+                // `Break(0)` leaves the loop
+                let brk2 = seq![next] + brk;
+                &&& lb <= u32::MAX
+                &&& exp_below(c, base)
+                &&& match blk.term {
+                    Term::CondBr(o, l1, l2) => {
+                        &&& l1 == lb as Label
+                        &&& l2 == next
+                        &&& cond_ok(c, blk.instrs@, o, base, mode)
+                    },
+                    _ => false,
+                }
+                &&& stm_cfg_ok(*b, bs, lb as Label, e, brk2, base, mode)
+            },
+            Stm::Break(n) => {
+                &&& (n as int) < brk.len()
+                &&& blk.instrs@.len() == 0
+                &&& blk.term == Term::Br(brk[n as int])
+            },
+            _ => false,
+        }
+    }
+}
+
+/// Code at blocks that `bs2` keeps is still there.
+pub proof fn lemma_cfg_ok_extend(
+    s: Stm,
+    bs: Seq<BasicBlock>,
+    bs2: Seq<BasicBlock>,
+    e: Label,
+    next: Label,
+    brk: Seq<Label>,
+    base: Reg,
+    mode: Mode,
+)
+    requires
+        stm_cfg_ok(s, bs, e, next, brk, base, mode),
+        bs2.len() >= bs.len(),
+        forall|l: int| 0 <= l < bs.len() ==> bs2[l] == bs[l],
+    ensures
+        stm_cfg_ok(s, bs2, e, next, brk, base, mode),
+    decreases s,
+{
+    assert(bs2[e as int] == bs[e as int]);
+    if !straight(s) {
+        match s {
+            Stm::Seq(a, b) => {
+                let m = (e as nat + nblocks(*a)) as Label;
+                lemma_cfg_ok_extend(*a, bs, bs2, e, m, brk, base, mode);
+                lemma_cfg_ok_extend(*b, bs, bs2, m, next, brk, base, mode);
+            },
+            Stm::If(_, a, b) => {
+                let la = (e as nat + 1) as Label;
+                let lb = (e as nat + 1 + nblocks(*a)) as Label;
+                lemma_cfg_ok_extend(*a, bs, bs2, la, next, brk, base, mode);
+                lemma_cfg_ok_extend(*b, bs, bs2, lb, next, brk, base, mode);
+            },
+            Stm::While(_, b) => {
+                let lb = (e as nat + 1) as Label;
+                let brk2 = seq![next] + brk;
+                lemma_cfg_ok_extend(*b, bs, bs2, lb, e, brk2, base, mode);
+            },
+            _ => {},
+        }
+    }
+}
+
+// ===== how the code runs ================================================
+
+/// From block `e` in state `st`, the code gets to block `l` in state `st2`
+/// after `k` jumps: with fuel `g >= k`, running from `e` is running from
+/// `l` with fuel `g - k`.
+pub open spec fn reaches(
+    bs: Seq<BasicBlock>,
+    e: Label,
+    st: Env,
+    k: nat,
+    l: Label,
+    st2: Env,
+    w: Width,
+) -> bool {
+    forall|g: nat|
+        g >= k ==> #[trigger] run_cfg(bs, e, st, g, w) == run_cfg(
+            bs,
+            l,
+            st2,
+            (g - k) as nat,
+            w,
+        )
+}
+
+/// From block `e` in state `st`, the code faults with `x` given fuel `k`
+/// or more.
+pub open spec fn faults_after(
+    bs: Seq<BasicBlock>,
+    e: Label,
+    st: Env,
+    k: nat,
+    x: Fault,
+    w: Width,
+) -> bool {
+    forall|g: nat|
+        g >= k ==> #[trigger] run_cfg(bs, e, st, g, w) == CRes::Fault(x)
+}
+
+/// From block `e` in state `st`, the code runs out of fuel `f` or less.
+pub open spec fn times_out(
+    bs: Seq<BasicBlock>,
+    e: Label,
+    st: Env,
+    f: nat,
+    w: Width,
+) -> bool {
+    forall|g: nat|
+        g <= f ==> #[trigger] run_cfg(bs, e, st, g, w) == CRes::Timeout
+}
+
+/// The code from block `e`, started in `st`, does what the IR outcome `o`
+/// with fuel `f` says: it reaches `next` (or `brk[n]`) after `k` jumps in
+/// a state `st2` that agrees with the IR's, faults the same way, or runs
+/// out of fuel `f` or less.
+pub open spec fn follows(
+    o: Outcome,
+    bs: Seq<BasicBlock>,
+    e: Label,
+    next: Label,
+    brk: Seq<Label>,
+    st: Env,
+    f: nat,
+    k: nat,
+    st2: Env,
+    base: Reg,
+    w: Width,
+) -> bool {
+    match o {
+        Outcome::Done(env2) => {
+            &&& agree(env2, st2, base, w)
+            &&& reaches(bs, e, st, k, next, st2, w)
+        },
+        Outcome::Break(n, env2) => {
+            &&& n < brk.len()
+            &&& agree(env2, st2, base, w)
+            &&& reaches(bs, e, st, k, brk[n as int], st2, w)
+        },
+        Outcome::Fault(x, _) => faults_after(bs, e, st, k, x, w),
+        Outcome::Timeout(_) => times_out(bs, e, st, f, w),
+        // no runtime call is compiled yet
+        Outcome::Exit(_, _) => false,
+    }
+}
+
+/// A block that ends in `st1` and jumps: one jump on, at its target.
+proof fn lemma_jump(bs: Seq<BasicBlock>, l: Label, st: Env, st1: Env, w: Width)
+    requires
+        (l as int) < bs.len(),
+        run(bs[l as int].instrs@, st, w) == LRes::Ok(st1),
+        !(bs[l as int].term is Ret),
+    ensures
+        reaches(bs, l, st, 1, target(bs[l as int].term, st1, w), st1, w),
+        run_cfg(bs, l, st, 0, w) == CRes::Timeout,
+{
+}
+
+proof fn lemma_reaches_trans(
+    bs: Seq<BasicBlock>,
+    e: Label,
+    st: Env,
+    k1: nat,
+    m: Label,
+    st1: Env,
+    k2: nat,
+    l: Label,
+    st2: Env,
+    w: Width,
+)
+    requires
+        reaches(bs, e, st, k1, m, st1, w),
+        reaches(bs, m, st1, k2, l, st2, w),
+    ensures
+        reaches(bs, e, st, k1 + k2, l, st2, w),
+{
+    assert forall|g: nat| g >= k1 + k2 implies #[trigger] run_cfg(
+        bs,
+        e,
+        st,
+        g,
+        w,
+    ) == run_cfg(bs, l, st2, (g - (k1 + k2)) as nat, w) by {
+        let (g1, g2) = ((g - k1) as nat, (g - k1 - k2) as nat);
+        assert(run_cfg(bs, e, st, g, w) == run_cfg(bs, m, st1, g1, w));
+        assert(run_cfg(bs, m, st1, g1, w) == run_cfg(bs, l, st2, g2, w));
+    }
+}
+
+/// The code from `e` gets to `m` in `k1` jumps, and from there it runs out
+/// of fuel `f2` or less: then it runs out of fuel `f <= f2 + k1` or less
+/// from `e`.
+proof fn lemma_reaches_timeout(
+    bs: Seq<BasicBlock>,
+    e: Label,
+    st: Env,
+    k1: nat,
+    m: Label,
+    st1: Env,
+    f2: nat,
+    f: nat,
+    w: Width,
+)
+    requires
+        reaches(bs, e, st, k1, m, st1, w),
+        times_out(bs, m, st1, f2, w),
+        f <= f2 + k1,
+    ensures
+        times_out(bs, e, st, f, w),
+{
+    assert forall|g: nat| g <= f implies #[trigger] run_cfg(bs, e, st, g, w)
+        == CRes::Timeout by {
+        if g >= k1 {
+            // { at `m` with fuel g - k1 <= f2 }
+            let g1 = (g - k1) as nat;
+            assert(run_cfg(bs, e, st, g, w) == run_cfg(bs, m, st1, g1, w));
+            assert(run_cfg(bs, m, st1, g1, w) == CRes::Timeout);
+        } else if !(run_cfg(bs, e, st, g, w) is Timeout) {
+            // a run that ended with g would end the same way with k1, but
+            // with k1 it is at `m` with no fuel left
+            lemma_run_cfg_mono(bs, e, st, g, k1, w);
+            assert(run_cfg(bs, e, st, k1, w) == run_cfg(bs, m, st1, 0, w));
+            assert(run_cfg(bs, m, st1, 0, w) == CRes::Timeout);
+        }
+    }
+}
+
+/// After `k1` jumps from `e` to `m`, the code from `m` follows `o`; then
+/// the code from `e` follows `o` too, `k1` jumps later, with fuel up to
+/// `f <= f2 + k1`.
+proof fn lemma_follows_after(
+    o: Outcome,
+    bs: Seq<BasicBlock>,
+    e: Label,
+    st: Env,
+    k1: nat,
+    m: Label,
+    st1: Env,
+    next: Label,
+    brk: Seq<Label>,
+    f2: nat,
+    f: nat,
+    k: nat,
+    st2: Env,
+    base: Reg,
+    w: Width,
+)
+    requires
+        reaches(bs, e, st, k1, m, st1, w),
+        follows(o, bs, m, next, brk, st1, f2, k, st2, base, w),
+        f <= f2 + k1,
+    ensures
+        follows(o, bs, e, next, brk, st, f, k1 + k, st2, base, w),
+{
+    match o {
+        Outcome::Done(_) => {
+            lemma_reaches_trans(bs, e, st, k1, m, st1, k, next, st2, w);
+        },
+        Outcome::Break(n, _) => {
+            let l = brk[n as int];
+            lemma_reaches_trans(bs, e, st, k1, m, st1, k, l, st2, w);
+        },
+        Outcome::Fault(x, _) => {
+            assert forall|g: nat| g >= k1 + k implies #[trigger] run_cfg(
+                bs,
+                e,
+                st,
+                g,
+                w,
+            ) == CRes::Fault(x) by {
+                let g1 = (g - k1) as nat;
+                assert(run_cfg(bs, e, st, g, w) == run_cfg(bs, m, st1, g1, w));
+                assert(run_cfg(bs, m, st1, g1, w) == CRes::Fault(x));
+            }
+        },
+        Outcome::Timeout(_) => {
+            lemma_reaches_timeout(bs, e, st, k1, m, st1, f2, f, w);
+        },
+        Outcome::Exit(_, _) => {},
+    }
+}
+
+/// **Blocks that hold code for `s` run as `s` does**: from a state that
+/// agrees with the IR's, the run from `e` follows the IR's outcome with
+/// fuel `f` (`follows`).  The result is the number of jumps and the state
+/// in which the code reaches `next` or `brk[n]`.
+pub proof fn lemma_cfg(
+    s: Stm,
+    bs: Seq<BasicBlock>,
+    e: Label,
+    next: Label,
+    brk: Seq<Label>,
+    base: Reg,
+    mode: Mode,
+    env: Env,
+    st: Env,
+    f: nat,
+    fs: Seq<Fun>,
+) -> (r: (nat, Env))
+    requires
+        stm_cfg_ok(s, bs, e, next, brk, base, mode),
+        agree(env, st, base, mode.width),
+    ensures
+        follows(
+            exec(s, env, f, mode, fs),
+            bs,
+            e,
+            next,
+            brk,
+            st,
+            f,
+            r.0,
+            r.1,
+            base,
+            mode.width,
+        ),
+    decreases f, s,
+{
+    let w = mode.width;
+    let blk = bs[e as int];
+    if straight(s) {
+        // one block, then a jump to `next`
+        assert(stm_code_ok_at(s, blk.instrs@, base, mode, env, st, f, fs));
+        if let Outcome::Done(_) = exec(s, env, f, mode, fs) {
+            let st2 = run(blk.instrs@, st, w)->Ok_0;
+            lemma_jump(bs, e, st, st2, w);
+            return (1, st2);
+        }
+        return (0, st);
+    }
+    match s {
+        Stm::Seq(a, b) => {
+            let m = (e as nat + nblocks(*a)) as Label;
+            let (ka, sa) = lemma_cfg(
+                *a,
+                bs,
+                e,
+                m,
+                brk,
+                base,
+                mode,
+                env,
+                st,
+                f,
+                fs,
+            );
+            if let Outcome::Done(env1) = exec(*a, env, f, mode, fs) {
+                // { at `m` in sa, which agrees with env1 }; then `b`
+                let (kb, sb) = lemma_cfg(
+                    *b,
+                    bs,
+                    m,
+                    next,
+                    brk,
+                    base,
+                    mode,
+                    env1,
+                    sa,
+                    f,
+                    fs,
+                );
+                let o = exec(*b, env1, f, mode, fs);
+                lemma_follows_after(
+                    o,
+                    bs,
+                    e,
+                    st,
+                    ka,
+                    m,
+                    sa,
+                    next,
+                    brk,
+                    f,
+                    f,
+                    kb,
+                    sb,
+                    base,
+                    w,
+                );
+                (ka + kb, sb)
+            } else {
+                // a `break`, a fault or a timeout in `a` ends the sequence
+                (ka, sa)
+            }
+        },
+        Stm::If(c, a, b) => {
+            let o = blk.term->CondBr_0;
+            lemma_eval_agree(c, env, st, base, mode);
+            assert(computes(blk.instrs@, st, o, eval(c, st, mode), base, w));
+            if let Ev::Val(v) = eval(c, env, mode) {
+                // { o = v, agree(env, st1) }; then the branch taken
+                let st1 = run(blk.instrs@, st, w)->Ok_0;
+                lemma_agree_trans(env, st, st1, base, w);
+                lemma_jump(bs, e, st, st1, w);
+                let (sub, l) = if v != 0 {
+                    (*a, (e as nat + 1) as Label)
+                } else {
+                    (*b, (e as nat + 1 + nblocks(*a)) as Label)
+                };
+                let (k, st2) = lemma_cfg(
+                    sub,
+                    bs,
+                    l,
+                    next,
+                    brk,
+                    base,
+                    mode,
+                    env,
+                    st1,
+                    f,
+                    fs,
+                );
+                let ob = exec(sub, env, f, mode, fs);
+                lemma_follows_after(
+                    ob,
+                    bs,
+                    e,
+                    st,
+                    1,
+                    l,
+                    st1,
+                    next,
+                    brk,
+                    f,
+                    f,
+                    k,
+                    st2,
+                    base,
+                    w,
+                );
+                (1 + k, st2)
+            } else {
+                // the condition faults
+                (0, st)
+            }
+        },
+        Stm::While(c, b) => {
+            let o = blk.term->CondBr_0;
+            let lb = (e as nat + 1) as Label;
+            let brk2 = seq![next] + brk;
+            lemma_eval_agree(c, env, st, base, mode);
+            assert(computes(blk.instrs@, st, o, eval(c, st, mode), base, w));
+            if let Ev::Val(v) = eval(c, env, mode) {
+                let st1 = run(blk.instrs@, st, w)->Ok_0;
+                lemma_agree_trans(env, st, st1, base, w);
+                lemma_jump(bs, e, st, st1, w);
+                if v == 0 || f == 0 {
+                    // the loop ends in st1, or runs out of fuel
+                    return (1, st1);
+                }
+                // { at the body, in st1 }
+                let f1 = (f - 1) as nat;
+                let (kb, sb) = lemma_cfg(
+                    *b,
+                    bs,
+                    lb,
+                    e,
+                    brk2,
+                    base,
+                    mode,
+                    env,
+                    st1,
+                    f1,
+                    fs,
+                );
+                match exec(*b, env, f1, mode, fs) {
+                    Outcome::Done(env1) => {
+                        // { back at `e`, in sb }; then the rest of the loop
+                        lemma_reaches_trans(
+                            bs,
+                            e,
+                            st,
+                            1,
+                            lb,
+                            st1,
+                            kb,
+                            e,
+                            sb,
+                            w,
+                        );
+                        let (kr, sr) = lemma_cfg(
+                            s,
+                            bs,
+                            e,
+                            next,
+                            brk,
+                            base,
+                            mode,
+                            env1,
+                            sb,
+                            f1,
+                            fs,
+                        );
+                        let or = exec(s, env1, f1, mode, fs);
+                        lemma_follows_after(
+                            or,
+                            bs,
+                            e,
+                            st,
+                            1 + kb,
+                            e,
+                            sb,
+                            next,
+                            brk,
+                            f1,
+                            f,
+                            kr,
+                            sr,
+                            base,
+                            w,
+                        );
+                        (1 + kb + kr, sr)
+                    },
+                    Outcome::Break(n, _) => {
+                        // `Break(0)` jumps to `next`, `Break(n + 1)` to
+                        // `brk[n]`
+                        let l = brk2[n as int];
+                        lemma_reaches_trans(
+                            bs,
+                            e,
+                            st,
+                            1,
+                            lb,
+                            st1,
+                            kb,
+                            l,
+                            sb,
+                            w,
+                        );
+                        (1 + kb, sb)
+                    },
+                    ob => {
+                        lemma_follows_after(
+                            ob,
+                            bs,
+                            e,
+                            st,
+                            1,
+                            lb,
+                            st1,
+                            e,
+                            brk2,
+                            f1,
+                            f,
+                            kb,
+                            sb,
+                            base,
+                            w,
+                        );
+                        (1 + kb, sb)
+                    },
+                }
+            } else {
+                (0, st)
+            }
+        },
+        Stm::Break(_) => {
+            // an empty block that jumps to `brk[n]`
+            assert(run(blk.instrs@, st, w) == LRes::Ok(st));
+            lemma_jump(bs, e, st, st, w);
+            (1, st)
+        },
+        _ => (0, st),
+    }
+}
+
+// ===== the compiler =====================================================
+
+pub fn nblocks_of(s: &Stm) -> (r: Option<u32>)
+    ensures
+        r matches Some(n) ==> n as nat == nblocks(*s),
+    decreases *s,
+{
+    if is_straight(s) {
+        return Some(1);
+    }
+    match s {
+        Stm::Seq(a, b) => {
+            let (x, y) = (nblocks_of(a)?, nblocks_of(b)?);
+            if x > u32::MAX - y {
+                return None;
+            }
+            Some(x + y)
+        },
+        Stm::If(_, a, b) => {
+            let (x, y) = (nblocks_of(a)?, nblocks_of(b)?);
+            if x >= u32::MAX - y {
+                return None;
+            }
+            Some(1 + x + y)
+        },
+        Stm::While(_, b) => {
+            let x = nblocks_of(b)?;
+            if x == u32::MAX {
+                return None;
+            }
+            Some(1 + x)
+        },
+        _ => Some(1),
+    }
+}
+
+/// `next`, then `brk`.
+fn push_front(next: Label, brk: &Vec<Label>) -> (r: Vec<Label>)
+    ensures
+        r@ == seq![next] + brk@,
+{
+    let mut r = Vec::new();
+    r.push(next);
+    let mut i: usize = 0;
+    while i < brk.len()
+        invariant
+            i <= brk@.len(),
+            r@ == seq![next] + brk@.subrange(0, i as int),
+        decreases brk@.len() - i,
+    {
+        r.push(brk[i]);
+        i = i + 1;
+        proof {
+            assert(r@ =~= seq![next] + brk@.subrange(0, i as int));
+        }
+    }
+    proof {
+        assert(brk@.subrange(0, brk@.len() as int) =~= brk@);
+    }
+    r
+}
+
+/// `bs1` is `bs0` with code for `s` appended, from block `bs0.len()` on,
+/// if `ok`; the blocks of `bs0` stay either way.
+pub open spec fn appended(
+    s: Stm,
+    bs0: Seq<BasicBlock>,
+    bs1: Seq<BasicBlock>,
+    ok: bool,
+    next: Label,
+    brk: Seq<Label>,
+    base: Reg,
+    mode: Mode,
+) -> bool {
+    &&& bs1.len() >= bs0.len()
+    &&& forall|l: int| 0 <= l < bs0.len() ==> bs1[l] == bs0[l]
+    &&& ok ==> {
+        &&& bs1.len() == bs0.len() + nblocks(s)
+        &&& bs0.len() <= u32::MAX
+        &&& stm_cfg_ok(s, bs1, bs0.len() as Label, next, brk, base, mode)
+    }
+}
+
+/// Compile `s` into blocks appended to `bs`, with temporaries below
+/// `base`; `false` if a label or a register runs out, or `s` does not
+/// compile to a control-flow graph.
+pub fn compile_cfg(
+    s: &Stm,
+    next: Label,
+    brk: &Vec<Label>,
+    base: Reg,
+    mode: Mode,
+    bs: &mut Vec<BasicBlock>,
+) -> (ok: bool)
+    requires
+        stm_below(*s, base),
+    ensures
+        appended(*s, old(bs)@, final(bs)@, ok, next, brk@, base, mode),
+    decreases *s, 1nat,
+{
+    if bs.len() >= u32::MAX as usize {
+        return false;
+    }
+    if is_straight(s) {
+        return compile_straight(s, next, base, mode, bs);
+    }
+    match s {
+        Stm::Seq(_, _) => compile_seq(s, next, brk, base, mode, bs),
+        Stm::If(_, _, _) => compile_if(s, next, brk, base, mode, bs),
+        Stm::While(_, _) => compile_while(s, next, brk, base, mode, bs),
+        Stm::Break(_) => compile_break(s, brk, base, mode, bs),
+        _ => false,
+    }
+}
+
+/// Straight-line code: one block, then a jump to `next`.
+fn compile_straight(
+    s: &Stm,
+    next: Label,
+    base: Reg,
+    mode: Mode,
+    bs: &mut Vec<BasicBlock>,
+) -> (ok: bool)
+    requires
+        straight(*s),
+        stm_below(*s, base),
+        old(bs)@.len() < u32::MAX,
+    ensures
+        forall|brk: Seq<Label>|
+            appended(*s, old(bs)@, final(bs)@, ok, next, brk, base, mode),
+{
+    let is = match compile_stm(s, base, mode) {
+        Some(is) => is,
+        None => return false,
+    };
+    bs.push(BasicBlock { instrs: is, term: Term::Br(next) });
+    true
+}
+
+/// `a; b`: the code for `a`, which goes on to the code for `b`.
+fn compile_seq(
+    s: &Stm,
+    next: Label,
+    brk: &Vec<Label>,
+    base: Reg,
+    mode: Mode,
+    bs: &mut Vec<BasicBlock>,
+) -> (ok: bool)
+    requires
+        s is Seq,
+        !straight(*s),
+        stm_below(*s, base),
+        old(bs)@.len() < u32::MAX,
+    ensures
+        appended(*s, old(bs)@, final(bs)@, ok, next, brk@, base, mode),
+    decreases *s, 0nat,
+{
+    let (a, b) = match s {
+        Stm::Seq(a, b) => (a, b),
+        _ => return false,
+    };
+    let e = bs.len() as Label;
+    let na = match nblocks_of(a) {
+        Some(n) => n,
+        None => return false,
+    };
+    if na > u32::MAX - e {
+        return false;
+    }
+    let m = e + na;
+    if !compile_cfg(a, m, brk, base, mode, bs) {
+        return false;
+    }
+    let ghost bs1 = bs@;
+    if !compile_cfg(b, next, brk, base, mode, bs) {
+        return false;
+    }
+    proof {
+        lemma_cfg_ok_extend(**a, bs1, bs@, e, m, brk@, base, mode);
+    }
+    true
+}
+
+/// `if c then a else b`: a block that computes `c` and branches to the
+/// code for `a` or for `b`, which follow it.
+fn compile_if(
+    s: &Stm,
+    next: Label,
+    brk: &Vec<Label>,
+    base: Reg,
+    mode: Mode,
+    bs: &mut Vec<BasicBlock>,
+) -> (ok: bool)
+    requires
+        s is If,
+        stm_below(*s, base),
+        old(bs)@.len() < u32::MAX,
+    ensures
+        appended(*s, old(bs)@, final(bs)@, ok, next, brk@, base, mode),
+    decreases *s, 0nat,
+{
+    let (c, a, b) = match s {
+        Stm::If(c, a, b) => (c, a, b),
+        _ => return false,
+    };
+    let e = bs.len() as Label;
+    let ce = match compile_exp(c, base, mode) {
+        Some(ce) => ce,
+        None => return false,
+    };
+    let na = match nblocks_of(a) {
+        Some(n) => n,
+        None => return false,
+    };
+    if na >= u32::MAX - e {
+        return false;
+    }
+    let (la, lb) = (e + 1, e + 1 + na);
+    let ghost (ic, o) = (ce.instrs@, ce.opd);
+    let term = Term::CondBr(ce.opd, la, lb);
+    bs.push(BasicBlock { instrs: ce.instrs, term });
+    let ghost bs1 = bs@;
+    if !compile_cfg(a, next, brk, base, mode, bs) {
+        return false;
+    }
+    let ghost bs2 = bs@;
+    if !compile_cfg(b, next, brk, base, mode, bs) {
+        return false;
+    }
+    proof {
+        assert(bs@[e as int] == bs1[e as int]);
+        assert(cond_ok(*c, ic, o, base, mode));
+        lemma_cfg_ok_extend(**a, bs2, bs@, la, next, brk@, base, mode);
+    }
+    true
+}
+
+/// `while c do b`: a block that computes `c` and branches to the code for
+/// `b`, which follows it and jumps back, or to `next`.  In `b`, `Break(0)`
+/// jumps to `next`.
+fn compile_while(
+    s: &Stm,
+    next: Label,
+    brk: &Vec<Label>,
+    base: Reg,
+    mode: Mode,
+    bs: &mut Vec<BasicBlock>,
+) -> (ok: bool)
+    requires
+        s is While,
+        stm_below(*s, base),
+        old(bs)@.len() < u32::MAX,
+    ensures
+        appended(*s, old(bs)@, final(bs)@, ok, next, brk@, base, mode),
+    decreases *s, 0nat,
+{
+    let (c, b) = match s {
+        Stm::While(c, b) => (c, b),
+        _ => return false,
+    };
+    let e = bs.len() as Label;
+    let ce = match compile_exp(c, base, mode) {
+        Some(ce) => ce,
+        None => return false,
+    };
+    let ghost (ic, o) = (ce.instrs@, ce.opd);
+    let term = Term::CondBr(ce.opd, e + 1, next);
+    bs.push(BasicBlock { instrs: ce.instrs, term });
+    let ghost bs1 = bs@;
+    let brk2 = push_front(next, brk);
+    if !compile_cfg(b, e, &brk2, base, mode, bs) {
+        return false;
+    }
+    proof {
+        assert(bs@[e as int] == bs1[e as int]);
+        assert(cond_ok(*c, ic, o, base, mode));
+    }
+    true
+}
+
+/// `Break(n)`: an empty block that jumps to `brk[n]`.
+#[allow(unused_variables)] // `base` and `mode` appear only in the contract
+fn compile_break(
+    s: &Stm,
+    brk: &Vec<Label>,
+    base: Reg,
+    mode: Mode,
+    bs: &mut Vec<BasicBlock>,
+) -> (ok: bool)
+    requires
+        s is Break,
+        old(bs)@.len() < u32::MAX,
+    ensures
+        forall|next: Label|
+            appended(*s, old(bs)@, final(bs)@, ok, next, brk@, base, mode),
+{
+    let n = match s {
+        Stm::Break(n) => *n,
+        _ => return false,
+    };
+    if n as usize >= brk.len() {
+        return false;
+    }
+    let term = Term::Br(brk[n as usize]);
+    bs.push(BasicBlock { instrs: Vec::new(), term });
+    true
+}
+
+/// The control-flow graph of a statement: blocks `0` to `end - 1` hold its
+/// code, which starts at block `0`, and block `end` returns.  Its
+/// temporaries are the registers below `base`.
+pub struct Cfg {
+    pub blocks: Vec<BasicBlock>,
+    pub base: Reg,
+}
+
+pub open spec fn cfg_ok(s: Stm, c: Cfg, mode: Mode) -> bool {
+    let end = nblocks(s);
+    let bs = c.blocks@;
+    &&& bs.len() == end + 1
+    &&& end <= u32::MAX
+    &&& stm_cfg_ok(s, bs, 0, end as Label, Seq::empty(), c.base, mode)
+    &&& bs[end as int].instrs@.len() == 0
+    &&& bs[end as int].term == Term::Ret
+}
+
+/// Compile a statement to a control-flow graph; `None` if it uses calls,
+/// the runtime library or memory, or if labels or registers run out.
+pub fn compile_body(s: &Stm, mode: Mode) -> (r: Option<Cfg>)
+    ensures
+        r matches Some(c) ==> cfg_ok(*s, c, mode),
+{
+    if !is_cfg_stm(s) {
+        return None;
+    }
+    let base = stm_bound(s)?;
+    let end = nblocks_of(s)?;
+    let mut bs: Vec<BasicBlock> = Vec::new();
+    let brk: Vec<Label> = Vec::new();
+    proof {
+        assert(brk@ =~= Seq::<Label>::empty());
+    }
+    if !compile_cfg(s, end, &brk, base, mode, &mut bs) {
+        return None;
+    }
+    let ghost bs1 = bs@;
+    bs.push(BasicBlock { instrs: Vec::new(), term: Term::Ret });
+    proof {
+        lemma_cfg_ok_extend(*s, bs1, bs@, 0, end, Seq::empty(), base, mode);
+    }
+    Some(Cfg { blocks: bs, base })
+}
+
+/// **Correctness of the control-flow graph.**  Started from the IR's
+/// state, the graph never has undefined behaviour.  When it ends with fuel
+/// `g`, the IR ends the same way with fuel `g`: it returns in a state that
+/// agrees with the IR's on every integer temporary and on memory, or
+/// faults with the same error.  When the IR ends, the graph ends the same
+/// way with enough fuel, and when the IR runs out of fuel `g`, so does
+/// the graph.
+pub proof fn theorem_cfg_correct(
+    s: Stm,
+    c: Cfg,
+    mode: Mode,
+    env: Env,
+    g: nat,
+    fs: Seq<Fun>,
+)
+    requires
+        cfg_ok(s, c, mode),
+    ensures
+        ({
+            let (bs, w) = (c.blocks@, mode.width);
+            let ir = exec(s, env, g, mode, fs);
+            let ll = run_cfg(bs, 0, env, g, w);
+            &&& ll != CRes::UB
+            // what the graph does with fuel g, the IR does with fuel g
+            &&& ll matches CRes::Ret(st2) ==> ir matches Outcome::Done(env2)
+                && agree(env2, st2, c.base, w)
+            &&& ll matches CRes::Fault(x) ==> ir matches Outcome::Fault(y, _)
+                && x == y
+            // what the IR does, the graph does with enough fuel
+            &&& ir matches Outcome::Done(env2) ==> exists|g2: nat|
+                #[trigger] run_cfg(bs, 0, env, g2, w) matches CRes::Ret(st2)
+                    && agree(env2, st2, c.base, w)
+            &&& ir matches Outcome::Fault(x, _) ==> exists|g2: nat|
+                #[trigger] run_cfg(bs, 0, env, g2, w) == CRes::Fault(x)
+            &&& ir is Timeout ==> ll is Timeout
+        }),
+{
+    let w = mode.width;
+    let bs = c.blocks@;
+    let end = nblocks(s) as Label;
+    let none = Seq::empty();
+    let base = c.base;
+    let (k, st2) = lemma_cfg(s, bs, 0, end, none, base, mode, env, env, g, fs);
+    let r = run_cfg(bs, 0, env, g, w);
+    match exec(s, env, g, mode, fs) {
+        Outcome::Done(env2) => {
+            // { at `end` after k jumps, in st2 }: it returns
+            assert(run(bs[end as int].instrs@, st2, w) == LRes::Ok(st2));
+            assert(run_cfg(bs, end, st2, g, w) == CRes::Ret(st2));
+            assert(run_cfg(bs, 0, env, g + k, w)
+                == run_cfg(bs, end, st2, g, w));
+            assert(run_cfg(bs, 0, env, k, w) == run_cfg(bs, end, st2, 0, w));
+            if !(r is Timeout) {
+                lemma_run_cfg_mono(bs, 0, env, g, g + k, w);
+            }
+        },
+        Outcome::Fault(x, _) => {
+            assert(run_cfg(bs, 0, env, g + k, w) == CRes::Fault(x));
+            assert(run_cfg(bs, 0, env, k, w) == CRes::Fault(x));
+            if !(r is Timeout) {
+                lemma_run_cfg_mono(bs, 0, env, g, g + k, w);
+            }
+        },
+        _ => {
+            // no `break` leaves the statement (`brk` is empty), and no
+            // runtime call is compiled; so it ran out of fuel g, and so
+            // does the graph
+            assert(r == CRes::Timeout);
+        },
+    }
+}
+
+} // verus!

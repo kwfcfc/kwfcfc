@@ -1,16 +1,18 @@
-//! Executable checks of code generation for straight-line programs.
-//! Code generation does not handle memory yet, so the programs only use
-//! integer temporaries.
+//! Executable checks of code generation: straight-line blocks, and
+//! control-flow graphs of structured statements.  Code generation does not
+//! handle memory yet, so the programs only use integer temporaries.
 //!
-//! The proofs cover `codegen` against the LLVM model in `src/lir.rs`.  This
-//! test runs generated blocks on an independent interpreter written from
-//! the LLVM Language Reference (wrapping `add`/`sub`/`mul`, the
-//! `*.with.overflow` intrinsics, `sdiv` and its undefined cases, `icmp`,
-//! `select`), and compares the result with a direct interpreter of the IR.
+//! The proofs cover `codegen` and `cfg` against the LLVM model in
+//! `src/lir.rs`.  This test runs generated code on an independent
+//! interpreter written from the LLVM Language Reference (wrapping
+//! `add`/`sub`/`mul`, the `*.with.overflow` intrinsics, `sdiv` and its
+//! undefined cases, `icmp`, `select`, `br`, `ret`), and compares the
+//! result with a direct interpreter of the IR.
 use std::collections::HashMap;
+use tiger_opt::cfg::compile_body;
 use tiger_opt::codegen::compile_block;
 use tiger_opt::ir::{BinOp, Exp, Stm};
-use tiger_opt::lir::{Arith, Instr, Opd, Pred};
+use tiger_opt::lir::{Arith, BasicBlock, Instr, Opd, Pred, Term};
 use tiger_opt::sem::{Fault, Mode, Overflow, Width};
 
 fn bits(m: Mode) -> u32 {
@@ -268,4 +270,234 @@ fn random_blocks_match_the_ir() {
         }
     }
     assert!(ok > 3000 && faults > 1000, "{ok} ok, {faults} faults");
+}
+
+// ----- control flow ----------------------------------------------------------
+
+/// How a run of the IR ends.
+#[derive(Debug, PartialEq)]
+enum IrEnd {
+    Done,
+    Break(u32),
+    Fault(Fault),
+    Timeout,
+}
+
+/// The IR with `If`, `While` and `Break`, as `src/sem.rs` runs it: each
+/// iteration of a loop uses a unit of fuel, and the body gets the rest.
+fn run_ir(s: &Stm, st: &mut State, fuel: u64, m: Mode) -> IrEnd {
+    match s {
+        Stm::Seq(a, b) => match run_ir(a, st, fuel, m) {
+            IrEnd::Done => run_ir(b, st, fuel, m),
+            o => o,
+        },
+        Stm::If(c, a, b) => match eval(c, st, m) {
+            Ok(0) => run_ir(b, st, fuel, m),
+            Ok(_) => run_ir(a, st, fuel, m),
+            Err(f) => IrEnd::Fault(f),
+        },
+        Stm::While(c, b) => match eval(c, st, m) {
+            Ok(0) => IrEnd::Done,
+            Ok(_) if fuel == 0 => IrEnd::Timeout,
+            Ok(_) => match run_ir(b, st, fuel - 1, m) {
+                IrEnd::Done => run_ir(s, st, fuel - 1, m),
+                IrEnd::Break(0) => IrEnd::Done,
+                IrEnd::Break(n) => IrEnd::Break(n - 1),
+                o => o,
+            },
+            Err(f) => IrEnd::Fault(f),
+        },
+        Stm::Break(n) => IrEnd::Break(*n),
+        _ => match exec(s, st, m) {
+            Ok(()) => IrEnd::Done,
+            Err(f) => IrEnd::Fault(f),
+        },
+    }
+}
+
+/// How a run of a function's blocks ends.
+#[derive(Debug, PartialEq)]
+enum GraphEnd {
+    Ret,
+    Fault(Fault),
+    Undefined(&'static str),
+    Timeout,
+}
+
+/// The blocks from block 0, with at most `jumps` jumps (LLVM itself has no
+/// such limit).  `br i1` goes to its first label when the loaded value is
+/// not `0`.
+fn run_graph(
+    bs: &[BasicBlock],
+    st: &mut State,
+    jumps: u64,
+    m: Mode,
+) -> GraphEnd {
+    let mut l = 0;
+    let mut left = jumps;
+    loop {
+        let Some(b) = bs.get(l as usize) else {
+            return GraphEnd::Undefined("no such block");
+        };
+        match run_llvm(&b.instrs, st, m) {
+            Ok(()) => {}
+            Err(LlvmEnd::Fault(f)) => return GraphEnd::Fault(f),
+            Err(LlvmEnd::Undefined(why)) => return GraphEnd::Undefined(why),
+        }
+        l = match b.term {
+            Term::Ret => return GraphEnd::Ret,
+            Term::Br(t) => t,
+            Term::CondBr(c, t, e) => {
+                let v = match c {
+                    Opd::Reg(r) => read(st, r, m),
+                    Opd::Imm(i) => wrap(i as i128, m),
+                };
+                if v != 0 { t } else { e }
+            }
+        };
+        if left == 0 {
+            return GraphEnd::Timeout;
+        }
+        left -= 1;
+    }
+}
+
+fn same_end(ir: &IrEnd, g: &GraphEnd) -> bool {
+    match (ir, g) {
+        (IrEnd::Done, GraphEnd::Ret) => true,
+        (IrEnd::Fault(a), GraphEnd::Fault(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn seq(a: Stm, b: Stm) -> Stm {
+    Stm::Seq(Box::new(a), Box::new(b))
+}
+
+fn bin(op: BinOp, a: Exp, b: Exp) -> Exp {
+    Exp::BinOp(op, Box::new(a), Box::new(b))
+}
+
+/// A structured statement inside `loops` loops.  Loops count down a
+/// temporary of their own (4 and up), so most of them end; a `break`
+/// leaves at most the loops around it.
+fn gen_flow(r: &mut Rng, depth: u32, loops: u32) -> Stm {
+    let pick = if depth == 0 { r.below(2) } else { r.below(7) };
+    match pick {
+        0 => Stm::Move(r.below(4) as u32, gen_exp(r, 2)),
+        1 if loops > 0 => {
+            let n = r.below(loops as u64) as u32;
+            Stm::If(gen_exp(r, 1), Box::new(Stm::Break(n)), Box::new(Stm::Nop))
+        }
+        1 => Stm::Nop,
+        2 | 3 => {
+            let a = gen_flow(r, depth - 1, loops);
+            seq(a, gen_flow(r, depth - 1, loops))
+        }
+        4 => Stm::If(
+            gen_exp(r, 2),
+            Box::new(gen_flow(r, depth - 1, loops)),
+            Box::new(gen_flow(r, depth - 1, loops)),
+        ),
+        5 => {
+            let k = 4 + loops;
+            let (t, c) = (Exp::Temp, Exp::Const);
+            let step = Stm::Move(k, bin(BinOp::Sub, t(k), c(1)));
+            let body = seq(gen_flow(r, depth - 1, loops + 1), step);
+            let test = bin(BinOp::Lt, c(0), t(k));
+            let lp = Stm::While(test, Box::new(body));
+            seq(Stm::Move(k, Exp::Const(r.below(4) as i64)), lp)
+        }
+        // a loop that only a `break`, a fault or the fuel ends
+        _ => {
+            let body = gen_flow(r, depth - 1, loops + 1);
+            Stm::While(Exp::Const(1), Box::new(body))
+        }
+    }
+}
+
+#[test]
+fn a_break_jumps_out_of_the_right_loop() {
+    use BinOp::*;
+    // t0 := 0;
+    // while 1 do (t1 := 0;
+    //             while 1 do (if t1 == 2 then Break(n); t1 := t1 + 1);
+    //             if t0 == 3 then Break(0); t0 := t0 + 1)
+    let t = Exp::Temp;
+    let c = Exp::Const;
+    let prog = |n: u32| {
+        let brk = |e: Exp, n: u32| {
+            Stm::If(e, Box::new(Stm::Break(n)), Box::new(Stm::Nop))
+        };
+        let inc = |k: u32| Stm::Move(k, bin(Add, t(k), c(1)));
+        let loop_ = |b: Stm| Stm::While(c(1), Box::new(b));
+        let inner = loop_(seq(brk(bin(Eq, t(1), c(2)), n), inc(1)));
+        let rest = seq(brk(bin(Eq, t(0), c(3)), 0), inc(0));
+        let outer = loop_(seq(Stm::Move(1, c(0)), seq(inner, rest)));
+        seq(Stm::Move(0, c(0)), outer)
+    };
+    for (n, want) in [(0, 3), (1, 0)] {
+        let m = MODES[0];
+        let g = compile_body(&prog(n), m).expect("compiles");
+        let mut st = State::default();
+        assert_eq!(run_graph(&g.blocks, &mut st, 1000, m), GraphEnd::Ret);
+        assert_eq!((read(&st, 0, m), read(&st, 1, m)), (want, 2));
+    }
+    // a `break` outside every loop has nowhere to go
+    assert!(compile_body(&Stm::Break(0), MODES[0]).is_none());
+}
+
+#[test]
+fn random_graphs_match_the_ir() {
+    let mut r = Rng(0xc0f_f10e_5eed_0001);
+    let (mut finished, mut faults, mut timeouts) = (0, 0, 0);
+    for _ in 0..3000 {
+        let m = MODES[r.below(4) as usize];
+        let s = gen_flow(&mut r, 4, 0);
+        let g = compile_body(&s, m).expect("compiles");
+        for _ in 0..3 {
+            let mut init = State::default();
+            for t in 0..4 {
+                init.regs.insert(t, VALUES[r.below(9) as usize]);
+            }
+            let agree = |a: &State, b: &State| {
+                (0..g.base).all(|t| read(a, t, m) == read(b, t, m))
+            };
+            for fuel in [0, 1, 3, 10, 40] {
+                let (mut ir, mut ll) = (init.clone(), init.clone());
+                let want = run_ir(&s, &mut ir, fuel, m);
+                let got = run_graph(&g.blocks, &mut ll, fuel, m);
+                // never undefined; what the graph does with this fuel, the
+                // IR does with it too; and when the IR runs out of fuel, so
+                // does the graph
+                assert!(!matches!(got, GraphEnd::Undefined(_)), "{m:?} {s:?}");
+                if got != GraphEnd::Timeout {
+                    let ok = same_end(&want, &got);
+                    assert!(ok, "{m:?} {s:?} {want:?} {got:?}");
+                    if got == GraphEnd::Ret {
+                        assert!(agree(&ir, &ll), "{m:?} {s:?}");
+                    }
+                }
+                if want == IrEnd::Timeout {
+                    assert_eq!(got, GraphEnd::Timeout, "{m:?} {s:?}");
+                }
+            }
+            // when the IR ends, the graph ends the same way with enough fuel
+            let (mut ir, mut ll) = (init.clone(), init.clone());
+            let want = run_ir(&s, &mut ir, 40, m);
+            if want != IrEnd::Timeout {
+                finished += 1;
+                faults += matches!(want, IrEnd::Fault(_)) as u32;
+                let got = run_graph(&g.blocks, &mut ll, 1 << 20, m);
+                assert!(same_end(&want, &got), "{m:?} {s:?} {want:?} {got:?}");
+                if got == GraphEnd::Ret {
+                    assert!(agree(&ir, &ll), "{m:?} {s:?}");
+                }
+            } else {
+                timeouts += 1;
+            }
+        }
+    }
+    let counts = format!("{finished} ended, {faults} faults, {timeouts} not");
+    assert!(finished > 4000 && faults > 500 && timeouts > 200, "{counts}");
 }

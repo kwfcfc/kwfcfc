@@ -97,7 +97,7 @@ pub open spec fn opd_below(o: Opd, n: Reg) -> bool {
     }
 }
 
-proof fn lemma_exp_below_mono(e: Exp, n: Reg, m: Reg)
+pub proof fn lemma_exp_below_mono(e: Exp, n: Reg, m: Reg)
     requires
         exp_below(e, n),
         n <= m,
@@ -127,7 +127,7 @@ proof fn lemma_args_below_mono(a: Args, n: Reg, m: Reg)
     }
 }
 
-proof fn lemma_stm_below_mono(s: Stm, n: Reg, m: Reg)
+pub proof fn lemma_stm_below_mono(s: Stm, n: Reg, m: Reg)
     requires
         stm_below(s, n),
         n <= m,
@@ -165,7 +165,7 @@ pub open spec fn agree(a: Env, b: Env, n: Reg, w: Width) -> bool {
     &&& a.mem == b.mem
 }
 
-proof fn lemma_agree_trans(a: Env, b: Env, c: Env, n: Reg, w: Width)
+pub proof fn lemma_agree_trans(a: Env, b: Env, c: Env, n: Reg, w: Width)
     requires
         agree(a, b, n, w),
         agree(b, c, n, w),
@@ -187,7 +187,7 @@ proof fn lemma_agree_mono(a: Env, b: Env, n: Reg, m: Reg, w: Width)
 }
 
 /// Agreeing states evaluate expressions alike.
-proof fn lemma_eval_agree(e: Exp, a: Env, b: Env, n: Reg, mode: Mode)
+pub proof fn lemma_eval_agree(e: Exp, a: Env, b: Env, n: Reg, mode: Mode)
     requires
         exp_below(e, n),
         agree(a, b, n, mode.width),
@@ -886,6 +886,61 @@ pub open spec fn straight(s: Stm) -> bool
     }
 }
 
+/// Statements that compile to a control-flow graph (`cfg.rs`):
+/// straight-line code, `If`, `While` and `Break`.  Calls, the runtime
+/// library and memory come later.
+pub open spec fn cfg_stm(s: Stm) -> bool
+    decreases s,
+{
+    match s {
+        Stm::Nop => true,
+        Stm::Move(_, _) => true,
+        Stm::Break(_) => true,
+        Stm::Seq(a, b) => cfg_stm(*a) && cfg_stm(*b),
+        Stm::If(_, a, b) => cfg_stm(*a) && cfg_stm(*b),
+        Stm::While(_, b) => cfg_stm(*b),
+        _ => false,
+    }
+}
+
+pub proof fn lemma_straight_cfg_stm(s: Stm)
+    requires
+        straight(s),
+    ensures
+        cfg_stm(s),
+    decreases s,
+{
+    if let Stm::Seq(a, b) = s {
+        lemma_straight_cfg_stm(*a);
+        lemma_straight_cfg_stm(*b);
+    }
+}
+
+pub fn is_straight(s: &Stm) -> (r: bool)
+    ensures
+        r == straight(*s),
+    decreases *s,
+{
+    match s {
+        Stm::Nop | Stm::Move(_, _) => true,
+        Stm::Seq(a, b) => is_straight(a) && is_straight(b),
+        _ => false,
+    }
+}
+
+pub fn is_cfg_stm(s: &Stm) -> (r: bool)
+    ensures
+        r == cfg_stm(*s),
+    decreases *s,
+{
+    match s {
+        Stm::Nop | Stm::Move(_, _) | Stm::Break(_) => true,
+        Stm::Seq(a, b) | Stm::If(_, a, b) => is_cfg_stm(a) && is_cfg_stm(b),
+        Stm::While(_, b) => is_cfg_stm(b),
+        _ => false,
+    }
+}
+
 /// The Hoare triple of statement code, for an IR state `env` and a machine
 /// state `st` that agree below `base`:
 ///
@@ -1061,10 +1116,11 @@ fn exp_bound(e: &Exp) -> (r: Option<Reg>)
     }
 }
 
-/// A register bound for the temporaries of a straight-line `s`.
-fn stm_bound(s: &Stm) -> (r: Option<Reg>)
+/// A register bound for the temporaries of `s`, if `s` compiles to a
+/// control-flow graph.
+pub fn stm_bound(s: &Stm) -> (r: Option<Reg>)
     ensures
-        r matches Some(n) ==> straight(*s) ==> stm_below(*s, n),
+        r matches Some(n) ==> cfg_stm(*s) ==> stm_below(*s, n),
     decreases *s,
 {
     match s {
@@ -1083,8 +1139,31 @@ fn stm_bound(s: &Stm) -> (r: Option<Reg>)
             let (x, y) = (stm_bound(a)?, stm_bound(b)?);
             let m = max_reg(x, y);
             proof {
-                if straight(*s) {
+                if cfg_stm(*s) {
                     lemma_stm_below_mono(**a, x, m);
+                    lemma_stm_below_mono(**b, y, m);
+                }
+            }
+            Some(m)
+        },
+        Stm::If(c, a, b) => {
+            let (x, y, z) = (exp_bound(c)?, stm_bound(a)?, stm_bound(b)?);
+            let m = max_reg(x, max_reg(y, z));
+            proof {
+                if cfg_stm(*s) {
+                    lemma_exp_below_mono(*c, x, m);
+                    lemma_stm_below_mono(**a, y, m);
+                    lemma_stm_below_mono(**b, z, m);
+                }
+            }
+            Some(m)
+        },
+        Stm::While(c, b) => {
+            let (x, y) = (exp_bound(c)?, stm_bound(b)?);
+            let m = max_reg(x, y);
+            proof {
+                if cfg_stm(*s) {
+                    lemma_exp_below_mono(*c, x, m);
                     lemma_stm_below_mono(**b, y, m);
                 }
             }
@@ -1109,6 +1188,9 @@ pub fn compile_block(s: &Stm, mode: Mode) -> (r: Option<Block>)
         r matches Some(b) ==> stm_code_ok(*s, b.instrs@, b.base, mode),
 {
     let base = stm_bound(s)?;
+    proof {
+        lemma_straight_cfg_stm(*s);
+    }
     let instrs = compile_stm(s, base, mode)?;
     Some(Block { instrs, base })
 }

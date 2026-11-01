@@ -12,6 +12,12 @@
 //! `-1` is immediate undefined behaviour.  Arithmetic carries no `nsw`, so
 //! it wraps.
 //!
+//! A function is a control-flow graph of basic blocks (`BasicBlock`):
+//! straight-line instructions, then a terminator (`br`, a conditional
+//! `br`, or `ret`).  `run_cfg` runs it.  LLVM has no fuel; the model uses a
+//! unit of fuel per jump, so that a run that never ends runs out of fuel
+//! for every fuel, as in the IR.
+//!
 //! There are no pointers, loads or stores yet: code generation does not
 //! handle memory so far.
 use crate::sem::*;
@@ -210,6 +216,113 @@ pub proof fn lemma_from_ends(is: Seq<Instr>, st: Env, w: Width)
 {
     assert(from(is, 0) =~= is);
     assert(from(is, is.len() as int) =~= Seq::<Instr>::empty());
+}
+
+// ===== control-flow graphs ==============================================
+
+/// A basic block: its index in the function's blocks.
+pub type Label = u32;
+
+/// How a basic block ends.
+#[derive(Clone, Copy, Debug)]
+pub enum Term {
+    /// `br label %l`.
+    Br(Label),
+    /// `icmp ne 0` + `br i1`: to the first block if the operand is
+    /// non-zero, to the second otherwise.
+    CondBr(Opd, Label, Label),
+    /// `ret`: the end of the function.
+    Ret,
+}
+
+/// Straight-line instructions, then a terminator.  (A `Guard` is in the
+/// middle of a block here; the emitter splits the block there.)
+#[derive(Debug)]
+pub struct BasicBlock {
+    pub instrs: Vec<Instr>,
+    pub term: Term,
+}
+
+/// How a run of a control-flow graph ends.
+pub enum CRes {
+    Ret(Env),
+    Fault(Fault),
+    /// Undefined behaviour: code generation must never get here.
+    UB,
+    /// Out of fuel.
+    Timeout,
+}
+
+/// The block a terminator jumps to.
+pub open spec fn target(t: Term, st: Env, w: Width) -> Label {
+    match t {
+        Term::Br(l) => l,
+        Term::CondBr(c, l1, l2) => if opd_val(c, st, w) != 0 {
+            l1
+        } else {
+            l2
+        },
+        Term::Ret => 0,
+    }
+}
+
+/// Run the blocks `bs` from block `l`.  Every jump uses one unit of fuel.
+/// A jump to a block that does not exist is undefined.
+pub open spec fn run_cfg(
+    bs: Seq<BasicBlock>,
+    l: Label,
+    st: Env,
+    fuel: nat,
+    w: Width,
+) -> CRes
+    decreases fuel,
+{
+    if l as int >= bs.len() {
+        CRes::UB
+    } else {
+        let b = bs[l as int];
+        match run(b.instrs@, st, w) {
+            LRes::Ok(st1) => match b.term {
+                Term::Ret => CRes::Ret(st1),
+                _ => if fuel == 0 {
+                    CRes::Timeout
+                } else {
+                    let l2 = target(b.term, st1, w);
+                    run_cfg(bs, l2, st1, (fuel - 1) as nat, w)
+                },
+            },
+            LRes::Fault(f) => CRes::Fault(f),
+            LRes::UB => CRes::UB,
+        }
+    }
+}
+
+/// More fuel changes nothing once a run has ended.
+pub proof fn lemma_run_cfg_mono(
+    bs: Seq<BasicBlock>,
+    l: Label,
+    st: Env,
+    f1: nat,
+    f2: nat,
+    w: Width,
+)
+    requires
+        f1 <= f2,
+        !(run_cfg(bs, l, st, f1, w) is Timeout),
+    ensures
+        run_cfg(bs, l, st, f2, w) == run_cfg(bs, l, st, f1, w),
+    decreases f1,
+{
+    if (l as int) < bs.len() {
+        let b = bs[l as int];
+        if let LRes::Ok(st1) = run(b.instrs@, st, w) {
+            if !(b.term is Ret) && f1 > 0 {
+                let l2 = target(b.term, st1, w);
+                let (g1, g2) = ((f1 - 1) as nat, (f2 - 1) as nat);
+                lemma_run_cfg_mono(bs, l2, st1, g1, g2, w);
+            }
+        }
+    }
 }
 
 } // verus!
