@@ -5,11 +5,13 @@
 //! truncated to `W` bits.  Signed overflow either wraps or is a runtime
 //! error (`Overflow`), and division by zero is always a runtime error.
 //!
-//! A pointer is `nil` or a block of memory.  A block holds a record, an
-//! array or a string; the runtime library allocates blocks, numbered in
-//! order, and nothing frees them.  Strings never change.  Reading or
-//! writing a field or element of `nil` is the runtime error `Nil`, and an
-//! array index outside the array is the runtime error `Bounds`.
+//! A pointer is `nil` or a block of memory.  A block holds words, the
+//! fields of a record or the elements of an array (the IR does not tell
+//! them apart: how a block is laid out is code generation's concern), or
+//! the bytes of a string, which never change.  The runtime library
+//! allocates blocks, numbered in order, and nothing frees them.  Reading
+//! or writing a field or element of `nil` is the runtime error `Nil`, and
+//! an index outside the words of a block the runtime error `Bounds`.
 //!
 //! Expressions evaluate left to right to a value or a fault.  Statements run
 //! under a fuel bound that each loop iteration and each call uses up, so an
@@ -28,7 +30,8 @@
 //! The runtime library (`rt_call`) is a function of its arguments, the
 //! memory and the world.  It allocates blocks and reads strings, but
 //! changes no block it did not allocate (`lemma_rt_frame`), adds at most
-//! one event (`lemma_rt_events`), and uses no fuel.
+//! one event (`lemma_rt_events`), and uses no fuel.  Only its `Sys`
+//! functions touch the outside world (`lemma_rt_quiet`).
 //!
 //! Statements run against a table of functions, `fs`.  A call evaluates its
 //! arguments left to right and runs the function's body from a state of its
@@ -41,9 +44,9 @@
 //! wrong number or sorts of arguments, a `break` outside a loop of its own
 //! function, and accesses that do not fit the record or array.  `exec`
 //! still says what such programs do, as it must be total: a value of the
-//! wrong sort reads as `0` or `nil`, a field a record does not have reads
-//! as `0` or `nil` and is not written, and an element of a block that
-//! holds no array is out of bounds.  `wf.rs` shows that a well-formed
+//! wrong sort reads as `0` or `nil`, a field past the end of its block
+//! reads as `0` or `nil` and is not written, and an element of a string
+//! is out of bounds.  `wf.rs` shows that a well-formed
 //! program makes no such call and has no such `break`.
 use crate::ir::*;
 use vstd::prelude::*;
@@ -109,12 +112,11 @@ pub enum Val {
 
 /// What a block holds.
 pub enum Obj {
-    /// A record: its fields.
-    Record(Seq<Val>),
-    /// An array: its elements.  Its length never changes.
-    Array(Seq<Val>),
-    /// A string: its characters.  It never changes.
-    Str(Seq<u8>),
+    /// Words: the fields of a record, or the elements of an array.  Their
+    /// number never changes.
+    Words(Seq<Val>),
+    /// The characters of a string.  They never change.
+    Bytes(Seq<u8>),
 }
 
 /// Memory: the blocks allocated so far, and the next block to allocate.
@@ -123,11 +125,10 @@ pub struct Mem {
     pub next: Block,
 }
 
-/// A place in memory, found: field `k` of the record in block `b`, or
-/// element `i` of the array in block `b`.
-pub enum Loc {
-    Field(Block, nat),
-    Elem(Block, nat),
+/// A place in memory, found: word `index` of block `block`.
+pub struct Loc {
+    pub block: Block,
+    pub index: nat,
 }
 
 /// Result of evaluating an integer expression.
@@ -371,59 +372,38 @@ pub open spec fn block(m: Mem, b: Block) -> Option<Obj> {
     }
 }
 
-/// The length of the array in block `b`; `0` if `b` holds no array.
-pub open spec fn array_len(m: Mem, b: Block) -> int {
+/// How many words block `b` holds; `0` if it holds a string or nothing.
+pub open spec fn words_len(m: Mem, b: Block) -> int {
     match block(m, b) {
-        Some(Obj::Array(es)) => es.len() as int,
+        Some(Obj::Words(ws)) => ws.len() as int,
         _ => 0,
     }
 }
 
-/// What a place holds; `None` for a field that the block holds no record
-/// with (only an ill-typed program reads one).
+/// What a place holds; `None` past the end of the words (only an
+/// ill-typed program reads there).
 pub open spec fn read_loc(m: Mem, l: Loc) -> Option<Val> {
-    match l {
-        Loc::Field(b, k) => match block(m, b) {
-            Some(Obj::Record(fs)) => if k < fs.len() {
-                Some(fs[k as int])
-            } else {
-                None
-            },
-            _ => None,
+    match block(m, l.block) {
+        Some(Obj::Words(ws)) => if l.index < ws.len() {
+            Some(ws[l.index as int])
+        } else {
+            None
         },
-        Loc::Elem(b, i) => match block(m, b) {
-            Some(Obj::Array(es)) => if i < es.len() {
-                Some(es[i as int])
-            } else {
-                None
-            },
-            _ => None,
-        },
+        _ => None,
     }
 }
 
 /// Write `v` to a place; a place that `read_loc` does not find is left
 /// alone.
 pub open spec fn write_loc(m: Mem, l: Loc, v: Val) -> Mem {
-    match l {
-        Loc::Field(b, k) => match block(m, b) {
-            Some(Obj::Record(fs)) => if k < fs.len() {
-                let o = Obj::Record(fs.update(k as int, v));
-                Mem { blocks: m.blocks.insert(b, o), next: m.next }
-            } else {
-                m
-            },
-            _ => m,
+    match block(m, l.block) {
+        Some(Obj::Words(ws)) => if l.index < ws.len() {
+            let o = Obj::Words(ws.update(l.index as int, v));
+            Mem { blocks: m.blocks.insert(l.block, o), next: m.next }
+        } else {
+            m
         },
-        Loc::Elem(b, i) => match block(m, b) {
-            Some(Obj::Array(es)) => if i < es.len() {
-                let o = Obj::Array(es.update(i as int, v));
-                Mem { blocks: m.blocks.insert(b, o), next: m.next }
-            } else {
-                m
-            },
-            _ => m,
-        },
+        _ => m,
     }
 }
 
@@ -499,7 +479,9 @@ pub open spec fn peval(p: PExp, env: Env, mode: Mode) -> PEv
 }
 
 /// Find a place: evaluate the pointer, then the index; then `nil` is the
-/// fault `Nil`, and an index outside the array the fault `Bounds`.
+/// fault `Nil`, and an index outside the words the fault `Bounds`.  A
+/// field's number needs no check: the type checker keeps it inside the
+/// record.
 pub open spec fn eval_addr(a: Addr, env: Env, mode: Mode) -> LEv
     decreases a,
 {
@@ -507,7 +489,9 @@ pub open spec fn eval_addr(a: Addr, env: Env, mode: Mode) -> LEv
         Addr::Field(p, k) => match peval(p, env, mode) {
             PEv::Err(f) => LEv::Err(f),
             PEv::Val(Ptr::Null) => LEv::Err(Fault::Nil),
-            PEv::Val(Ptr::Ref(b)) => LEv::Loc(Loc::Field(b, k as nat)),
+            PEv::Val(Ptr::Ref(b)) => {
+                LEv::Loc(Loc { block: b, index: k as nat })
+            },
         },
         Addr::Elem(p, i) => match peval(p, env, mode) {
             PEv::Err(f) => LEv::Err(f),
@@ -515,8 +499,8 @@ pub open spec fn eval_addr(a: Addr, env: Env, mode: Mode) -> LEv
                 Ev::Err(f) => LEv::Err(f),
                 Ev::Val(v) => match x {
                     Ptr::Null => LEv::Err(Fault::Nil),
-                    Ptr::Ref(b) => if 0 <= v < array_len(env.mem, b) {
-                        LEv::Loc(Loc::Elem(b, v as nat))
+                    Ptr::Ref(b) => if 0 <= v < words_len(env.mem, b) {
+                        LEv::Loc(Loc { block: b, index: v as nat })
                     } else {
                         LEv::Err(Fault::Bounds)
                     },
@@ -681,7 +665,7 @@ pub open spec fn ptr_arg(vs: Seq<Val>, k: int) -> Ptr {
 pub open spec fn str_of(m: Mem, p: Ptr) -> Seq<u8> {
     match p {
         Ptr::Ref(b) => match block(m, b) {
-            Some(Obj::Str(s)) => s,
+            Some(Obj::Bytes(s)) => s,
             _ => Seq::empty(),
         },
         Ptr::Null => Seq::empty(),
@@ -733,19 +717,35 @@ pub open spec fn copies(n: int, v: Val) -> Seq<Val> {
     Seq::new(if n < 0 { 0 } else { n as nat }, |_i: int| v)
 }
 
-/// The runtime library (`RUNTIME_SPEC.md`) on the arguments `vs`.  An
-/// argument that is missing or of the wrong sort reads as `0` or `nil`.
+/// The `Sys` functions: the only ones that touch the outside world.
+pub open spec fn sys_call(f: Sys, vs: Seq<Val>, m: Mem, w: World) -> RtRes {
+    match f {
+        Sys::Print => {
+            let out = Event::Out(str_of(m, ptr_arg(vs, 0)));
+            RtRes::Ret(None, m, emit(w, out))
+        },
+        Sys::Flush => RtRes::Ret(None, m, emit(w, Event::Flush)),
+        Sys::Getchar => if w.input.len() > 0 {
+            let c = w.input[0];
+            let w2 = World {
+                events: w.events.push(Event::In(Some(c))),
+                input: w.input.drop_first(),
+            };
+            ret_new(Obj::Bytes(seq![c]), m, w2)
+        } else {
+            ret_new(Obj::Bytes(Seq::empty()), m, emit(w, Event::In(None)))
+        },
+        Sys::Exit => RtRes::Exit(int_arg(vs, 0), w),
+    }
+}
+
+/// The `Lib` functions, on strings and integers.
 ///
 /// `size` wraps the length to `W` bits.  In a run that the implementation
 /// can complete, every string is shorter than `2^(W-1)` (the heap is
 /// capped, `RUNTIME_SPEC.md` §6), so this only makes the model total.
-///
-/// Opaque, so that proofs about arbitrary statements do not unfold every
-/// library function; `lemma_rt_events` and `lemma_rt_frame` give what
-/// they need, and `reveal(rt_call)` gives the rest.
-#[verifier::opaque]
-pub open spec fn rt_call(
-    f: Rt,
+pub open spec fn lib_call(
+    f: Lib,
     vs: Seq<Val>,
     m: Mem,
     w: World,
@@ -755,47 +755,65 @@ pub open spec fn rt_call(
     let s1 = str_of(m, ptr_arg(vs, 1));
     let (i0, i1, i2) = (int_arg(vs, 0), int_arg(vs, 1), int_arg(vs, 2));
     match f {
-        Rt::Print => RtRes::Ret(None, m, emit(w, Event::Out(s0))),
-        Rt::Flush => RtRes::Ret(None, m, emit(w, Event::Flush)),
-        Rt::Getchar => if w.input.len() > 0 {
-            let c = w.input[0];
-            let w2 = World {
-                events: w.events.push(Event::In(Some(c))),
-                input: w.input.drop_first(),
-            };
-            ret_new(Obj::Str(seq![c]), m, w2)
-        } else {
-            ret_new(Obj::Str(Seq::empty()), m, emit(w, Event::In(None)))
+        Lib::Ord => {
+            let c = if s0.len() == 0 { -1 } else { s0[0] as int };
+            ret_int(c, m, w)
         },
-        Rt::Ord => ret_int(if s0.len() == 0 { -1 } else { s0[0] as int }, m, w),
-        Rt::Chr => if 0 <= i0 <= 255 {
-            ret_new(Obj::Str(seq![i0 as u8]), m, w)
+        Lib::Chr => if 0 <= i0 <= 255 {
+            ret_new(Obj::Bytes(seq![i0 as u8]), m, w)
         } else {
             RtRes::Fault(Fault::ChrRange, w)
         },
-        Rt::Size => ret_int(wrap(s0.len() as int, width), m, w),
-        Rt::Substring => if 0 <= i1 && 0 <= i2 && i1 + i2 <= s0.len() {
-            ret_new(Obj::Str(s0.subrange(i1, i1 + i2)), m, w)
+        Lib::Size => ret_int(wrap(s0.len() as int, width), m, w),
+        Lib::Substring => if 0 <= i1 && 0 <= i2 && i1 + i2 <= s0.len() {
+            ret_new(Obj::Bytes(s0.subrange(i1, i1 + i2)), m, w)
         } else {
             RtRes::Fault(Fault::SubstringRange, w)
         },
-        Rt::Concat => ret_new(Obj::Str(s0 + s1), m, w),
-        Rt::Not => ret_int(bool_val(i0 == 0), m, w),
-        Rt::Exit => RtRes::Exit(i0, w),
-        // the fields start as `0`; lowering stores to all of them next
-        Rt::AllocRecord => ret_new(Obj::Record(copies(i0, Val::Int(0))), m, w),
-        Rt::InitArray => if i0 < 0 {
+        Lib::Concat => ret_new(Obj::Bytes(s0 + s1), m, w),
+        Lib::Not => ret_int(bool_val(i0 == 0), m, w),
+        Lib::StringEq => ret_int(bool_val(s0 == s1), m, w),
+        Lib::StringCmp => ret_int(compare(s0, s1), m, w),
+    }
+}
+
+/// The `Alloc` functions: a new block of words.
+pub open spec fn alloc_call(f: Alloc, vs: Seq<Val>, m: Mem, w: World) -> RtRes {
+    let n = int_arg(vs, 0);
+    match f {
+        // the values, as they are
+        Alloc::Record => ret_new(Obj::Words(vs), m, w),
+        Alloc::Array => if n < 0 {
             RtRes::Fault(Fault::NegativeSize, w)
         } else {
-            ret_new(Obj::Array(copies(i0, Val::Int(i1))), m, w)
+            ret_new(Obj::Words(copies(n, Val::Int(int_arg(vs, 1)))), m, w)
         },
-        Rt::InitArrayPtr => if i0 < 0 {
+        Alloc::ArrayPtr => if n < 0 {
             RtRes::Fault(Fault::NegativeSize, w)
         } else {
-            ret_new(Obj::Array(copies(i0, Val::Ptr(ptr_arg(vs, 1)))), m, w)
+            ret_new(Obj::Words(copies(n, Val::Ptr(ptr_arg(vs, 1)))), m, w)
         },
-        Rt::StringEq => ret_int(bool_val(s0 == s1), m, w),
-        Rt::StringCmp => ret_int(compare(s0, s1), m, w),
+    }
+}
+
+/// The runtime library (`RUNTIME_SPEC.md`) on the arguments `vs`.  An
+/// argument that is missing or of the wrong sort reads as `0` or `nil`.
+///
+/// Opaque, so that proofs about arbitrary statements do not unfold every
+/// library function; `lemma_rt_events`, `lemma_rt_quiet` and
+/// `lemma_rt_frame` give what they need, and `reveal(rt_call)` the rest.
+#[verifier::opaque]
+pub open spec fn rt_call(
+    f: Rt,
+    vs: Seq<Val>,
+    m: Mem,
+    w: World,
+    width: Width,
+) -> RtRes {
+    match f {
+        Rt::Sys(g) => sys_call(g, vs, m, w),
+        Rt::Lib(g) => lib_call(g, vs, m, w, width),
+        Rt::Alloc(g) => alloc_call(g, vs, m, w),
     }
 }
 
@@ -1002,11 +1020,11 @@ pub proof fn lemma_rt_events(
 {
     reveal(rt_call);
     match f {
-        Rt::Print => {
+        Rt::Sys(Sys::Print) => {
             lemma_prefix_push(w.events, Event::Out(str_of(m, ptr_arg(vs, 0))));
         },
-        Rt::Flush => lemma_prefix_push(w.events, Event::Flush),
-        Rt::Getchar => {
+        Rt::Sys(Sys::Flush) => lemma_prefix_push(w.events, Event::Flush),
+        Rt::Sys(Sys::Getchar) => {
             if w.input.len() > 0 {
                 lemma_prefix_push(w.events, Event::In(Some(w.input[0])));
             } else {
@@ -1015,6 +1033,23 @@ pub proof fn lemma_rt_events(
         },
         _ => {},
     }
+}
+
+/// Only the `Sys` functions touch the outside world: the others leave its
+/// events and its input as they are.
+pub proof fn lemma_rt_quiet(
+    f: Rt,
+    vs: Seq<Val>,
+    m: Mem,
+    w: World,
+    width: Width,
+)
+    requires
+        !(f is Sys),
+    ensures
+        rt_world(rt_call(f, vs, m, w, width)) == w,
+{
+    reveal(rt_call);
 }
 
 /// The runtime changes no block it did not allocate: every block below

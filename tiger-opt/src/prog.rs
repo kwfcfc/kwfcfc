@@ -36,7 +36,7 @@ pub open spec fn init_mem(strs: Seq<Vec<u8>>) -> Mem {
     Mem {
         blocks: Map::new(
             Set::range(0, strs.len()),
-            |b: Block| Obj::Str(strs[b as int]@),
+            |b: Block| Obj::Bytes(strs[b as int]@),
         ),
         next: strs.len(),
     }

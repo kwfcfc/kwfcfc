@@ -50,12 +50,21 @@ generation can map them to LLVM's `iW` and `ptr` without `ptrtoint` or
 - `Call(d, f, args)`, a call of function `f`, whose result goes to the
   temporary `d` if given. Calls are statements, as after Appel's
   canonicalisation, so expressions stay pure;
-- `RtCall(d, f, args)`, a call of the runtime library: Tiger's standard
-  library (`print`, `flush`, `getchar`, `ord`, `chr`, `size`,
-  `substring`, `concat`, `not`, `exit`) and the helpers lowering calls
-  (`alloc_record`, `init_array`, `init_array_ptr`, `string_eq`,
-  `string_cmp`). `RUNTIME_SPEC.md` at the repository root specifies the
-  library.
+- `RtCall(d, f, args)`, a call of the runtime library, whose functions
+  come in three kinds, apart in the type `Rt`:
+  - `Sys`, the dealings with the operating system: `print`, `flush`,
+    `getchar` and `exit`;
+  - `Lib`, support functions on values: `ord`, `chr`, `size`,
+    `substring`, `concat`, `not`, and `string_eq`/`string_cmp` for the
+    comparisons of strings;
+  - `Alloc`, creating records (`Record`, from the values of the fields)
+    and arrays (`Array` and `ArrayPtr`, for integer and pointer initial
+    values). Code generation may expand these into an allocation and
+    stores, for LLVM to optimise.
+
+  The string comparisons and the `Alloc` functions are not in Tiger's
+  standard library: only lowering calls them. `RUNTIME_SPEC.md` at the
+  repository root specifies the library.
 
 Arguments, stored values and results are expressions of either sort
 (`Arg`), and destinations and parameters temporaries of either sort
@@ -83,14 +92,17 @@ Division by zero is always a runtime error. Expressions are evaluated
 left to right. Statements run under a fuel budget that each loop
 iteration and each call uses up.
 
-Memory is a map from blocks to objects: a record (its fields), an array
-(its elements, a fixed number) or a string (its bytes, which never
-change). Fields and elements hold values of either sort. A pointer is
-`nil` or a block. Only the runtime library allocates blocks, numbered in
-order from a counter, so allocation is deterministic; nothing frees them.
-Finding a place evaluates the pointer, then the index, and then checks:
-a field or element of `nil` is the fault `Nil`, and an index outside the
-array the fault `Bounds`. A store finds its place before it evaluates
+Memory is a map from blocks to objects: words, holding values of either
+sort, or the bytes of a string, which never change. A record's fields
+and an array's elements are both words: the IR does not tell records and
+arrays apart, and how a block is laid out (an array has a length in
+front) is code generation's concern. A pointer is `nil` or a block. Only
+the runtime library allocates blocks, numbered in order from a counter,
+so allocation is deterministic; nothing frees them. Finding a place
+evaluates the pointer, then the index, and then checks: a field or
+element of `nil` is the fault `Nil`, and an index outside the words the
+fault `Bounds`. A field's number needs no check, as the type checker
+keeps it inside the record. A store finds its place before it evaluates
 the value, as the Tiger manual has assignment evaluate the lvalue first.
 A program starts with string literal `k` in block `k` (`prog::init_env`).
 
@@ -113,9 +125,12 @@ outcomes, each of which keeps the world, so the events before a fault, an
 Runtime calls use no fuel. The library is one spec function, `rt_call`,
 of the arguments, the memory and the world, following Appel's manual: it
 returns a value or nothing, faults, or exits. `print`, `flush` and
-`getchar` add one event each (`lemma_rt_events`), and the library changes
-no block it did not allocate (`lemma_rt_frame`). Functions that return a
-string return a new block, so the model stays deterministic.
+`getchar` add one event each (`lemma_rt_events`), only the `Sys`
+functions touch the outside world (`lemma_rt_quiet`), and the library
+changes no block it did not allocate (`lemma_rt_frame`). Functions that
+return a string return a new block, so the model stays deterministic. A
+new record holds exactly the values it is given, so no half-built record
+is ever seen.
 
 Statements run against a table of functions. A call evaluates its
 arguments left to right and runs the function's body from a state of its
@@ -179,8 +194,8 @@ definitions `reveal` them.
 lists what lowering builds for each construct, and how many loops a
 `break` leaves. Most constructs map to an IR node or a runtime call of
 their own: `nil`, string literals, field and element accesses, record
-creation (`alloc_record`, then a store per field), array creation, and
-string comparison (`string_eq`, `string_cmp`). The others are built there
+creation (`Alloc::Record` on the values of the fields), array creation,
+and string comparison (`string_eq`, `string_cmp`). The others are built there
 from IR nodes, with `mk_*` functions for lowering, and a lemma states what
 each one means:
 

@@ -7,8 +7,8 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use tiger_opt::ir::{
-    Addr, Arg, Args, BinOp, Dst, Exp, Fun, PExp, Prog, Rt, Stm, args_of,
-    copy_arg, copy_exp, copy_stm,
+    Addr, Alloc, Arg, Args, BinOp, Dst, Exp, Fun, Lib, PExp, Prog, Rt, Stm,
+    Sys, args_of, copy_arg, copy_exp, copy_stm,
 };
 use tiger_opt::pipeline::{Pass, optimize, run_pipeline};
 use tiger_opt::prog::optimize_prog;
@@ -32,9 +32,10 @@ enum Val {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Obj {
-    Record(Vec<Val>),
-    Array(Vec<Val>),
-    Str(Vec<u8>),
+    /// The fields of a record or the elements of an array.
+    Words(Vec<Val>),
+    /// A string.
+    Bytes(Vec<u8>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -131,48 +132,30 @@ fn finish(v: i128, m: Mode) -> Result<i128, Fault> {
     }
 }
 
-/// A place: field `k` of the record in block `b`, or element `i` of the
-/// array in block `b`.
+/// A place: word `i` of block `b`.
 #[derive(Clone, Copy, Debug)]
-enum Loc {
-    Field(usize, usize),
-    Elem(usize, usize),
-}
+struct Loc(usize, usize);
 
-fn array_len(env: &Env, b: usize) -> i128 {
+fn words_len(env: &Env, b: usize) -> i128 {
     match env.blocks.get(&b) {
-        Some(Obj::Array(es)) => es.len() as i128,
+        Some(Obj::Words(ws)) => ws.len() as i128,
         _ => 0,
     }
 }
 
-/// What a place holds; nothing for a field the block has no record with.
-fn read_loc(env: &Env, l: Loc) -> Option<Val> {
-    match l {
-        Loc::Field(b, k) => match env.blocks.get(&b) {
-            Some(Obj::Record(fs)) => fs.get(k).cloned(),
-            _ => None,
-        },
-        Loc::Elem(b, i) => match env.blocks.get(&b) {
-            Some(Obj::Array(es)) => es.get(i).cloned(),
-            _ => None,
-        },
+/// What a place holds; nothing past the end of the words.
+fn read_loc(env: &Env, Loc(b, i): Loc) -> Option<Val> {
+    match env.blocks.get(&b) {
+        Some(Obj::Words(ws)) => ws.get(i).cloned(),
+        _ => None,
     }
 }
 
-fn write_loc(env: &mut Env, l: Loc, v: Val) {
-    let slot = match l {
-        Loc::Field(b, k) => match env.blocks.get_mut(&b) {
-            Some(Obj::Record(fs)) => fs.get_mut(k),
-            _ => None,
-        },
-        Loc::Elem(b, i) => match env.blocks.get_mut(&b) {
-            Some(Obj::Array(es)) => es.get_mut(i),
-            _ => None,
-        },
-    };
-    if let Some(slot) = slot {
-        *slot = v;
+fn write_loc(env: &mut Env, Loc(b, i): Loc, v: Val) {
+    if let Some(Obj::Words(ws)) = env.blocks.get_mut(&b) {
+        if let Some(slot) = ws.get_mut(i) {
+            *slot = v;
+        }
     }
 }
 
@@ -238,15 +221,15 @@ fn eval_addr(a: &Addr, env: &Env, m: Mode) -> Result<Loc, Fault> {
     match a {
         Addr::Field(p, k) => match peval(p, env, m)? {
             Ptr::Null => Err(Fault::Nil),
-            Ptr::Ref(b) => Ok(Loc::Field(b, *k as usize)),
+            Ptr::Ref(b) => Ok(Loc(b, *k as usize)),
         },
         Addr::Elem(p, i) => {
             let x = peval(p, env, m)?;
             let v = eval(i, env, m)?;
             match x {
                 Ptr::Null => Err(Fault::Nil),
-                Ptr::Ref(b) if 0 <= v && v < array_len(env, b) => {
-                    Ok(Loc::Elem(b, v as usize))
+                Ptr::Ref(b) if 0 <= v && v < words_len(env, b) => {
+                    Ok(Loc(b, v as usize))
                 }
                 Ptr::Ref(_) => Err(Fault::Bounds),
             }
@@ -298,7 +281,7 @@ enum RtEnd {
 fn str_of(env: &Env, p: Ptr) -> Vec<u8> {
     match p {
         Ptr::Ref(b) => match env.blocks.get(&b) {
-            Some(Obj::Str(s)) => s.clone(),
+            Some(Obj::Bytes(s)) => s.clone(),
             _ => vec![],
         },
         Ptr::Null => vec![],
@@ -321,57 +304,59 @@ fn rt_call(f: Rt, vs: &[Val], env: &mut Env, m: Mode) -> RtEnd {
     let (i0, i1, i2) = (int(0), int(1), int(2));
     let ret_int = |v: i128| RtEnd::Ret(Some(Val::Int(v)));
     match f {
-        Rt::Print => {
+        Rt::Sys(Sys::Print) => {
             env.world.events.push(Event::Out(s0));
             RtEnd::Ret(None)
         }
-        Rt::Flush => {
+        Rt::Sys(Sys::Flush) => {
             env.world.events.push(Event::Flush);
             RtEnd::Ret(None)
         }
-        Rt::Getchar => {
+        Rt::Sys(Sys::Getchar) => {
             if env.world.input.is_empty() {
                 env.world.events.push(Event::In(None));
-                RtEnd::Ret(new_block(env, Obj::Str(vec![])))
+                RtEnd::Ret(new_block(env, Obj::Bytes(vec![])))
             } else {
                 let c = env.world.input.remove(0);
                 env.world.events.push(Event::In(Some(c)));
-                RtEnd::Ret(new_block(env, Obj::Str(vec![c])))
+                RtEnd::Ret(new_block(env, Obj::Bytes(vec![c])))
             }
         }
-        Rt::Ord => ret_int(s0.first().map_or(-1, |c| *c as i128)),
-        Rt::Chr if (0..=255).contains(&i0) => {
-            RtEnd::Ret(new_block(env, Obj::Str(vec![i0 as u8])))
+        Rt::Sys(Sys::Exit) => RtEnd::Exit(i0),
+        Rt::Lib(Lib::Ord) => ret_int(s0.first().map_or(-1, |c| *c as i128)),
+        Rt::Lib(Lib::Chr) if (0..=255).contains(&i0) => {
+            RtEnd::Ret(new_block(env, Obj::Bytes(vec![i0 as u8])))
         }
-        Rt::Chr => RtEnd::Fault(Fault::ChrRange),
-        Rt::Size => ret_int(wrap(s0.len() as i128, m)),
-        Rt::Substring if i1 >= 0 && i2 >= 0 && i1 + i2 <= s0.len() as i128 => {
+        Rt::Lib(Lib::Chr) => RtEnd::Fault(Fault::ChrRange),
+        Rt::Lib(Lib::Size) => ret_int(wrap(s0.len() as i128, m)),
+        Rt::Lib(Lib::Substring)
+            if i1 >= 0 && i2 >= 0 && i1 + i2 <= s0.len() as i128 =>
+        {
             let s = s0[i1 as usize..(i1 + i2) as usize].to_vec();
-            RtEnd::Ret(new_block(env, Obj::Str(s)))
+            RtEnd::Ret(new_block(env, Obj::Bytes(s)))
         }
-        Rt::Substring => RtEnd::Fault(Fault::SubstringRange),
-        Rt::Concat => RtEnd::Ret(new_block(env, Obj::Str([s0, s1].concat()))),
-        Rt::Not => ret_int((i0 == 0) as i128),
-        Rt::Exit => RtEnd::Exit(i0),
-        Rt::AllocRecord => {
-            let fields = vec![Val::Int(0); i0.max(0) as usize];
-            RtEnd::Ret(new_block(env, Obj::Record(fields)))
+        Rt::Lib(Lib::Substring) => RtEnd::Fault(Fault::SubstringRange),
+        Rt::Lib(Lib::Concat) => {
+            RtEnd::Ret(new_block(env, Obj::Bytes([s0, s1].concat())))
         }
-        Rt::InitArray | Rt::InitArrayPtr if i0 < 0 => {
-            RtEnd::Fault(Fault::NegativeSize)
-        }
-        Rt::InitArray => {
-            let es = vec![Val::Int(i1); i0 as usize];
-            RtEnd::Ret(new_block(env, Obj::Array(es)))
-        }
-        Rt::InitArrayPtr => {
-            let es = vec![Val::Ptr(ptr(1)); i0 as usize];
-            RtEnd::Ret(new_block(env, Obj::Array(es)))
-        }
-        Rt::StringEq => ret_int((s0 == s1) as i128),
+        Rt::Lib(Lib::Not) => ret_int((i0 == 0) as i128),
+        Rt::Lib(Lib::StringEq) => ret_int((s0 == s1) as i128),
         // `Vec<u8>` orders lexicographically, by unsigned bytes, with a
         // proper prefix first
-        Rt::StringCmp => ret_int(s0.cmp(&s1) as i128),
+        Rt::Lib(Lib::StringCmp) => ret_int(s0.cmp(&s1) as i128),
+        // a record holds its values as they are
+        Rt::Alloc(Alloc::Record) => {
+            RtEnd::Ret(new_block(env, Obj::Words(vs.to_vec())))
+        }
+        Rt::Alloc(_) if i0 < 0 => RtEnd::Fault(Fault::NegativeSize),
+        Rt::Alloc(Alloc::Array) => {
+            let es = vec![Val::Int(i1); i0 as usize];
+            RtEnd::Ret(new_block(env, Obj::Words(es)))
+        }
+        Rt::Alloc(Alloc::ArrayPtr) => {
+            let es = vec![Val::Ptr(ptr(1)); i0 as usize];
+            RtEnd::Ret(new_block(env, Obj::Words(es)))
+        }
     }
 }
 
@@ -506,7 +491,7 @@ fn run(s: &Stm, env: Env, fuel: u64, mode: Mode, funs: &[Fun]) -> Outcome {
 fn init(p: &Prog, input: &[u8]) -> Env {
     let mut env = Env::default();
     for (k, s) in p.strs.iter().enumerate() {
-        env.blocks.insert(k, Obj::Str(s.clone()));
+        env.blocks.insert(k, Obj::Bytes(s.clone()));
     }
     env.next = p.strs.len();
     env.world.input = input.to_vec();
@@ -863,9 +848,9 @@ fn for_loops_run_from_lo_to_hi() {
     let f0 = || field(pt(0), 0);
     let body = Stm::Store(f0(), int(bin(Add, load(f0()), c(1))));
     let prog = mk_for(0, 1, c(1), load(f0()), body);
-    let out = exec(&prog, heap(vec![Obj::Record(ints_of(&[3]))]), 64, WRAP64);
+    let out = exec(&prog, heap(vec![Obj::Words(ints_of(&[3]))]), 64, WRAP64);
     let Outcome::Done(end) = out else { panic!("{out:?}") };
-    assert_eq!(end.blocks[&0], Obj::Record(ints_of(&[6])));
+    assert_eq!(end.blocks[&0], Obj::Words(ints_of(&[6])));
     let div0 = || bin(Div, c(1), c(0));
     let ovf = || bin(Mul, c(i64::MIN), c(2));
     let prog = mk_for(0, 1, div0(), ovf(), Stm::Nop);
@@ -910,8 +895,8 @@ fn a_break_in_a_while_condition_leaves_the_enclosing_loop() {
 fn nil_and_bounds_are_faults() {
     use BinOp::*;
     // p0 points to a record (5, 6), p1 to an array [1, 2, 3]
-    let rec = Obj::Record(ints_of(&[5, 6]));
-    let env = heap(vec![rec, Obj::Array(ints_of(&[1, 2, 3]))]);
+    let rec = Obj::Words(ints_of(&[5, 6]));
+    let env = heap(vec![rec, Obj::Words(ints_of(&[1, 2, 3]))]);
     let get = |e: Exp| eval(&e, &env, WRAP64).map_err(fault_name);
     assert_eq!(get(load(field(pt(0), 1))), Ok(6));
     assert_eq!(get(load(elem(pt(1), c(2)))), Ok(3));
@@ -936,16 +921,17 @@ fn nil_and_bounds_are_faults() {
 
 #[test]
 fn records_and_arrays_are_shared_through_pointers() {
-    // p0 := alloc_record(2); p0.0 := 1; p0.1 := 2; p1 := p0; p1.1 := 9;
-    // p2 := alloc_record(2); t0 := p0 = p1; t1 := p0 = p2; t2 := p0.1
-    let rec = |p: u32| rt(Some(Dst::Ptr(p)), Rt::AllocRecord, ints(vec![c(2)]));
+    // p0 := record(1, 2); p1 := p0; p1.1 := 9; p2 := record(1, 2);
+    // t0 := p0 = p1; t1 := p0 = p2; t2 := p0.1
+    let new = |p: u32| {
+        let fields = ints(vec![c(1), c(2)]);
+        rt(Some(Dst::Ptr(p)), Rt::Alloc(Alloc::Record), fields)
+    };
     let prog = block(vec![
-        rec(0),
-        Stm::Store(field(pt(0), 0), int(c(1))),
-        Stm::Store(field(pt(0), 1), int(c(2))),
+        new(0),
         Stm::PMove(1, pt(0)),
         Stm::Store(field(pt(1), 1), int(c(9))),
-        rec(2),
+        new(2),
         mv(0, ptr_eq(pt(0), pt(1))),
         mv(1, ptr_eq(pt(0), pt(2))),
         mv(2, load(field(pt(0), 1))),
@@ -953,24 +939,31 @@ fn records_and_arrays_are_shared_through_pointers() {
     let out = exec(&prog, Env::default(), 0, WRAP64);
     let Outcome::Done(end) = out else { panic!("{out:?}") };
     assert_eq!((end.temps[&0], end.temps[&1], end.temps[&2]), (1, 0, 9));
-    // blocks are allocated in order, and a new record's fields are 0
-    assert_eq!(end.blocks[&0], Obj::Record(ints_of(&[1, 9])));
-    assert_eq!(end.blocks[&1], Obj::Record(ints_of(&[0, 0])));
+    // blocks are allocated in order, and a new record holds its values
+    assert_eq!(end.blocks[&0], Obj::Words(ints_of(&[1, 9])));
+    assert_eq!(end.blocks[&1], Obj::Words(ints_of(&[1, 2])));
     assert_eq!(end.next, 2);
+    // the values can be of either sort
+    let mixed = vec![int(c(5)), ptr(PExp::Nil), ptr(pt(0))];
+    let s = seq(new(0), rt(Some(Dst::Ptr(1)), Rt::Alloc(Alloc::Record), mixed));
+    let out = exec(&s, Env::default(), 0, WRAP64);
+    let Outcome::Done(end) = out else { panic!("{out:?}") };
+    let want = vec![Val::Int(5), Val::Ptr(Ptr::Null), Val::Ptr(Ptr::Ref(0))];
+    assert_eq!(end.blocks[&1], Obj::Words(want));
     // an array holds n copies of its initial value; n < 0 is a fault
     let arr = |n: i64| {
-        rt(Some(Dst::Ptr(0)), Rt::InitArray, ints(vec![c(n), c(7)]))
+        rt(Some(Dst::Ptr(0)), Rt::Alloc(Alloc::Array), ints(vec![c(n), c(7)]))
     };
     let out = exec(&arr(3), Env::default(), 0, WRAP64);
     let Outcome::Done(end) = out else { panic!("{out:?}") };
-    assert_eq!(end.blocks[&0], Obj::Array(ints_of(&[7, 7, 7])));
+    assert_eq!(end.blocks[&0], Obj::Words(ints_of(&[7, 7, 7])));
     let out = exec(&arr(-1), Env::default(), 0, WRAP64);
     assert_eq!(out, Outcome::Fault("negative size", World::default()));
     let two_nils = vec![int(c(2)), ptr(PExp::Nil)];
-    let nils = rt(Some(Dst::Ptr(0)), Rt::InitArrayPtr, two_nils);
+    let nils = rt(Some(Dst::Ptr(0)), Rt::Alloc(Alloc::ArrayPtr), two_nils);
     let out = exec(&nils, Env::default(), 0, WRAP64);
     let Outcome::Done(end) = out else { panic!("{out:?}") };
-    assert_eq!(end.blocks[&0], Obj::Array(vec![Val::Ptr(Ptr::Null); 2]));
+    assert_eq!(end.blocks[&0], Obj::Words(vec![Val::Ptr(Ptr::Null); 2]));
 }
 
 /// A program with the literals "ab", "", "b" and "\xff".
@@ -993,18 +986,19 @@ fn the_string_functions_follow_the_manual() {
             o => panic!("{o:?}"),
         }
     };
-    assert_eq!(to_int(Rt::Size, vec![lit(0)]), Ok(2));
-    assert_eq!(to_int(Rt::Ord, vec![lit(0)]), Ok(97));
-    assert_eq!(to_int(Rt::Ord, vec![lit(1)]), Ok(-1));
-    assert_eq!(to_int(Rt::Not, ints(vec![c(0)])), Ok(1));
-    assert_eq!(to_int(Rt::Not, ints(vec![c(5)])), Ok(0));
+    assert_eq!(to_int(Rt::Lib(Lib::Size), vec![lit(0)]), Ok(2));
+    assert_eq!(to_int(Rt::Lib(Lib::Ord), vec![lit(0)]), Ok(97));
+    assert_eq!(to_int(Rt::Lib(Lib::Ord), vec![lit(1)]), Ok(-1));
+    assert_eq!(to_int(Rt::Lib(Lib::Not), ints(vec![c(0)])), Ok(1));
+    assert_eq!(to_int(Rt::Lib(Lib::Not), ints(vec![c(5)])), Ok(0));
     // lexicographic by unsigned bytes; a proper prefix comes first
     let order = [(0, 2, -1), (2, 0, 1), (0, 0, 0), (1, 0, -1), (3, 0, 1)];
     for (a, b, want) in order {
-        assert_eq!(to_int(Rt::StringCmp, vec![lit(a), lit(b)]), Ok(want));
+        let cmp = Rt::Lib(Lib::StringCmp);
+        assert_eq!(to_int(cmp, vec![lit(a), lit(b)]), Ok(want));
     }
-    assert_eq!(to_int(Rt::StringEq, vec![lit(0), lit(0)]), Ok(1));
-    assert_eq!(to_int(Rt::StringEq, vec![lit(0), lit(2)]), Ok(0));
+    assert_eq!(to_int(Rt::Lib(Lib::StringEq), vec![lit(0), lit(0)]), Ok(1));
+    assert_eq!(to_int(Rt::Lib(Lib::StringEq), vec![lit(0), lit(2)]), Ok(0));
     let to_str = |f: Rt, a: Vec<Arg>| {
         match exec(&rt(Some(Dst::Ptr(0)), f, a), start.clone(), 0, WRAP64) {
             Outcome::Done(e) => Ok(str_of(&e, e.ptrs[&0])),
@@ -1012,12 +1006,13 @@ fn the_string_functions_follow_the_manual() {
             o => panic!("{o:?}"),
         }
     };
-    assert_eq!(to_str(Rt::Chr, ints(vec![c(65)])), Ok(b"A".to_vec()));
-    assert_eq!(to_str(Rt::Chr, ints(vec![c(256)])), Err("chr"));
-    assert_eq!(to_str(Rt::Chr, ints(vec![c(-1)])), Err("chr"));
-    assert_eq!(to_str(Rt::Concat, vec![lit(0), lit(2)]), Ok(b"abb".to_vec()));
+    assert_eq!(to_str(Rt::Lib(Lib::Chr), ints(vec![c(65)])), Ok(b"A".to_vec()));
+    assert_eq!(to_str(Rt::Lib(Lib::Chr), ints(vec![c(256)])), Err("chr"));
+    assert_eq!(to_str(Rt::Lib(Lib::Chr), ints(vec![c(-1)])), Err("chr"));
+    let both = to_str(Rt::Lib(Lib::Concat), vec![lit(0), lit(2)]);
+    assert_eq!(both, Ok(b"abb".to_vec()));
     let sub = |f: i64, n: i64| {
-        to_str(Rt::Substring, vec![lit(0), int(c(f)), int(c(n))])
+        to_str(Rt::Lib(Lib::Substring), vec![lit(0), int(c(f)), int(c(n))])
     };
     assert_eq!(sub(1, 1), Ok(b"b".to_vec()));
     assert_eq!(sub(2, 0), Ok(vec![]));
@@ -1030,8 +1025,8 @@ fn the_string_functions_follow_the_manual() {
 fn input_and_output_are_events() {
     // print("ab"); p0 := getchar(); p1 := getchar(); p2 := getchar();
     // print(p0)
-    let get = |p: u32| rt(Some(Dst::Ptr(p)), Rt::Getchar, vec![]);
-    let print = |q: PExp| rt(None, Rt::Print, vec![ptr(q)]);
+    let get = |p: u32| rt(Some(Dst::Ptr(p)), Rt::Sys(Sys::Getchar), vec![]);
+    let print = |q: PExp| rt(None, Rt::Sys(Sys::Print), vec![ptr(q)]);
     let main = block(vec![
         print(PExp::Str(0)),
         get(0),
@@ -1055,7 +1050,8 @@ fn input_and_output_are_events() {
     assert_eq!(str_of(&end, end.ptrs[&1]), str_of(&end, end.ptrs[&2]));
     assert_ne!(end.ptrs[&1], end.ptrs[&2]);
     // a fault keeps the events before it
-    let bad = seq(print(PExp::Str(0)), rt(None, Rt::Chr, ints(vec![c(300)])));
+    let chr = rt(None, Rt::Lib(Lib::Chr), ints(vec![c(300)]));
+    let bad = seq(print(PExp::Str(0)), chr);
     let out = exec(&bad, init(&literals(), b""), 0, WRAP64);
     let before = saw(vec![Event::Out(b"ab".to_vec())]);
     assert_eq!(out, Outcome::Fault("chr", before));
@@ -1081,7 +1077,7 @@ fn calls_bind_parameters_and_share_memory() {
         result: int(bin(Add, bin(Mul, t(0), t(1)), t(7))),
     };
     let funs = [f()];
-    let mut env = heap(vec![Obj::Record(ints_of(&[0]))]);
+    let mut env = heap(vec![Obj::Words(ints_of(&[0]))]);
     env.temps = HashMap::from([(0, 10), (7, 100)]);
     let args = vec![ptr(pt(0)), int(c(6)), int(c(7))];
     let out = run(&call(into(3), 0, args), env.clone(), 8, WRAP64, &funs);
@@ -1089,7 +1085,7 @@ fn calls_bind_parameters_and_share_memory() {
     // the callee's store is visible
     let mut end = env.clone();
     end.temps.insert(3, 42);
-    end.blocks.insert(0, Obj::Record(ints_of(&[6])));
+    end.blocks.insert(0, Obj::Words(ints_of(&[6])));
     assert_eq!(out, Outcome::Done(end));
     // the arguments are evaluated left to right, before the call
     let div0 = || bin(Div, c(1), c(0));
@@ -1154,7 +1150,7 @@ fn optimize_prog_optimises_every_function() {
         body: mv(1, bin(Add, t(0), c(0))),
         result: int(bin(Mul, t(1), c(1))),
     };
-    let print = rt(None, Rt::Print, vec![lit(0)]);
+    let print = rt(None, Rt::Sys(Sys::Print), vec![lit(0)]);
     let main = seq(call(into(2), 0, ints(vec![c(7)])), print);
     let prog = Prog { strs: vec![b"hi".to_vec()], funs: vec![f, fact()], main };
     let opt = optimize_prog(&vec![Pass::Simplify], prog, WRAP64);
@@ -1171,7 +1167,7 @@ fn optimize_prog_optimises_every_function() {
 // ----- the outside world ---------------------------------------------------
 
 fn flush() -> Stm {
-    Stm::RtCall(None, Rt::Flush, Args::Nil)
+    Stm::RtCall(None, Rt::Sys(Sys::Flush), Args::Nil)
 }
 
 #[test]
@@ -1189,7 +1185,7 @@ fn events_and_exit_are_observable() {
     let prog = seq(flush(), mv(0, bin(Div, c(1), c(0))));
     assert_eq!(go(&prog), Outcome::Fault("div0", flushes(1)));
     // `exit` in a function ends the whole program
-    let exit3 = rt(None, Rt::Exit, ints(vec![c(3)]));
+    let exit3 = rt(None, Rt::Sys(Sys::Exit), ints(vec![c(3)]));
     let body = seq(flush(), exit3);
     let f = Fun { params: vec![], body, result: int(c(0)) };
     let main = seq(call(None, 0, vec![]), mv(0, c(99)));
@@ -1235,17 +1231,26 @@ fn check_prog_follows_the_type_checker() {
     assert!(ok(vec![], while_(c(1), mk_while_pre(Stm::Break(1), c(1), Stm::Nop))));
     // the runtime functions take their own numbers and sorts of arguments,
     // and a result goes to a temporary of its sort
-    assert!(ok(vec![], rt(None, Rt::Exit, ints(vec![c(0)]))));
-    assert!(!ok(vec![], rt(None, Rt::Exit, vec![])));
-    assert!(!ok(vec![], rt(into(0), Rt::Flush, vec![])));
-    assert!(ok(vec![], rt(into(0), Rt::Size, vec![lit(0)])));
-    assert!(!ok(vec![], rt(into(0), Rt::Size, ints(vec![c(0)]))));
-    assert!(!ok(vec![], rt(Some(Dst::Ptr(0)), Rt::Size, vec![lit(0)])));
-    assert!(ok(vec![], rt(None, Rt::Getchar, vec![])));
+    assert!(ok(vec![], rt(None, Rt::Sys(Sys::Exit), ints(vec![c(0)]))));
+    assert!(!ok(vec![], rt(None, Rt::Sys(Sys::Exit), vec![])));
+    assert!(!ok(vec![], rt(into(0), Rt::Sys(Sys::Flush), vec![])));
+    assert!(ok(vec![], rt(into(0), Rt::Lib(Lib::Size), vec![lit(0)])));
+    assert!(!ok(vec![], rt(into(0), Rt::Lib(Lib::Size), ints(vec![c(0)]))));
+    let p0 = Some(Dst::Ptr(0));
+    assert!(!ok(vec![], rt(p0, Rt::Lib(Lib::Size), vec![lit(0)])));
+    assert!(ok(vec![], rt(None, Rt::Sys(Sys::Getchar), vec![])));
     let arr = |v: Arg| vec![int(c(2)), v];
-    assert!(ok(vec![], rt(Some(Dst::Ptr(0)), Rt::InitArray, arr(int(c(0))))));
-    assert!(!ok(vec![], rt(Some(Dst::Ptr(0)), Rt::InitArray, arr(lit(0)))));
-    assert!(ok(vec![], rt(Some(Dst::Ptr(0)), Rt::InitArrayPtr, arr(lit(0)))));
+    let ints_of_n = Rt::Alloc(Alloc::Array);
+    let ptrs_of_n = Rt::Alloc(Alloc::ArrayPtr);
+    assert!(ok(vec![], rt(p0, ints_of_n, arr(int(c(0))))));
+    assert!(!ok(vec![], rt(p0, ints_of_n, arr(lit(0)))));
+    assert!(ok(vec![], rt(p0, ptrs_of_n, arr(lit(0)))));
+    // a record takes any number of values, of either sort, and is a pointer
+    let rec = || vec![int(c(1)), lit(0)];
+    let new = |d: Option<Dst>| rt(d, Rt::Alloc(Alloc::Record), rec());
+    assert!(ok(vec![], new(Some(Dst::Ptr(0)))));
+    assert!(ok(vec![], rt(None, Rt::Alloc(Alloc::Record), vec![])));
+    assert!(!ok(vec![], new(into(0))));
 }
 
 #[test]
@@ -1351,19 +1356,22 @@ fn gen_rt(r: &mut Rng) -> Stm {
     let pd = Some(Dst::Ptr(r.below(3) as u32));
     let id = into(r.below(3) as u32);
     match r.below(13) {
-        0 => rt(None, Rt::Print, vec![s(r)]),
-        1 => rt(pd, Rt::Getchar, vec![]),
-        2 => rt(id, Rt::Ord, vec![s(r)]),
-        3 => rt(pd, Rt::Chr, vec![i(r)]),
-        4 => rt(id, Rt::Size, vec![s(r)]),
-        5 => rt(pd, Rt::Substring, vec![s(r), small(r), small(r)]),
-        6 => rt(pd, Rt::Concat, vec![s(r), lit(r.below(2) as u32)]),
-        7 => rt(id, Rt::StringCmp, vec![s(r), s(r)]),
-        8 => rt(id, Rt::StringEq, vec![s(r), s(r)]),
-        9 => rt(id, Rt::Not, vec![i(r)]),
-        10 => rt(pd, Rt::AllocRecord, ints(vec![c(r.below(3) as i64)])),
-        11 => rt(pd, Rt::InitArray, vec![small(r), i(r)]),
-        _ => rt(pd, Rt::InitArrayPtr, vec![small(r), s(r)]),
+        0 => rt(None, Rt::Sys(Sys::Print), vec![s(r)]),
+        1 => rt(pd, Rt::Sys(Sys::Getchar), vec![]),
+        2 => rt(id, Rt::Lib(Lib::Ord), vec![s(r)]),
+        3 => rt(pd, Rt::Lib(Lib::Chr), vec![i(r)]),
+        4 => rt(id, Rt::Lib(Lib::Size), vec![s(r)]),
+        5 => rt(pd, Rt::Lib(Lib::Substring), vec![s(r), small(r), small(r)]),
+        6 => rt(pd, Rt::Lib(Lib::Concat), vec![s(r), lit(r.below(2) as u32)]),
+        7 => rt(id, Rt::Lib(Lib::StringCmp), vec![s(r), s(r)]),
+        8 => rt(id, Rt::Lib(Lib::StringEq), vec![s(r), s(r)]),
+        9 => rt(id, Rt::Lib(Lib::Not), vec![i(r)]),
+        10 => {
+            let fields = (0..r.below(4)).map(|_| gen_val(r)).collect();
+            rt(pd, Rt::Alloc(Alloc::Record), fields)
+        }
+        11 => rt(pd, Rt::Alloc(Alloc::Array), vec![small(r), i(r)]),
+        _ => rt(pd, Rt::Alloc(Alloc::ArrayPtr), vec![small(r), s(r)]),
     }
 }
 
@@ -1419,7 +1427,8 @@ fn gen_stm_in(
         6 => match r.below(4) {
             0 => flush(),
             1 => {
-                let exit = rt(None, Rt::Exit, vec![int(gen_exp(r, 1))]);
+                let code = vec![int(gen_exp(r, 1))];
+                let exit = rt(None, Rt::Sys(Sys::Exit), code);
                 if_(gen_exp(r, 1), exit, Stm::Nop)
             }
             _ => Stm::Nop,
@@ -1470,11 +1479,11 @@ fn gen_env(r: &mut Rng) -> Env {
         env.temps.insert(i, [0, 1, -1, 5, i64::MAX, i64::MIN, i32::MAX as i64][r.below(7) as usize]);
     }
     let blocks = [
-        Obj::Str(b"ab".to_vec()),
-        Obj::Str(vec![]),
-        Obj::Record(vec![Val::Int(5), Val::Ptr(Ptr::Ref(3))]),
-        Obj::Array(ints_of(&[1, -1, 7])),
-        Obj::Array(vec![Val::Ptr(Ptr::Ref(2)), Val::Ptr(Ptr::Null)]),
+        Obj::Bytes(b"ab".to_vec()),
+        Obj::Bytes(vec![]),
+        Obj::Words(vec![Val::Int(5), Val::Ptr(Ptr::Ref(3))]),
+        Obj::Words(ints_of(&[1, -1, 7])),
+        Obj::Words(vec![Val::Ptr(Ptr::Ref(2)), Val::Ptr(Ptr::Null)]),
     ];
     for (b, o) in blocks.into_iter().enumerate() {
         env.blocks.insert(b, o);

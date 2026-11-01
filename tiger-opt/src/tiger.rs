@@ -12,20 +12,19 @@
 //! | `Op` with `>` and `>=` on integers     | `gt`, `ge`                      |
 //! | `Op` with `=` and `<>` on records and  | `PtrEq`, `ptr_ne`               |
 //! | arrays (and `nil`)                     |                                 |
-//! | `Op` with `=` and `<>` on strings      | `RtCall` of `StringEq`, then    |
-//! |                                        | the result, or `== 0`           |
-//! | `Op` with `< <= > >=` on strings       | `RtCall` of `StringCmp`, then   |
-//! |                                        | the result compared with `0`    |
+//! | `Op` with `=` and `<>` on strings      | `RtCall` of `Lib::StringEq`,    |
+//! |                                        | then the result, or `== 0`      |
+//! | `Op` with `< <= > >=` on strings       | `RtCall` of `Lib::StringCmp`,   |
+//! |                                        | then the result compared with 0 |
 //! | `Var`, `Assign` of a variable that     | `Temp`, `Move` (integers);      |
 //! | does not escape                        | `PExp::Temp`, `PMove` (others)  |
 //! | `Var` and `Assign` of `r.f`            | `Load`, `Store` of `Field(r, k)`|
 //! |                                        | with `f` the `k`-th field       |
 //! | `Var` and `Assign` of `a[i]`           | `Load`, `Store` of `Elem(a, i)` |
-//! | `Record`                               | `RtCall` of `AllocRecord` into  |
-//! |                                        | a temporary, then a `Store` per |
-//! |                                        | field                           |
-//! | `Array`                                | `RtCall` of `InitArray` or      |
-//! |                                        | `InitArrayPtr`                  |
+//! | `Record`                               | `RtCall` of `Alloc::Record` on  |
+//! |                                        | the field values                |
+//! | `Array`                                | `RtCall` of `Alloc::Array` or   |
+//! |                                        | `Alloc::ArrayPtr`               |
 //! | `Seq`                                  | `Seq`                           |
 //! | `If` (also `&` and `|`, which the      | `If`, assigning a result        |
 //! | parser rewrites)                       | temporary if it has a value     |
@@ -33,14 +32,15 @@
 //! | `For`                                  | `for_loop`                      |
 //! | `Break`                                | `Break(n)`                      |
 //! | `Call` of a Tiger function             | `Call`, into a temporary        |
-//! | `Call` of a library function           | `RtCall`                        |
+//! | `Call` of a library function           | `RtCall` of `Sys` or `Lib`      |
 //! | `Let` with function declarations       | functions of the `Prog`         |
 //!
 //! A record's fields and an array's size and initial value are evaluated
-//! left to right before the `RtCall`, as the Tiger manual requires; the
-//! fields are stored after it, in order.  So `AllocRecord`'s initial `0`s
-//! are never seen.  An expression that reads a field or an element checks
-//! for `nil` and for the array's bounds itself (`sem::eval_addr`).
+//! left to right before the `RtCall`, as the Tiger manual requires, so the
+//! new block holds its values from the start.  Records and arrays are both
+//! blocks of words in the IR; a record's field is a word at a fixed
+//! number, an array's element a word at a computed index, checked against
+//! the number of words (`sem::eval_addr`).  Both check for `nil`.
 //!
 //! The constructs without an IR node of their own are built here from IR
 //! nodes, with an `mk_*` function for lowering and a lemma that states what

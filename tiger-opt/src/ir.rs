@@ -99,10 +99,24 @@ pub enum Dst {
     Ptr(Temp),
 }
 
-/// A function of the runtime library (`RUNTIME_SPEC.md`): the standard
-/// library of Tiger and the helpers that lowering calls.
+/// A function of the runtime library (`RUNTIME_SPEC.md`), of one of three
+/// kinds.  Only lowering calls `Lib::StringEq`, `Lib::StringCmp` and the
+/// `Alloc` functions; the others are Tiger's standard library.
 #[derive(Clone, Copy, Debug)]
 pub enum Rt {
+    /// Dealings with the operating system: input, output, and the end of
+    /// the program.  Only these produce events.
+    Sys(Sys),
+    /// Support functions on values: Tiger's string functions and `not`,
+    /// and the string comparisons.
+    Lib(Lib),
+    /// Creating a record or an array.  Code generation may expand these
+    /// into an allocation and stores, for LLVM to optimise.
+    Alloc(Alloc),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Sys {
     /// `print(s)`: write `s` to standard output.
     Print,
     /// `flush()`: flush standard output.
@@ -110,6 +124,12 @@ pub enum Rt {
     /// `getchar()`: read a character from standard input; `""` at the end
     /// of the input.
     Getchar,
+    /// `exit(i)`: end the program with code `i`.
+    Exit,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Lib {
     /// `ord(s)`: the first character of `s`, or `-1` if `s` is empty.
     Ord,
     /// `chr(i)`: the string of the one character `i`.
@@ -122,52 +142,64 @@ pub enum Rt {
     Concat,
     /// `not(i)`: `1` if `i` is `0`, `0` otherwise.
     Not,
-    /// `exit(i)`: end the program with code `i`.
-    Exit,
-    /// `alloc_record(n)`: a new record of `n` fields.
-    AllocRecord,
-    /// `init_array(n, v)`: a new array of `n` copies of the integer `v`.
-    InitArray,
-    /// `init_array_ptr(n, p)`: a new array of `n` copies of the pointer
-    /// `p`.  (Two entry points, so that no argument changes sort.)
-    InitArrayPtr,
     /// `string_eq(a, b)`: `1` if `a` and `b` have the same characters, `0`
-    /// otherwise.
+    /// otherwise.  (`=` and `<>` on strings.)
     StringEq,
     /// `string_cmp(a, b)`: `-1`, `0` or `1` as `a` comes before, equals or
-    /// comes after `b` in lexicographic order.
+    /// comes after `b` in lexicographic order.  (`<`, `<=`, `>`, `>=` on
+    /// strings.)
     StringCmp,
 }
 
-/// The sorts of a runtime function's parameters.
+#[derive(Clone, Copy, Debug)]
+pub enum Alloc {
+    /// `record(v0, ..., vn-1)`: a new record holding these values, of
+    /// either sort.
+    Record,
+    /// `init_array(n, v)`: a new array of `n` copies of the integer `v`.
+    Array,
+    /// `init_array_ptr(n, p)`: a new array of `n` copies of the pointer
+    /// `p`.  (Two functions, so that no argument changes sort.)
+    ArrayPtr,
+}
+
+/// The sorts of a runtime function's parameters.  (`Alloc::Record` takes
+/// any number of either sort; see `rt_args_ok`.)
 pub open spec fn rt_params(f: Rt) -> Seq<Sort> {
     match f {
-        Rt::Print => seq![Sort::Ptr],
-        Rt::Flush => Seq::empty(),
-        Rt::Getchar => Seq::empty(),
-        Rt::Ord => seq![Sort::Ptr],
-        Rt::Chr => seq![Sort::Int],
-        Rt::Size => seq![Sort::Ptr],
-        Rt::Substring => seq![Sort::Ptr, Sort::Int, Sort::Int],
-        Rt::Concat => seq![Sort::Ptr, Sort::Ptr],
-        Rt::Not => seq![Sort::Int],
-        Rt::Exit => seq![Sort::Int],
-        Rt::AllocRecord => seq![Sort::Int],
-        Rt::InitArray => seq![Sort::Int, Sort::Int],
-        Rt::InitArrayPtr => seq![Sort::Int, Sort::Ptr],
-        Rt::StringEq => seq![Sort::Ptr, Sort::Ptr],
-        Rt::StringCmp => seq![Sort::Ptr, Sort::Ptr],
+        Rt::Sys(Sys::Print) => seq![Sort::Ptr],
+        Rt::Sys(Sys::Exit) => seq![Sort::Int],
+        Rt::Sys(_) => Seq::empty(),
+        Rt::Lib(Lib::Chr) | Rt::Lib(Lib::Not) => seq![Sort::Int],
+        Rt::Lib(Lib::Substring) => seq![Sort::Ptr, Sort::Int, Sort::Int],
+        Rt::Lib(Lib::Concat) => seq![Sort::Ptr, Sort::Ptr],
+        Rt::Lib(Lib::StringEq) => seq![Sort::Ptr, Sort::Ptr],
+        Rt::Lib(Lib::StringCmp) => seq![Sort::Ptr, Sort::Ptr],
+        Rt::Lib(_) => seq![Sort::Ptr],
+        Rt::Alloc(Alloc::Record) => Seq::empty(),
+        Rt::Alloc(Alloc::Array) => seq![Sort::Int, Sort::Int],
+        Rt::Alloc(Alloc::ArrayPtr) => seq![Sort::Int, Sort::Ptr],
+    }
+}
+
+/// Arguments of the sorts `ss` suit `f`.
+pub open spec fn rt_args_ok(f: Rt, ss: Seq<Sort>) -> bool {
+    match f {
+        Rt::Alloc(Alloc::Record) => true,
+        _ => ss == rt_params(f),
     }
 }
 
 /// The sort of a runtime function's result, if it has one.
 pub open spec fn rt_result(f: Rt) -> Option<Sort> {
     match f {
-        Rt::Print | Rt::Flush | Rt::Exit => None,
-        Rt::Ord | Rt::Size | Rt::Not | Rt::StringEq | Rt::StringCmp => Some(
-            Sort::Int,
-        ),
-        _ => Some(Sort::Ptr),
+        Rt::Sys(Sys::Getchar) => Some(Sort::Ptr),
+        Rt::Sys(_) => None,
+        Rt::Lib(Lib::Chr) | Rt::Lib(Lib::Substring) | Rt::Lib(Lib::Concat) => {
+            Some(Sort::Ptr)
+        },
+        Rt::Lib(_) => Some(Sort::Int),
+        Rt::Alloc(_) => Some(Sort::Ptr),
     }
 }
 
@@ -400,10 +432,9 @@ pub open spec fn calls_ok(s: Stm, fs: Seq<Fun>) -> bool
             &&& arg_sorts(a) == param_sorts(fs[k as int].params@)
             &&& dst_fits(d, Some(arg_sort(fs[k as int].result)))
         },
-        Stm::RtCall(d, f, a) => arg_sorts(a) == rt_params(f) && dst_fits(
-            d,
-            rt_result(f),
-        ),
+        Stm::RtCall(d, f, a) => {
+            rt_args_ok(f, arg_sorts(a)) && dst_fits(d, rt_result(f))
+        },
         Stm::Seq(a, b) => calls_ok(*a, fs) && calls_ok(*b, fs),
         Stm::If(_, a, b) => calls_ok(*a, fs) && calls_ok(*b, fs),
         Stm::While(_, b) => calls_ok(*b, fs),
@@ -674,23 +705,30 @@ pub fn rt_params_of(f: Rt) -> (r: Vec<Sort>)
     let (i, p) = (Sort::Int, Sort::Ptr);
     let mut r = Vec::new();
     match f {
-        Rt::Print | Rt::Ord | Rt::Size => r.push(p),
-        Rt::Flush | Rt::Getchar => {},
-        Rt::Chr | Rt::Not | Rt::Exit | Rt::AllocRecord => r.push(i),
-        Rt::Substring => {
+        Rt::Sys(Sys::Print) => r.push(p),
+        Rt::Sys(Sys::Exit) => r.push(i),
+        Rt::Sys(_) => {},
+        Rt::Lib(Lib::Chr) | Rt::Lib(Lib::Not) => r.push(i),
+        Rt::Lib(Lib::Substring) => {
             r.push(p);
             r.push(i);
             r.push(i);
         },
-        Rt::Concat | Rt::StringEq | Rt::StringCmp => {
+        Rt::Lib(Lib::Concat) | Rt::Lib(Lib::StringEq) => {
             r.push(p);
             r.push(p);
         },
-        Rt::InitArray => {
+        Rt::Lib(Lib::StringCmp) => {
+            r.push(p);
+            r.push(p);
+        },
+        Rt::Lib(_) => r.push(p),
+        Rt::Alloc(Alloc::Record) => {},
+        Rt::Alloc(Alloc::Array) => {
             r.push(i);
             r.push(i);
         },
-        Rt::InitArrayPtr => {
+        Rt::Alloc(Alloc::ArrayPtr) => {
             r.push(i);
             r.push(p);
         },
@@ -706,11 +744,13 @@ pub fn rt_result_of(f: Rt) -> (r: Option<Sort>)
         r == rt_result(f),
 {
     match f {
-        Rt::Print | Rt::Flush | Rt::Exit => None,
-        Rt::Ord | Rt::Size | Rt::Not | Rt::StringEq | Rt::StringCmp => Some(
-            Sort::Int,
-        ),
-        _ => Some(Sort::Ptr),
+        Rt::Sys(Sys::Getchar) => Some(Sort::Ptr),
+        Rt::Sys(_) => None,
+        Rt::Lib(Lib::Chr) | Rt::Lib(Lib::Substring) | Rt::Lib(Lib::Concat) => {
+            Some(Sort::Ptr)
+        },
+        Rt::Lib(_) => Some(Sort::Int),
+        Rt::Alloc(_) => Some(Sort::Ptr),
     }
 }
 
@@ -813,11 +853,17 @@ pub fn check_calls(s: &Stm, fs: &Vec<Fun>) -> (r: bool)
             )
         },
         Stm::RtCall(d, f, a) => {
-            let ps = rt_params_of(*f);
-            proof {
-                assert(ps@.subrange(0, ps@.len() as int) =~= ps@);
-            }
-            sorts_are(a, &ps, 0) && dst_fits_of(*d, rt_result_of(*f))
+            let args_ok = match f {
+                Rt::Alloc(Alloc::Record) => true,
+                _ => {
+                    let ps = rt_params_of(*f);
+                    proof {
+                        assert(ps@.subrange(0, ps@.len() as int) =~= ps@);
+                    }
+                    sorts_are(a, &ps, 0)
+                },
+            };
+            args_ok && dst_fits_of(*d, rt_result_of(*f))
         },
         Stm::Seq(a, b) | Stm::If(_, a, b) => {
             check_calls(a, fs) && check_calls(b, fs)
