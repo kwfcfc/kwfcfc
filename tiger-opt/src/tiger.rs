@@ -1,13 +1,31 @@
 //! The interface between the Tiger AST (`tiger-ast`) and the IR: what
-//! lowering builds for each construct of the integer fragment.
+//! lowering builds for each construct.
 //!
 //! | AST (`Expr`)                           | IR                              |
 //! |----------------------------------------|---------------------------------|
 //! | `Int(c)`                               | `Const(c)`                      |
+//! | `Str(s)`                               | `PExp::Str(k)`, `s` the `k`-th  |
+//! |                                        | literal of the program          |
+//! | `Nil`                                  | `PExp::Nil`                     |
 //! | `Op` with `+ - * /` and `< <= = <>`    | `BinOp`                         |
-//! | `Op` with `>` and `>=`                 | `gt`, `ge`                      |
-//! | `Var`, `Assign` of a variable that     | `Temp`, `Move`                  |
-//! | does not escape                        |                                 |
+//! | on integers                            |                                 |
+//! | `Op` with `>` and `>=` on integers     | `gt`, `ge`                      |
+//! | `Op` with `=` and `<>` on records and  | `PtrEq`, `ptr_ne`               |
+//! | arrays (and `nil`)                     |                                 |
+//! | `Op` with `=` and `<>` on strings      | `RtCall` of `StringEq`, then    |
+//! |                                        | the result, or `== 0`           |
+//! | `Op` with `< <= > >=` on strings       | `RtCall` of `StringCmp`, then   |
+//! |                                        | the result compared with `0`    |
+//! | `Var`, `Assign` of a variable that     | `Temp`, `Move` (integers);      |
+//! | does not escape                        | `PExp::Temp`, `PMove` (others)  |
+//! | `Var` and `Assign` of `r.f`            | `Load`, `Store` of `Field(r, k)`|
+//! |                                        | with `f` the `k`-th field       |
+//! | `Var` and `Assign` of `a[i]`           | `Load`, `Store` of `Elem(a, i)` |
+//! | `Record`                               | `RtCall` of `AllocRecord` into  |
+//! |                                        | a temporary, then a `Store` per |
+//! |                                        | field                           |
+//! | `Array`                                | `RtCall` of `InitArray` or      |
+//! |                                        | `InitArrayPtr`                  |
 //! | `Seq`                                  | `Seq`                           |
 //! | `If` (also `&` and `|`, which the      | `If`, assigning a result        |
 //! | parser rewrites)                       | temporary if it has a value     |
@@ -15,8 +33,14 @@
 //! | `For`                                  | `for_loop`                      |
 //! | `Break`                                | `Break(n)`                      |
 //! | `Call` of a Tiger function             | `Call`, into a temporary        |
-//! | `Call` of `flush` or `exit`            | `RtCall`                        |
+//! | `Call` of a library function           | `RtCall`                        |
 //! | `Let` with function declarations       | functions of the `Prog`         |
+//!
+//! A record's fields and an array's size and initial value are evaluated
+//! left to right before the `RtCall`, as the Tiger manual requires; the
+//! fields are stored after it, in order.  So `AllocRecord`'s initial `0`s
+//! are never seen.  An expression that reads a field or an element checks
+//! for `nil` and for the array's bounds itself (`sem::eval_addr`).
 //!
 //! The constructs without an IR node of their own are built here from IR
 //! nodes, with an `mk_*` function for lowering and a lemma that states what
@@ -25,6 +49,7 @@
 //! - `a > b` and `a >= b` are `(a <= b) == 0` and `(a < b) == 0`
 //!   (`lemma_gt`, `lemma_ge`).  The operands are not swapped: evaluation is
 //!   left to right, and swapping them could change which fault comes first.
+//! - `p <> q` on records and arrays is `PtrEq(p, q) == 0` (`lemma_ptr_ne`).
 //! - `while c do body`, when `c` needs statements `pre` before a pure
 //!   expression, is `while 1 do (pre; if c then body else Break(0))`
 //!   (`lemma_while_pre`).  Without `pre`, lowering uses `While(c, body)`,
@@ -50,18 +75,18 @@
 //! `while`'s own loop.
 //!
 //! The program that lowering produces passes `wf::check_prog`, as the type
-//! checker guarantees: every call names a function with one argument per
-//! parameter, and every `Break(n)` is inside `n + 1` loops of its function.
+//! checker guarantees: every call names a function with one argument of
+//! the right sort per parameter and assigns its result to a temporary of
+//! its sort, and every `Break(n)` is inside `n + 1` loops of its function.
 //!
 //! A call's arguments may need statements of their own.  Lowering then
 //! saves each earlier argument in a temporary before the statements of a
 //! later one, which may change the earlier one's temporaries or fault.
 //!
-//! `nil`, strings, records, arrays, the other library functions and
-//! variables of enclosing functions wait for pointers and the memory model.
-//! A nested function's access to an enclosing function's variable will be
-//! an IR construct of its own; static links, a display or lambda lifting are
-//! then choices of code generation, invisible in the IR.
+//! Variables of enclosing functions, and escaping variables, are not in
+//! the IR yet.  A nested function's access to an enclosing function's
+//! variable will be an IR construct of its own; static links, a display or
+//! lambda lifting are then choices of code generation, invisible in the IR.
 use crate::ir::*;
 #[allow(unused_imports)] // used only in specifications and proofs
 use crate::refine::*;
@@ -129,6 +154,37 @@ pub fn mk_ge(a: Exp, b: Exp) -> (r: Exp)
     Exp::BinOp(
         BinOp::Eq,
         Box::new(Exp::BinOp(BinOp::Lt, Box::new(a), Box::new(b))),
+        Box::new(Exp::Const(0)),
+    )
+}
+
+/// `p <> q` on records and arrays.
+pub open spec fn ptr_ne(p: PExp, q: PExp) -> Exp {
+    mk_bin(BinOp::Eq, Exp::PtrEq(Box::new(p), Box::new(q)), Exp::Const(0))
+}
+
+/// `p <> q` evaluates `p`, then `q`, and compares the pointers.
+pub proof fn lemma_ptr_ne(p: PExp, q: PExp, env: Env, mode: Mode)
+    ensures
+        eval(ptr_ne(p, q), env, mode) == match peval(p, env, mode) {
+            PEv::Err(f) => Ev::Err(f),
+            PEv::Val(x) => match peval(q, env, mode) {
+                PEv::Err(f) => Ev::Err(f),
+                PEv::Val(y) => Ev::Val(bool_val(x != y)),
+            },
+        },
+{
+    reveal_with_fuel(eval, 2);
+    lemma_wrap_id(0, mode.width);
+}
+
+pub fn mk_ptr_ne(p: PExp, q: PExp) -> (r: Exp)
+    ensures
+        r == ptr_ne(p, q),
+{
+    Exp::BinOp(
+        BinOp::Eq,
+        Box::new(Exp::PtrEq(Box::new(p), Box::new(q))),
         Box::new(Exp::Const(0)),
     )
 }

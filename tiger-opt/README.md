@@ -19,16 +19,28 @@ The optimiser is optional. It is proved to produce an IR program
 *equivalent* to its input, so a correct codegen gives LLVM IR with the same
 behaviour whether or not the optimiser runs. Codegen is verified against
 a model of the LLVM subset it emits (`src/lir.rs`). So far it covers
-straight-line code; lowering from the AST does not exist yet.
+straight-line integer code without memory; lowering from the AST does not
+exist yet.
 
 ## The IR
 
 `src/ir.rs` defines the IR. It has structured control flow, and its
-expressions are pure apart from faults:
+expressions are pure apart from faults. Expressions come in two sorts,
+integers and pointers, and neither converts to the other, so code
+generation can map them to LLVM's `iW` and `ptr` without `ptrtoint` or
+`inttoptr`:
 
-- expressions: `Const`, `Temp`, `Mem` (load), `BinOp` with `+ - * /` and
-  the comparisons `< <= == !=` (which produce `0`/`1`);
-- statements: `Nop`, `Move`, `Store`, `Seq`, `If`, `While`, and
+- integer expressions (`Exp`): `Const`, `Temp`, `BinOp` with `+ - * /`
+  and the comparisons `< <= == !=` (which produce `0`/`1`), `Load` of an
+  integer, and `PtrEq`, which compares two pointers;
+- pointer expressions (`PExp`): `Nil`, a pointer `Temp`, string literal
+  `Str(k)`, and `Load` of a pointer. Records, arrays and strings are
+  pointers;
+- addresses (`Addr`): `Field(p, k)`, field `k` of the record `p` points
+  to, and `Elem(p, i)`, element `i` of the array `p` points to. There is
+  no pointer arithmetic;
+- statements: `Nop`, `Move` (integer temporary), `PMove` (pointer
+  temporary), `Store(addr, value)`, `Seq`, `If`, `While`, and
   `Break(n)`, which leaves the `n + 1` innermost enclosing `While`s (like
   `Sexit n` in CompCert's Cminor). Tiger's `break` is `Break(0)`. The one
   exception is a `break` in a `while` condition. The type checker gives it
@@ -38,14 +50,18 @@ expressions are pure apart from faults:
 - `Call(d, f, args)`, a call of function `f`, whose result goes to the
   temporary `d` if given. Calls are statements, as after Appel's
   canonicalisation, so expressions stay pure;
-- `RtCall(d, f, args)`, a call of the runtime library. So far `f` is
-  `Flush` or `Exit`, the library functions that take and return integers;
-  the string functions come with pointers. `RUNTIME_SPEC.md` at the
-  repository root specifies the library.
+- `RtCall(d, f, args)`, a call of the runtime library: Tiger's standard
+  library (`print`, `flush`, `getchar`, `ord`, `chr`, `size`,
+  `substring`, `concat`, `not`, `exit`) and the helpers lowering calls
+  (`alloc_record`, `init_array`, `init_array_ptr`, `string_eq`,
+  `string_cmp`). `RUNTIME_SPEC.md` at the repository root specifies the
+  library.
 
-A program (`Prog`) is a table of functions and a main statement. A
-function (`Fun`) has parameters, a body and a result expression, which is
-evaluated after the body.
+Arguments, stored values and results are expressions of either sort
+(`Arg`), and destinations and parameters temporaries of either sort
+(`Dst`). A program (`Prog`) is a table of string literals, a table of
+functions and a main statement. A function (`Fun`) has parameters, a body
+and a result expression, which is evaluated after the body.
 
 Tiger's `>`, `>=` and `for`, and a `while` whose condition needs
 statements, have no node of their own; see
@@ -67,13 +83,26 @@ Division by zero is always a runtime error. Expressions are evaluated
 left to right. Statements run under a fuel budget that each loop
 iteration and each call uses up.
 
+Memory is a map from blocks to objects: a record (its fields), an array
+(its elements, a fixed number) or a string (its bytes, which never
+change). Fields and elements hold values of either sort. A pointer is
+`nil` or a block. Only the runtime library allocates blocks, numbered in
+order from a counter, so allocation is deterministic; nothing frees them.
+Finding a place evaluates the pointer, then the index, and then checks:
+a field or element of `nil` is the fault `Nil`, and an index outside the
+array the fault `Bounds`. A store finds its place before it evaluates
+the value, as the Tiger manual has assignment evaluate the lvalue first.
+A program starts with string literal `k` in block `k` (`prog::init_env`).
+
 The state includes the outside world: the events so far (`Out`, `Flush`
 and `In`) and the input not yet read. A run ends in one of these
 outcomes, each of which keeps the world, so the events before a fault, an
 `exit` or the end of the fuel are observable too:
 
 - `Done(state)`;
-- `Fault(DivByZero | Overflow, world)`;
+- `Fault(kind, world)`: `DivByZero`, `Overflow`, `Nil`, `Bounds`, or one
+  of the runtime library's range checks (`ChrRange`, `SubstringRange`,
+  `NegativeSize`);
 - `Exit(code, world)`, from `exit(code)`, which ends the whole program;
 - `Timeout(world)`, out of fuel;
 - `Break(n, state)`, when a `break` leaves the statement with `n` more
@@ -81,8 +110,12 @@ outcomes, each of which keeps the world, so the events before a fault, an
   enclosing `While` ends with `Done(state)` on `Break(0, state)` and
   passes `Break(n + 1, state)` on as `Break(n, state)`.
 
-Runtime calls use no fuel. `flush()` adds a `Flush` event, and `exit(i)`
-ends in `Exit(i, world)`.
+Runtime calls use no fuel. The library is one spec function, `rt_call`,
+of the arguments, the memory and the world, following Appel's manual: it
+returns a value or nothing, faults, or exits. `print`, `flush` and
+`getchar` add one event each (`lemma_rt_events`), and the library changes
+no block it did not allocate (`lemma_rt_frame`). Functions that return a
+string return a new block, so the model stays deterministic.
 
 Statements run against a table of functions. A call evaluates its
 arguments left to right and runs the function's body from a state of its
@@ -93,15 +126,23 @@ temporaries are unchanged. Since every call uses fuel, recursion can
 diverge without a loop.
 
 The type checker rejects a call of an undeclared function, a call with
-the wrong number of arguments, and a `break` outside a loop of its own
-function. `exec` is total, so it still gives such programs a meaning: a
-missing function never returns, arguments are bound by position, and a
-`break` that leaves a function body ends the body. `src/wf.rs` shows that
-a well-formed program (`wf_prog`) never needs these choices: its calls name
-functions of the table with one argument per parameter, and
+the wrong number or sorts of arguments, a `break` outside a loop of its
+own function, and accesses that do not fit the record or array. `exec` is
+total, so it still gives such programs a meaning: a missing function
+never returns, arguments are bound by position, a value of the wrong sort
+reads as `0` or `nil`, a field the record does not have reads as `0` or
+`nil` and is not written, an element of a block that holds no array is
+out of bounds, and a `break` that leaves a function body ends the body.
+`src/wf.rs` shows that a well-formed program (`wf_prog`) never needs the
+choices about calls and `break`: its calls name functions of the table
+with one argument of the right sort per parameter and assign results to
+temporaries of their sort (`lemma_eval_args_sorts`), and
 `theorem_wf_no_break` shows that neither its main statement nor any
 function body ends in a `break`. Lowering is not verified, so
-`check_prog`, proved to compute `wf_prog`, checks what it produces.
+`check_prog`, proved to compute `wf_prog`, checks what it produces. That
+memory is accessed at the right sort and inside its records is not
+checked on the IR; it needs the types, and code generation for memory
+will have to assume it.
 
 The correctness criterion is `equiv(p, q, mode)` (`src/refine.rs`): under
 every table of functions and from every state, every run of either
@@ -126,18 +167,28 @@ passes the table of functions: the lock-step passes needed no change, and
 the simulations of `Unroll` and of `prog.rs` gained the cases where a run
 runs out of fuel.
 
+`set_temp`, `eval_args` and `rt_call` are opaque. Proofs about arbitrary
+statements unfold `exec` once for every statement form, and without this
+they would also unfold every argument list and every library function,
+which costs much of the SMT budget. The few lemmas that need their
+definitions `reveal` them.
+
 ## From the Tiger AST
 
 `src/tiger.rs` is the interface between the Tiger AST and the IR. It
-lists what lowering builds for each construct of the integer fragment,
-and how many loops a `break` leaves. Most constructs map to an IR node
-of their own. The others are built there from IR nodes, with `mk_*`
-functions for lowering, and a lemma states what each one means:
+lists what lowering builds for each construct, and how many loops a
+`break` leaves. Most constructs map to an IR node or a runtime call of
+their own: `nil`, string literals, field and element accesses, record
+creation (`alloc_record`, then a store per field), array creation, and
+string comparison (`string_eq`, `string_cmp`). The others are built there
+from IR nodes, with `mk_*` functions for lowering, and a lemma states what
+each one means:
 
 - `a > b` and `a >= b` are `(a <= b) == 0` and `(a < b) == 0`. `lemma_gt`
   and `lemma_ge` show that they evaluate `a`, then `b`, and then compare.
   Swapping the operands, as in `b < a`, would change which fault comes
   first, for example in `(1 / 0) > (MIN * 2)` under `Trap`.
+- `p <> q` on records and arrays is `PtrEq(p, q) == 0` (`lemma_ptr_ne`).
 - A `while` whose condition needs statements `pre` before a pure
   expression `c` is `while 1 do (pre; if c then body else Break(0))`.
   `lemma_while_pre` shows that it runs exactly like `tiger_while`, which
@@ -182,7 +233,9 @@ larger.
 | `rule_reassoc`  | `(x+c1)+c2` → `x+(c1+c2)`                                 | `Wrap` only                            |
 
 Faults are observable, so a rule may not remove one. `(a/b) * 0` is
-therefore left alone, because `b` may be zero. Under `Trap`, `x+1` can
+therefore left alone, because `b` may be zero, and so is `a[i] * 0`,
+because the access may meet `nil` or an index outside the array.
+Comparing pointers cannot fault, so `PtrEq(p, q) * 0` becomes `0`. Under `Trap`, `x+1` can
 fault too, so `(x+1) * 0` is kept as well. For the same reason
 reassociation needs `Wrap`: under `Trap`, `(MAX + 1) + -1` faults but
 `MAX + 0` does not.
@@ -226,7 +279,8 @@ order and returns every intermediate program, `trace[0] = p` through
 
 `optimize_prog(passes, p, mode)` (`src/prog.rs`) runs the passes on the
 main statement and on every function body, and simplifies every
-function's result. Each piece is `equiv` to the original under every
+function's result. It keeps the string literals, so the optimised program
+starts in the same state. Each piece is `equiv` to the original under every
 table, as above, but a call now runs the optimised body. That is covered
 by `theorem_prog_equiv`: **replacing every function by one with the same
 parameters and an equivalent body and result, and the main statement by
@@ -259,10 +313,10 @@ wraps.
 | `Select`          | `icmp ne 0` + `select`                               |
 | `Guard`           | `icmp ne 0` + `br` to a call of the runtime's        |
 |                   | `noreturn` error handler                             |
-| `Load`, `Store`   | the runtime's memory                                 |
 
-`src/codegen.rs` translates expressions and straight-line statements
-(`Nop`, `Move`, `Store`, `Seq`) to one basic block. Under `Trap`, `+ - *`
+`src/codegen.rs` translates integer expressions that do not touch memory
+or pointers, and straight-line statements (`Nop`, `Move`, `Seq`), to one
+basic block. The model has no pointers, loads or stores yet. Under `Trap`, `+ - *`
 use the overflow intrinsics and a guard. Division guards against zero,
 then replaces a divisor of `-1` by `1` with `select` before the `sdiv`,
 and selects `0 - x` for `x / -1`. That negation wraps or traps like any
@@ -280,8 +334,8 @@ that holds after it.
 state:
 
 - **never has undefined behaviour**;
-- ends in a state that agrees with the IR's on every temporary and on
-  memory, or faults with the same error.
+- ends in a state that agrees with the IR's on every integer temporary
+  and on memory, or faults with the same error.
 
 `If`, `While` and `Break` (a control-flow graph) are next.
 
@@ -293,7 +347,8 @@ on random programs under all four modes, and checks equivalence in both
 directions and the size bound. These tests check the specification itself,
 not the proofs: they would catch a spec that says something different from
 what was meant. For example, the random test fails if the `total` check
-on `x * 0` or the `Wrap` check on reassociation is removed. Other tests
+on `x * 0` or the `Wrap` check on reassociation is removed, or if loads
+count as `total`. Other tests
 run the Tiger constructs: `>` with faulting operands, a `break` in a
 `while` condition, and `for` up to `MAX`. The naive
 `while i <= hi do (body; i := i + 1)` fails that last test: it overflows
@@ -305,10 +360,21 @@ and a random test optimises programs of three functions and a main
 statement with `optimize_prog`. It fails if `optimize_prog` drops the
 parameters or changes a result. It also checks that well-formed programs
 stay well-formed. A separate test checks `check_prog` against the type
-checker's rules.
+checker's rules, sorts included.
+
+The interpreter has the memory model and the runtime library too, and the
+random programs read and write records and arrays (sometimes through
+`nil` or outside the bounds), move pointers, and call every library
+function with input to read. Hand-written tests check the faults and
+their order (the index before the `nil` check, the place before the
+stored value), sharing through pointers, fresh blocks for every string
+result, the string functions against the manual (`substring`'s range,
+`chr`'s range, lexicographic order by unsigned bytes with a proper
+prefix first), and `getchar` at the end of the input. If `FoldBranches`
+dropped `print`, both random tests would fail.
 
 `tests/codegen.rs` runs generated blocks on a separate interpreter
-written from the LLVM Language Reference. That interpreter reports
+written from the LLVM Language Reference, on integer code. That interpreter reports
 `sdiv`'s undefined cases. The test compares its results with the IR on
 random straight-line programs in all four modes. If the `select` that
 keeps `-1` away from `sdiv` is removed, the test reports
@@ -316,13 +382,14 @@ keeps `-1` away from `sdiv` is removed, the test reports
 
 ## Limitations
 
-- The IR covers integer code with structured control flow, calls of
-  Tiger functions, and the runtime calls `flush` and `exit`. Strings,
-  arrays, records, non-local variables and the rest of the runtime library
-  wait for pointers and a memory model. There is no lowering from the
-  checked AST yet.
-- Codegen covers straight-line code only, without calls. The emitter from the model to
-  inkwell is not written yet: it waits for LLVM in the dev shell
-  (nixos-26.11).
+- The IR covers Tiger's values (integers, strings, records, arrays),
+  structured control flow, calls of Tiger functions and the runtime
+  library. Variables of enclosing functions and escaping variables are
+  not in it yet. There is no lowering from the checked AST yet.
+- Codegen covers straight-line integer code only, without memory or
+  calls. The emitter from the model to inkwell is not written yet: it
+  waits for LLVM in the dev shell (nixos-26.11).
+- The model's memory is unbounded; the runtime's heap cap and the stack
+  are resource assumptions (`RUNTIME_SPEC.md` §6).
 - The trusted base is Verus/Z3, the `vstd` axioms, and the claim that
   `src/sem.rs` describes the intended semantics.

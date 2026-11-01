@@ -1,9 +1,11 @@
 //! Verified translation from the IR to the LLVM model (`lir`).
 //!
-//! This part covers expressions and straight-line statements (`Nop`,
-//! `Move`, `Store`, `Seq`), which become one basic block.  The proof shows
-//! that the block computes what the IR computes, faults where the IR
-//! faults, and never reaches LLVM's undefined behaviour.
+//! This part covers integer expressions that do not read memory or compare
+//! pointers, and straight-line statements (`Nop`, `Move`, `Seq`), which
+//! become one basic block.  The proof shows that the block computes what
+//! the IR computes, faults where the IR faults, and never reaches LLVM's
+//! undefined behaviour.  Memory and pointers come later; `exp_below` and
+//! `stm_below` are false for code that uses them, so it is never compiled.
 //!
 //! The IR's temporaries are the registers below `base`; an expression's
 //! intermediate values go to fresh scratch registers from `base` up, which
@@ -31,15 +33,25 @@ verus! {
 
 // ===== registers ================================================================
 
-/// All temporaries of `e` are below `n`.
+/// All temporaries of `e` are below `n`, and `e` neither reads memory nor
+/// compares pointers (which code generation does not handle yet).
 pub open spec fn exp_below(e: Exp, n: Reg) -> bool
     decreases e,
 {
     match e {
         Exp::Const(_) => true,
         Exp::Temp(t) => t < n,
-        Exp::Mem(a) => exp_below(*a, n),
         Exp::BinOp(_, a, b) => exp_below(*a, n) && exp_below(*b, n),
+        Exp::Load(_) => false,
+        Exp::PtrEq(_, _) => false,
+    }
+}
+
+/// An integer argument below `n`; pointers are not handled yet.
+pub open spec fn arg_below(a: Arg, n: Reg) -> bool {
+    match a {
+        Arg::Int(e) => exp_below(e, n),
+        Arg::Ptr(_) => false,
     }
 }
 
@@ -48,7 +60,16 @@ pub open spec fn args_below(a: Args, n: Reg) -> bool
 {
     match a {
         Args::Nil => true,
-        Args::Cons(e, r) => exp_below(e, n) && args_below(*r, n),
+        Args::Cons(x, r) => arg_below(x, n) && args_below(*r, n),
+    }
+}
+
+/// No result, or an integer temporary below `n`.
+pub open spec fn dst_below(d: Option<Dst>, n: Reg) -> bool {
+    match d {
+        Some(Dst::Int(t)) => t < n,
+        Some(Dst::Ptr(_)) => false,
+        None => true,
     }
 }
 
@@ -58,13 +79,14 @@ pub open spec fn stm_below(s: Stm, n: Reg) -> bool
     match s {
         Stm::Nop => true,
         Stm::Move(t, e) => t < n && exp_below(e, n),
-        Stm::Store(a, v) => exp_below(a, n) && exp_below(v, n),
+        Stm::PMove(_, _) => false,
+        Stm::Store(_, _) => false,
         Stm::Seq(a, b) => stm_below(*a, n) && stm_below(*b, n),
         Stm::If(c, a, b) => exp_below(c, n) && stm_below(*a, n) && stm_below(*b, n),
         Stm::While(c, b) => exp_below(c, n) && stm_below(*b, n),
         Stm::Break(_) => true,
-        Stm::Call(d, _, a) => (d matches Some(t) ==> t < n) && args_below(a, n),
-        Stm::RtCall(d, _, a) => (d matches Some(t) ==> t < n) && args_below(a, n),
+        Stm::Call(d, _, a) => dst_below(d, n) && args_below(a, n),
+        Stm::RtCall(d, _, a) => dst_below(d, n) && args_below(a, n),
     }
 }
 
@@ -83,13 +105,9 @@ proof fn lemma_exp_below_mono(e: Exp, n: Reg, m: Reg)
         exp_below(e, m),
     decreases e,
 {
-    match e {
-        Exp::Mem(a) => lemma_exp_below_mono(*a, n, m),
-        Exp::BinOp(_, a, b) => {
-            lemma_exp_below_mono(*a, n, m);
-            lemma_exp_below_mono(*b, n, m);
-        },
-        _ => {},
+    if let Exp::BinOp(_, a, b) = e {
+        lemma_exp_below_mono(*a, n, m);
+        lemma_exp_below_mono(*b, n, m);
     }
 }
 
@@ -101,8 +119,10 @@ proof fn lemma_args_below_mono(a: Args, n: Reg, m: Reg)
         args_below(a, m),
     decreases a,
 {
-    if let Args::Cons(e, r) = a {
-        lemma_exp_below_mono(e, n, m);
+    if let Args::Cons(x, r) = a {
+        if let Arg::Int(e) = x {
+            lemma_exp_below_mono(e, n, m);
+        }
         lemma_args_below_mono(*r, n, m);
     }
 }
@@ -117,10 +137,6 @@ proof fn lemma_stm_below_mono(s: Stm, n: Reg, m: Reg)
 {
     match s {
         Stm::Move(_, e) => lemma_exp_below_mono(e, n, m),
-        Stm::Store(a, v) => {
-            lemma_exp_below_mono(a, n, m);
-            lemma_exp_below_mono(v, n, m);
-        },
         Stm::Seq(a, b) => {
             lemma_stm_below_mono(*a, n, m);
             lemma_stm_below_mono(*b, n, m);
@@ -179,13 +195,9 @@ proof fn lemma_eval_agree(e: Exp, a: Env, b: Env, n: Reg, mode: Mode)
         eval(e, a, mode) == eval(e, b, mode),
     decreases e,
 {
-    match e {
-        Exp::Mem(x) => lemma_eval_agree(*x, a, b, n, mode),
-        Exp::BinOp(_, x, y) => {
-            lemma_eval_agree(*x, a, b, n, mode);
-            lemma_eval_agree(*y, a, b, n, mode);
-        },
-        _ => {},
+    if let Exp::BinOp(_, x, y) = e {
+        lemma_eval_agree(*x, a, b, n, mode);
+        lemma_eval_agree(*y, a, b, n, mode);
     }
 }
 
@@ -205,22 +217,6 @@ proof fn lemma_agree_set_both(a: Env, b: Env, t: Reg, v: int, n: Reg, w: Width)
         if r != t {
             assert(read_temp(a, r, w) == read_temp(b, r, w));
         }
-    }
-}
-
-proof fn lemma_agree_store_both(a: Env, b: Env, x: int, v: int, n: Reg, w: Width)
-    requires
-        agree(a, b, n, w),
-    ensures
-        agree(set_mem(a, x, v), set_mem(b, x, v), n, w),
-{
-    reveal(set_mem);
-    assert forall|r: Reg| r < n implies #[trigger] read_temp(set_mem(a, x, v), r, w) == read_temp(
-        set_mem(b, x, v),
-        r,
-        w,
-    ) by {
-        assert(read_temp(a, r, w) == read_temp(b, r, w));
     }
 }
 
@@ -699,36 +695,6 @@ proof fn lemma_div_code_at(oa: Opd, ob: Opd, d: Reg, n: Reg, mode: Mode, st: Env
     }
 }
 
-/// Code for `mem[a]`: the code for `a`, then a load.
-proof fn lemma_mem_code(a: Exp, ia: Seq<Instr>, oa: Opd, d: Reg, n: Reg, n1: Reg, mode: Mode)
-    requires
-        exp_code_ok(a, ia, oa, n, n1, mode),
-        d >= n1,
-        d < u32::MAX,
-    ensures
-        exp_code_ok(Exp::Mem(Box::new(a)), ia + seq![Instr::Load(d, oa)], Opd::Reg(d), n, (d + 1) as Reg, mode),
-{
-    let w = mode.width;
-    let c = seq![Instr::Load(d, oa)];
-    let is = ia + c;
-    assert forall|st: Env| #[trigger]
-        computes(is, st, Opd::Reg(d), eval(Exp::Mem(Box::new(a)), st, mode), n, w) by {
-        lemma_run_append(ia, c, st, w);
-        assert(computes(ia, st, oa, eval(a, st, mode), n, w));
-        if let Ev::Val(x) = eval(a, st, mode) {
-            let s1 = run(ia, st, w)->Ok_0;
-            // { oa = x, agree(st, ·, n) }
-            if s1.mem.dom().contains(x as i64) {
-                lemma_wrap_in_range(s1.mem[x as i64] as int, w);
-            }
-            lemma_from_ends(c, s1, w);
-            let s2 = rule_write(c, 0, d, read_mem(s1, x, w), st, s1, n, w);
-            // { d = mem[x] }
-            lemma_from_ends(c, s2, w);
-        }
-    }
-}
-
 /// Code for `a op b`: the code for `a`, then for `b`, then for `op`.  The
 /// code for `b` uses scratch registers above `a`'s result, so it keeps it.
 proof fn lemma_bin_code(
@@ -879,23 +845,6 @@ pub fn compile_exp(e: &Exp, n: Reg, mode: Mode) -> (r: Option<ExpCode>)
     match e {
         Exp::Const(c) => Some(ExpCode { instrs: Vec::new(), opd: Opd::Imm(*c), next: n }),
         Exp::Temp(t) => Some(ExpCode { instrs: Vec::new(), opd: Opd::Reg(*t), next: n }),
-        Exp::Mem(a) => {
-            let ca = compile_exp(a, n, mode)?;
-            if ca.next == u32::MAX {
-                return None;
-            }
-            let d = ca.next;
-            proof {
-                lemma_mem_code(**a, ca.instrs@, ca.opd, d, n, ca.next, mode);
-            }
-            let ghost ia = ca.instrs@;
-            let mut is = ca.instrs;
-            is.push(Instr::Load(d, ca.opd));
-            proof {
-                assert(is@ =~= ia + seq![Instr::Load(d, ca.opd)]);
-            }
-            Some(ExpCode { instrs: is, opd: Opd::Reg(d), next: d + 1 })
-        },
         Exp::BinOp(op, a, b) => {
             let ca = compile_exp(a, n, mode)?;
             proof {
@@ -918,6 +867,8 @@ pub fn compile_exp(e: &Exp, n: Reg, mode: Mode) -> (r: Option<ExpCode>)
             }
             Some(ExpCode { instrs: is, opd: o, next: n3 })
         },
+        // not reached: `exp_below` is false for these
+        Exp::Load(_) | Exp::PtrEq(_, _) => None,
     }
 }
 
@@ -930,7 +881,6 @@ pub open spec fn straight(s: Stm) -> bool
     match s {
         Stm::Nop => true,
         Stm::Move(_, _) => true,
-        Stm::Store(_, _) => true,
         Stm::Seq(a, b) => straight(*a) && straight(*b),
         _ => false,
     }
@@ -1004,68 +954,6 @@ proof fn lemma_move_code(t: Temp, e: Exp, ie: Seq<Instr>, o: Opd, base: Reg, n2:
     }
 }
 
-/// `mem[a] := v`: the code for `a`, then for `v`, then a store.
-proof fn lemma_store_code(
-    a: Exp,
-    v: Exp,
-    ia: Seq<Instr>,
-    iv: Seq<Instr>,
-    oa: Opd,
-    ov: Opd,
-    base: Reg,
-    n1: Reg,
-    n2: Reg,
-    mode: Mode,
-)
-    requires
-        exp_below(a, base),
-        exp_below(v, base),
-        exp_code_ok(a, ia, oa, base, n1, mode),
-        exp_code_ok(v, iv, ov, n1, n2, mode),
-    ensures
-        stm_code_ok(Stm::Store(a, v), ia + iv + seq![Instr::Store(oa, ov)], base, mode),
-{
-    let w = mode.width;
-    let c = seq![Instr::Store(oa, ov)];
-    let is = ia + iv + c;
-    assert forall|env: Env, st: Env, f: nat, fs: Seq<Fun>| agree(env, st, base, w) implies #[trigger] stm_code_ok_at(
-        Stm::Store(a, v),
-        is,
-        base,
-        mode,
-        env,
-        st,
-        f,
-        fs,
-    ) by {
-        lemma_run_append(ia + iv, c, st, w);
-        lemma_run_append(ia, iv, st, w);
-        lemma_eval_agree(a, env, st, base, mode);
-        assert(computes(ia, st, oa, eval(a, st, mode), base, w));
-        if let Ev::Val(x) = eval(a, env, mode) {
-            let s1 = run(ia, st, w)->Ok_0;
-            // { oa = x, agree(env, ·, base) }
-            lemma_agree_trans(env, st, s1, base, w);
-            lemma_eval_agree(v, env, s1, base, mode);
-            assert(computes(iv, s1, ov, eval(v, s1, mode), n1, w));
-            if let Ev::Val(y) = eval(v, env, mode) {
-                let s2 = run(iv, s1, w)->Ok_0;
-                // { oa = x, ov = y, agree(env, ·, base) }
-                assert(opd_val(oa, s2, w) == x) by {
-                    if let Opd::Reg(r) = oa {
-                        assert(read_temp(s1, r, w) == read_temp(s2, r, w));
-                    }
-                }
-                lemma_agree_mono(s1, s2, n1, base, w);
-                lemma_agree_trans(env, s1, s2, base, w);
-                lemma_run_one(c[0], s2, w);
-                // { mem[x] = y }: agrees with the IR's  env.mem[x := y]
-                lemma_agree_store_both(env, s2, x, y, base, w);
-            }
-        }
-    }
-}
-
 /// `a; b`: the code for `a`, then for `b`.
 proof fn lemma_seq_code(a: Stm, b: Stm, ia: Seq<Instr>, ib: Seq<Instr>, base: Reg, mode: Mode)
     requires
@@ -1122,25 +1010,6 @@ pub fn compile_stm(s: &Stm, base: Reg, mode: Mode) -> (r: Option<Vec<Instr>>)
             }
             Some(is)
         },
-        Stm::Store(a, v) => {
-            let ca = compile_exp(a, base, mode)?;
-            proof {
-                lemma_exp_below_mono(*v, base, ca.next);
-            }
-            let cv = compile_exp(v, ca.next, mode)?;
-            proof {
-                lemma_store_code(*a, *v, ca.instrs@, cv.instrs@, ca.opd, cv.opd, base, ca.next, cv.next, mode);
-            }
-            let ghost all = ca.instrs@ + cv.instrs@ + seq![Instr::Store(ca.opd, cv.opd)];
-            let mut is = ca.instrs;
-            let mut iv = cv.instrs;
-            is.append(&mut iv);
-            is.push(Instr::Store(ca.opd, cv.opd));
-            proof {
-                assert(is@ =~= all);
-            }
-            Some(is)
-        },
         Stm::Seq(a, b) => {
             let ia = compile_stm(a, base, mode)?;
             let ib = compile_stm(b, base, mode)?;
@@ -1179,7 +1048,6 @@ fn exp_bound(e: &Exp) -> (r: Option<Reg>)
     match e {
         Exp::Const(_) => Some(0),
         Exp::Temp(t) => if *t < u32::MAX { Some(*t + 1) } else { None },
-        Exp::Mem(a) => exp_bound(a),
         Exp::BinOp(_, a, b) => {
             let (x, y) = (exp_bound(a)?, exp_bound(b)?);
             let m = max_reg(x, y);
@@ -1189,6 +1057,7 @@ fn exp_bound(e: &Exp) -> (r: Option<Reg>)
             }
             Some(m)
         },
+        Exp::Load(_) | Exp::PtrEq(_, _) => None,
     }
 }
 
@@ -1207,15 +1076,6 @@ fn stm_bound(s: &Stm) -> (r: Option<Reg>)
             let m = max_reg(x, *t + 1);
             proof {
                 lemma_exp_below_mono(*e, x, m);
-            }
-            Some(m)
-        },
-        Stm::Store(a, v) => {
-            let (x, y) = (exp_bound(a)?, exp_bound(v)?);
-            let m = max_reg(x, y);
-            proof {
-                lemma_exp_below_mono(*a, x, m);
-                lemma_exp_below_mono(*v, y, m);
             }
             Some(m)
         },

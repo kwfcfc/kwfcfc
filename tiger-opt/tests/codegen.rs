@@ -1,4 +1,6 @@
 //! Executable checks of code generation for straight-line programs.
+//! Code generation does not handle memory yet, so the programs only use
+//! integer temporaries.
 //!
 //! The proofs cover `codegen` against the LLVM model in `src/lir.rs`.  This
 //! test runs generated blocks on an independent interpreter written from
@@ -27,7 +29,6 @@ fn wrap(v: i128, m: Mode) -> i128 {
 #[derive(Clone, Debug, PartialEq, Default)]
 struct State {
     regs: HashMap<u32, i64>,
-    mem: HashMap<i64, i64>,
 }
 
 fn read(st: &State, r: u32, m: Mode) -> i128 {
@@ -50,7 +51,6 @@ fn eval(e: &Exp, st: &State, m: Mode) -> Result<i128, Fault> {
     Ok(match e {
         Exp::Const(c) => wrap(*c as i128, m),
         Exp::Temp(t) => read(st, *t, m),
-        Exp::Mem(a) => wrap(*st.mem.get(&(eval(a, st, m)? as i64)).unwrap_or(&0) as i128, m),
         Exp::BinOp(op, a, b) => {
             let (x, y) = (eval(a, st, m)?, eval(b, st, m)?);
             match op {
@@ -65,6 +65,7 @@ fn eval(e: &Exp, st: &State, m: Mode) -> Result<i128, Fault> {
                 BinOp::Ne => (x != y) as i128,
             }
         }
+        _ => unreachable!("memory is not compiled"),
     })
 }
 
@@ -74,11 +75,6 @@ fn exec(s: &Stm, st: &mut State, m: Mode) -> Result<(), Fault> {
         Stm::Move(t, e) => {
             let v = eval(e, st, m)?;
             st.regs.insert(*t, v as i64);
-        }
-        Stm::Store(a, v) => {
-            let a = eval(a, st, m)?;
-            let v = eval(v, st, m)?;
-            st.mem.insert(a as i64, v as i64);
         }
         Stm::Seq(a, b) => {
             exec(a, st, m)?;
@@ -154,14 +150,6 @@ fn run_llvm(is: &[Instr], st: &mut State, m: Mode) -> Result<(), LlvmEnd> {
                 let v = if val(st, c) != 0 { val(st, a) } else { val(st, b) };
                 st.regs.insert(d, v as i64);
             }
-            Instr::Load(d, a) => {
-                let v = wrap(*st.mem.get(&(val(st, a) as i64)).unwrap_or(&0) as i128, m);
-                st.regs.insert(d, v as i64);
-            }
-            Instr::Store(a, v) => {
-                let (a, v) = (val(st, a), val(st, v));
-                st.mem.insert(a as i64, v as i64);
-            }
             Instr::Guard(c, f) => {
                 if val(st, c) != 0 {
                     return Err(LlvmEnd::Fault(f));
@@ -192,10 +180,9 @@ const VALUES: [i64; 9] =
     [0, 1, -1, 2, 7, i64::MAX, i64::MIN, i32::MAX as i64, i32::MIN as i64];
 
 fn gen_exp(r: &mut Rng, depth: u32) -> Exp {
-    match if depth == 0 { r.below(2) } else { r.below(5) } {
+    match if depth == 0 { r.below(2) } else { r.below(4) } {
         0 => Exp::Const(VALUES[r.below(9) as usize]),
         1 => Exp::Temp(r.below(4) as u32),
-        2 => Exp::Mem(Box::new(gen_exp(r, depth - 1))),
         // division by -1 and by 0, often
         3 => Exp::BinOp(
             BinOp::Div,
@@ -211,10 +198,9 @@ fn gen_exp(r: &mut Rng, depth: u32) -> Exp {
 }
 
 fn gen_stm(r: &mut Rng, depth: u32) -> Stm {
-    match if depth == 0 { r.below(2) } else { r.below(4) } {
+    match if depth == 0 { r.below(2) } else { r.below(3) } {
         0 => Stm::Move(r.below(4) as u32, gen_exp(r, 3)),
-        1 => Stm::Store(gen_exp(r, 1), gen_exp(r, 2)),
-        2 => Stm::Nop,
+        1 => Stm::Nop,
         _ => Stm::Seq(Box::new(gen_stm(r, depth - 1)), Box::new(gen_stm(r, depth - 1))),
     }
 }
@@ -269,11 +255,10 @@ fn random_blocks_match_the_ir() {
                 Ok(()) => {
                     ok += 1;
                     assert_eq!(got, Ok(()), "{m:?} {s:?}");
-                    // the program's temporaries and memory agree
+                    // the program's temporaries agree
                     for t in 0..block.base {
                         assert_eq!(read(&ir, t, m), read(&ll, t, m), "{m:?} {s:?}");
                     }
-                    assert_eq!(ir.mem, ll.mem, "{m:?} {s:?}");
                 }
                 Err(f) => {
                     faults += 1;

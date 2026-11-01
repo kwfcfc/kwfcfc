@@ -5,6 +5,12 @@
 //! truncated to `W` bits.  Signed overflow either wraps or is a runtime
 //! error (`Overflow`), and division by zero is always a runtime error.
 //!
+//! A pointer is `nil` or a block of memory.  A block holds a record, an
+//! array or a string; the runtime library allocates blocks, numbered in
+//! order, and nothing frees them.  Strings never change.  Reading or
+//! writing a field or element of `nil` is the runtime error `Nil`, and an
+//! array index outside the array is the runtime error `Bounds`.
+//!
 //! Expressions evaluate left to right to a value or a fault.  Statements run
 //! under a fuel bound that each loop iteration and each call uses up, so an
 //! execution ends in `Done`, `Fault`, `Exit` (from `exit`), or `Timeout`
@@ -19,6 +25,11 @@
 //! outcomes by how far a run got; `lemma_exec_mono` shows that more fuel
 //! never loses progress.
 //!
+//! The runtime library (`rt_call`) is a function of its arguments, the
+//! memory and the world.  It allocates blocks and reads strings, but
+//! changes no block it did not allocate (`lemma_rt_frame`), adds at most
+//! one event (`lemma_rt_events`), and uses no fuel.
+//!
 //! Statements run against a table of functions, `fs`.  A call evaluates its
 //! arguments left to right and runs the function's body from a state of its
 //! own: the parameters are bound to the arguments, no other temporary is
@@ -27,9 +38,13 @@
 //! are as before.
 //!
 //! The type checker rejects calls of undeclared functions, calls with the
-//! wrong number of arguments, and a `break` outside a loop of its own
-//! function.  `exec` still says what such programs do, as it must be total,
-//! but `wf.rs` shows that a well-formed program never gets there.
+//! wrong number or sorts of arguments, a `break` outside a loop of its own
+//! function, and accesses that do not fit the record or array.  `exec`
+//! still says what such programs do, as it must be total: a value of the
+//! wrong sort reads as `0` or `nil`, a field a record does not have reads
+//! as `0` or `nil` and is not written, and an element of a block that
+//! holds no array is out of bounds.  `wf.rs` shows that a well-formed
+//! program makes no such call and has no such `break`.
 use crate::ir::*;
 use vstd::prelude::*;
 
@@ -64,17 +79,84 @@ pub struct Mode {
 pub enum Fault {
     DivByZero,
     Overflow,
+    /// A field or element of `nil`.
+    Nil,
+    /// An array index outside the array.
+    Bounds,
+    /// `chr(i)` with `i` outside `0..=255`.
+    ChrRange,
+    /// `substring(s, f, n)` outside `s`.
+    SubstringRange,
+    /// An array of negative length.
+    NegativeSize,
 }
 
-/// Result of evaluating an expression.
+/// A block of memory.
+pub type Block = nat;
+
+/// A pointer: `nil`, or a block.
+pub enum Ptr {
+    Null,
+    Ref(Block),
+}
+
+/// A value of either sort: what a field or an element holds, and what is
+/// passed to and returned from a call.
+pub enum Val {
+    Int(int),
+    Ptr(Ptr),
+}
+
+/// What a block holds.
+pub enum Obj {
+    /// A record: its fields.
+    Record(Seq<Val>),
+    /// An array: its elements.  Its length never changes.
+    Array(Seq<Val>),
+    /// A string: its characters.  It never changes.
+    Str(Seq<u8>),
+}
+
+/// Memory: the blocks allocated so far, and the next block to allocate.
+pub struct Mem {
+    pub blocks: Map<Block, Obj>,
+    pub next: Block,
+}
+
+/// A place in memory, found: field `k` of the record in block `b`, or
+/// element `i` of the array in block `b`.
+pub enum Loc {
+    Field(Block, nat),
+    Elem(Block, nat),
+}
+
+/// Result of evaluating an integer expression.
 pub enum Ev {
     Val(int),
     Err(Fault),
 }
 
+/// Result of evaluating a pointer expression.
+pub enum PEv {
+    Val(Ptr),
+    Err(Fault),
+}
+
+/// Result of evaluating an address.
+pub enum LEv {
+    Loc(Loc),
+    Err(Fault),
+}
+
+/// Result of evaluating an expression of either sort.
+pub enum VEv {
+    Val(Val),
+    Err(Fault),
+}
+
 /// Result of evaluating the arguments of a call.
 pub enum Evs {
-    Vals(Seq<int>),
+    Vals(Seq<Val>),
     Err(Fault),
 }
 
@@ -95,12 +177,14 @@ pub struct World {
     pub input: Seq<u8>,
 }
 
-/// Machine state: temporaries, memory and the outside world.  Absent
-/// entries read as `0`.  Values are stored as `i64` and truncated to the
-/// target width when read.
+/// Machine state: integer and pointer temporaries, memory and the outside
+/// world.  An integer temporary that was never set reads as `0`, a pointer
+/// temporary as `nil`.  Integers in temporaries are stored as `i64`, and
+/// integers are truncated to the target width when read.
 pub struct Env {
     pub temps: Map<Temp, i64>,
-    pub mem: Map<i64, i64>,
+    pub ptrs: Map<Temp, Ptr>,
+    pub mem: Mem,
     pub world: World,
 }
 
@@ -152,6 +236,13 @@ pub proof fn lemma_prefix_trans(a: Seq<Event>, b: Seq<Event>, c: Seq<Event>)
     assert forall|i: int| 0 <= i < a.len() implies a[i] == c[i] by {
         assert(a[i] == b[i]);
     }
+}
+
+pub proof fn lemma_prefix_push(a: Seq<Event>, e: Event)
+    ensures
+        prefix(a, a.push(e)),
+{
+    assert forall|i: int| 0 <= i < a.len() implies a[i] == a.push(e)[i] by {}
 }
 
 pub proof fn lemma_approx_trans(o1: Outcome, o2: Outcome, o3: Outcome)
@@ -262,13 +353,104 @@ pub open spec fn read_temp(env: Env, t: Temp, w: Width) -> int {
     }
 }
 
-pub open spec fn read_mem(env: Env, addr: int, w: Width) -> int {
-    if env.mem.dom().contains(addr as i64) {
-        wrap(env.mem[addr as i64] as int, w)
+pub open spec fn read_ptr(env: Env, t: Temp) -> Ptr {
+    if env.ptrs.dom().contains(t) {
+        env.ptrs[t]
     } else {
-        0
+        Ptr::Null
     }
 }
+
+// ----- memory ---------------------------------------------------------------
+
+pub open spec fn block(m: Mem, b: Block) -> Option<Obj> {
+    if m.blocks.dom().contains(b) {
+        Some(m.blocks[b])
+    } else {
+        None
+    }
+}
+
+/// The length of the array in block `b`; `0` if `b` holds no array.
+pub open spec fn array_len(m: Mem, b: Block) -> int {
+    match block(m, b) {
+        Some(Obj::Array(es)) => es.len() as int,
+        _ => 0,
+    }
+}
+
+/// What a place holds; `None` for a field that the block holds no record
+/// with (only an ill-typed program reads one).
+pub open spec fn read_loc(m: Mem, l: Loc) -> Option<Val> {
+    match l {
+        Loc::Field(b, k) => match block(m, b) {
+            Some(Obj::Record(fs)) => if k < fs.len() {
+                Some(fs[k as int])
+            } else {
+                None
+            },
+            _ => None,
+        },
+        Loc::Elem(b, i) => match block(m, b) {
+            Some(Obj::Array(es)) => if i < es.len() {
+                Some(es[i as int])
+            } else {
+                None
+            },
+            _ => None,
+        },
+    }
+}
+
+/// Write `v` to a place; a place that `read_loc` does not find is left
+/// alone.
+pub open spec fn write_loc(m: Mem, l: Loc, v: Val) -> Mem {
+    match l {
+        Loc::Field(b, k) => match block(m, b) {
+            Some(Obj::Record(fs)) => if k < fs.len() {
+                let o = Obj::Record(fs.update(k as int, v));
+                Mem { blocks: m.blocks.insert(b, o), next: m.next }
+            } else {
+                m
+            },
+            _ => m,
+        },
+        Loc::Elem(b, i) => match block(m, b) {
+            Some(Obj::Array(es)) => if i < es.len() {
+                let o = Obj::Array(es.update(i as int, v));
+                Mem { blocks: m.blocks.insert(b, o), next: m.next }
+            } else {
+                m
+            },
+            _ => m,
+        },
+    }
+}
+
+/// The integer of a value; `0` for a pointer or nothing.
+pub open spec fn as_int(v: Option<Val>) -> int {
+    match v {
+        Some(Val::Int(x)) => x,
+        _ => 0,
+    }
+}
+
+/// The pointer of a value; `nil` for an integer or nothing.
+pub open spec fn as_ptr(v: Option<Val>) -> Ptr {
+    match v {
+        Some(Val::Ptr(p)) => p,
+        _ => Ptr::Null,
+    }
+}
+
+pub open spec fn val_sort(v: Val) -> Sort {
+    match v {
+        Val::Int(_) => Sort::Int,
+        Val::Ptr(_) => Sort::Ptr,
+    }
+}
+
+// ----- expressions ----------------------------------------------------------
 
 pub open spec fn eval(e: Exp, env: Env, mode: Mode) -> Ev
     decreases e,
@@ -277,10 +459,6 @@ pub open spec fn eval(e: Exp, env: Env, mode: Mode) -> Ev
         // literals are truncated to the target width
         Exp::Const(c) => Ev::Val(wrap(c as int, mode.width)),
         Exp::Temp(t) => Ev::Val(read_temp(env, t, mode.width)),
-        Exp::Mem(a) => match eval(*a, env, mode) {
-            Ev::Val(addr) => Ev::Val(read_mem(env, addr, mode.width)),
-            Ev::Err(f) => Ev::Err(f),
-        },
         // left operand first
         Exp::BinOp(op, a, b) => match eval(*a, env, mode) {
             Ev::Err(f) => Ev::Err(f),
@@ -289,18 +467,91 @@ pub open spec fn eval(e: Exp, env: Env, mode: Mode) -> Ev
                 Ev::Val(y) => eval_binop(op, x, y, mode),
             },
         },
+        Exp::Load(a) => match eval_addr(*a, env, mode) {
+            LEv::Err(f) => Ev::Err(f),
+            LEv::Loc(l) => {
+                Ev::Val(wrap(as_int(read_loc(env.mem, l)), mode.width))
+            },
+        },
+        Exp::PtrEq(p, q) => match peval(*p, env, mode) {
+            PEv::Err(f) => Ev::Err(f),
+            PEv::Val(x) => match peval(*q, env, mode) {
+                PEv::Err(f) => Ev::Err(f),
+                PEv::Val(y) => Ev::Val(bool_val(x == y)),
+            },
+        },
+    }
+}
+
+pub open spec fn peval(p: PExp, env: Env, mode: Mode) -> PEv
+    decreases p,
+{
+    match p {
+        PExp::Nil => PEv::Val(Ptr::Null),
+        PExp::Temp(t) => PEv::Val(read_ptr(env, t)),
+        // the literals are the first blocks (`prog::init_env`)
+        PExp::Str(k) => PEv::Val(Ptr::Ref(k as nat)),
+        PExp::Load(a) => match eval_addr(*a, env, mode) {
+            LEv::Err(f) => PEv::Err(f),
+            LEv::Loc(l) => PEv::Val(as_ptr(read_loc(env.mem, l))),
+        },
+    }
+}
+
+/// Find a place: evaluate the pointer, then the index; then `nil` is the
+/// fault `Nil`, and an index outside the array the fault `Bounds`.
+pub open spec fn eval_addr(a: Addr, env: Env, mode: Mode) -> LEv
+    decreases a,
+{
+    match a {
+        Addr::Field(p, k) => match peval(p, env, mode) {
+            PEv::Err(f) => LEv::Err(f),
+            PEv::Val(Ptr::Null) => LEv::Err(Fault::Nil),
+            PEv::Val(Ptr::Ref(b)) => LEv::Loc(Loc::Field(b, k as nat)),
+        },
+        Addr::Elem(p, i) => match peval(p, env, mode) {
+            PEv::Err(f) => LEv::Err(f),
+            PEv::Val(x) => match eval(i, env, mode) {
+                Ev::Err(f) => LEv::Err(f),
+                Ev::Val(v) => match x {
+                    Ptr::Null => LEv::Err(Fault::Nil),
+                    Ptr::Ref(b) => if 0 <= v < array_len(env.mem, b) {
+                        LEv::Loc(Loc::Elem(b, v as nat))
+                    } else {
+                        LEv::Err(Fault::Bounds)
+                    },
+                },
+            },
+        },
+    }
+}
+
+pub open spec fn eval_arg(a: Arg, env: Env, mode: Mode) -> VEv {
+    match a {
+        Arg::Int(e) => match eval(e, env, mode) {
+            Ev::Val(v) => VEv::Val(Val::Int(v)),
+            Ev::Err(f) => VEv::Err(f),
+        },
+        Arg::Ptr(p) => match peval(p, env, mode) {
+            PEv::Val(x) => VEv::Val(Val::Ptr(x)),
+            PEv::Err(f) => VEv::Err(f),
+        },
     }
 }
 
 /// The arguments, left to right; the first fault wins.
+///
+/// Opaque, so that proofs about arbitrary statements do not unfold every
+/// argument list of their calls; `reveal(eval_args)` gives its meaning.
+#[verifier::opaque]
 pub open spec fn eval_args(a: Args, env: Env, mode: Mode) -> Evs
     decreases a,
 {
     match a {
         Args::Nil => Evs::Vals(Seq::empty()),
-        Args::Cons(e, r) => match eval(e, env, mode) {
-            Ev::Err(f) => Evs::Err(f),
-            Ev::Val(v) => match eval_args(*r, env, mode) {
+        Args::Cons(x, r) => match eval_arg(x, env, mode) {
+            VEv::Err(f) => Evs::Err(f),
+            VEv::Val(v) => match eval_args(*r, env, mode) {
                 Evs::Err(f) => Evs::Err(f),
                 Evs::Vals(vs) => Evs::Vals(seq![v] + vs),
             },
@@ -308,73 +559,268 @@ pub open spec fn eval_args(a: Args, env: Env, mode: Mode) -> Evs
     }
 }
 
+// ----- updating the state ---------------------------------------------------
+
 /// Opaque, so that proofs about long instruction sequences do not reason
 /// about nested map updates; `lemma_set_temp` gives its meaning.
 #[verifier::opaque]
 pub open spec fn set_temp(env: Env, t: Temp, v: int) -> Env {
-    Env { temps: env.temps.insert(t, v as i64), mem: env.mem, world: env.world }
+    Env {
+        temps: env.temps.insert(t, v as i64),
+        ptrs: env.ptrs,
+        mem: env.mem,
+        world: env.world,
+    }
 }
 
-#[verifier::opaque]
-pub open spec fn set_mem(env: Env, addr: int, v: int) -> Env {
-    Env { temps: env.temps, mem: env.mem.insert(addr as i64, v as i64), world: env.world }
+pub open spec fn set_ptr(env: Env, t: Temp, p: Ptr) -> Env {
+    Env {
+        temps: env.temps,
+        ptrs: env.ptrs.insert(t, p),
+        mem: env.mem,
+        world: env.world,
+    }
+}
+
+pub open spec fn with_mem(env: Env, m: Mem) -> Env {
+    Env { temps: env.temps, ptrs: env.ptrs, mem: m, world: env.world }
+}
+
+/// Assign a value to a temporary; a value of the other sort assigns `0` or
+/// `nil`.
+pub open spec fn assign(env: Env, d: Dst, v: Val) -> Env {
+    match d {
+        Dst::Int(t) => set_temp(env, t, as_int(Some(v))),
+        Dst::Ptr(t) => set_ptr(env, t, as_ptr(Some(v))),
+    }
+}
+
+/// Assign a call's result `r` to `d`, if both are there.
+pub open spec fn give(env: Env, d: Option<Dst>, r: Option<Val>) -> Env {
+    match (d, r) {
+        (Some(x), Some(v)) => assign(env, x, v),
+        _ => env,
+    }
 }
 
 /// Bind parameters to values, in order.  (A well-formed program passes one
-/// argument per parameter; see `wf.rs`.)
-pub open spec fn bind(ps: Seq<Temp>, vs: Seq<int>, env: Env) -> Env
+/// argument of the right sort per parameter; see `wf.rs`.)
+pub open spec fn bind(ps: Seq<Dst>, vs: Seq<Val>, env: Env) -> Env
     decreases ps.len(),
 {
     if ps.len() == 0 || vs.len() == 0 {
         env
     } else {
-        bind(ps.drop_first(), vs.drop_first(), set_temp(env, ps[0], vs[0]))
+        bind(ps.drop_first(), vs.drop_first(), assign(env, ps[0], vs[0]))
+    }
+}
+
+/// No temporary set, and the memory and world of `env`.
+pub open spec fn start(env: Env) -> Env {
+    Env {
+        temps: Map::empty(),
+        ptrs: Map::empty(),
+        mem: env.mem,
+        world: env.world,
     }
 }
 
 /// The state a call of `fun` from `env` starts in: the parameters bound to
 /// `vs`, no other temporary, and the caller's memory and world.
-pub open spec fn entry(fun: Fun, vs: Seq<int>, env: Env) -> Env {
-    bind(fun.params@, vs, Env { temps: Map::empty(), mem: env.mem, world: env.world })
+pub open spec fn entry(fun: Fun, vs: Seq<Val>, env: Env) -> Env {
+    bind(fun.params@, vs, start(env))
 }
 
 /// How a call ends after the body of `fun` ended in `env1`: its result is
 /// assigned to `d`, if given, and the callee's memory is kept.
-pub open spec fn returned(fun: Fun, env: Env, d: Option<Temp>, env1: Env, mode: Mode) -> Outcome {
-    match eval(fun.result, env1, mode) {
-        Ev::Err(f) => Outcome::Fault(f, env1.world),
-        Ev::Val(v) => {
-            let back = Env { temps: env.temps, mem: env1.mem, world: env1.world };
-            Outcome::Done(
-                match d {
-                    Some(t) => set_temp(back, t, v),
-                    None => back,
-                },
-            )
+pub open spec fn returned(
+    fun: Fun,
+    env: Env,
+    d: Option<Dst>,
+    env1: Env,
+    mode: Mode,
+) -> Outcome {
+    match eval_arg(fun.result, env1, mode) {
+        VEv::Err(f) => Outcome::Fault(f, env1.world),
+        VEv::Val(v) => {
+            let back = after(env, env1.mem, env1.world);
+            Outcome::Done(give(back, d, Some(v)))
         },
     }
 }
 
-/// The runtime library (`RUNTIME_SPEC.md`).  Its calls use no fuel.
-pub open spec fn rt_exec(f: Rt, vs: Seq<int>, env: Env) -> Outcome {
-    match f {
-        Rt::Flush => Outcome::Done(
-            Env {
-                temps: env.temps,
-                mem: env.mem,
-                world: World { events: env.world.events.push(Event::Flush), input: env.world.input },
-            },
-        ),
-        Rt::Exit => Outcome::Exit(
-            if vs.len() > 0 {
-                vs[0]
-            } else {
-                0
-            },
-            env.world,
-        ),
+// ----- the runtime library --------------------------------------------------
+
+/// How a runtime call ends: it returns, maybe with a value, leaving memory
+/// and the world as given, or it ends the program.
+pub enum RtRes {
+    Ret(Option<Val>, Mem, World),
+    Fault(Fault, World),
+    Exit(int, World),
+}
+
+/// Argument `k`, if there is one.
+pub open spec fn arg(vs: Seq<Val>, k: int) -> Option<Val> {
+    if 0 <= k < vs.len() {
+        Some(vs[k])
+    } else {
+        None
     }
 }
+
+pub open spec fn int_arg(vs: Seq<Val>, k: int) -> int {
+    as_int(arg(vs, k))
+}
+
+pub open spec fn ptr_arg(vs: Seq<Val>, k: int) -> Ptr {
+    as_ptr(arg(vs, k))
+}
+
+/// The characters of the string `p` points to; none if it points to no
+/// string (only an ill-typed program asks).
+pub open spec fn str_of(m: Mem, p: Ptr) -> Seq<u8> {
+    match p {
+        Ptr::Ref(b) => match block(m, b) {
+            Some(Obj::Str(s)) => s,
+            _ => Seq::empty(),
+        },
+        Ptr::Null => Seq::empty(),
+    }
+}
+
+/// Allocate block `m.next`, holding `o`.
+pub open spec fn alloc(m: Mem, o: Obj) -> Mem {
+    Mem { blocks: m.blocks.insert(m.next, o), next: m.next + 1 }
+}
+
+/// Return a pointer to a new block holding `o`.
+pub open spec fn ret_new(o: Obj, m: Mem, w: World) -> RtRes {
+    RtRes::Ret(Some(Val::Ptr(Ptr::Ref(m.next))), alloc(m, o), w)
+}
+
+pub open spec fn ret_int(v: int, m: Mem, w: World) -> RtRes {
+    RtRes::Ret(Some(Val::Int(v)), m, w)
+}
+
+pub open spec fn emit(w: World, e: Event) -> World {
+    World { events: w.events.push(e), input: w.input }
+}
+
+/// Lexicographic order of strings, by unsigned bytes: `-1`, `0` or `1`.  A
+/// proper prefix comes first.
+pub open spec fn compare(a: Seq<u8>, b: Seq<u8>) -> int
+    decreases a.len(),
+{
+    if a.len() == 0 {
+        if b.len() == 0 {
+            0
+        } else {
+            -1
+        }
+    } else if b.len() == 0 {
+        1
+    } else if a[0] < b[0] {
+        -1
+    } else if a[0] > b[0] {
+        1
+    } else {
+        compare(a.drop_first(), b.drop_first())
+    }
+}
+
+/// `n` copies of `v`.
+pub open spec fn copies(n: int, v: Val) -> Seq<Val> {
+    Seq::new(if n < 0 { 0 } else { n as nat }, |_i: int| v)
+}
+
+/// The runtime library (`RUNTIME_SPEC.md`) on the arguments `vs`.  An
+/// argument that is missing or of the wrong sort reads as `0` or `nil`.
+///
+/// `size` wraps the length to `W` bits.  In a run that the implementation
+/// can complete, every string is shorter than `2^(W-1)` (the heap is
+/// capped, `RUNTIME_SPEC.md` §6), so this only makes the model total.
+///
+/// Opaque, so that proofs about arbitrary statements do not unfold every
+/// library function; `lemma_rt_events` and `lemma_rt_frame` give what
+/// they need, and `reveal(rt_call)` gives the rest.
+#[verifier::opaque]
+pub open spec fn rt_call(
+    f: Rt,
+    vs: Seq<Val>,
+    m: Mem,
+    w: World,
+    width: Width,
+) -> RtRes {
+    let s0 = str_of(m, ptr_arg(vs, 0));
+    let s1 = str_of(m, ptr_arg(vs, 1));
+    let (i0, i1, i2) = (int_arg(vs, 0), int_arg(vs, 1), int_arg(vs, 2));
+    match f {
+        Rt::Print => RtRes::Ret(None, m, emit(w, Event::Out(s0))),
+        Rt::Flush => RtRes::Ret(None, m, emit(w, Event::Flush)),
+        Rt::Getchar => if w.input.len() > 0 {
+            let c = w.input[0];
+            let w2 = World {
+                events: w.events.push(Event::In(Some(c))),
+                input: w.input.drop_first(),
+            };
+            ret_new(Obj::Str(seq![c]), m, w2)
+        } else {
+            ret_new(Obj::Str(Seq::empty()), m, emit(w, Event::In(None)))
+        },
+        Rt::Ord => ret_int(if s0.len() == 0 { -1 } else { s0[0] as int }, m, w),
+        Rt::Chr => if 0 <= i0 <= 255 {
+            ret_new(Obj::Str(seq![i0 as u8]), m, w)
+        } else {
+            RtRes::Fault(Fault::ChrRange, w)
+        },
+        Rt::Size => ret_int(wrap(s0.len() as int, width), m, w),
+        Rt::Substring => if 0 <= i1 && 0 <= i2 && i1 + i2 <= s0.len() {
+            ret_new(Obj::Str(s0.subrange(i1, i1 + i2)), m, w)
+        } else {
+            RtRes::Fault(Fault::SubstringRange, w)
+        },
+        Rt::Concat => ret_new(Obj::Str(s0 + s1), m, w),
+        Rt::Not => ret_int(bool_val(i0 == 0), m, w),
+        Rt::Exit => RtRes::Exit(i0, w),
+        // the fields start as `0`; lowering stores to all of them next
+        Rt::AllocRecord => ret_new(Obj::Record(copies(i0, Val::Int(0))), m, w),
+        Rt::InitArray => if i0 < 0 {
+            RtRes::Fault(Fault::NegativeSize, w)
+        } else {
+            ret_new(Obj::Array(copies(i0, Val::Int(i1))), m, w)
+        },
+        Rt::InitArrayPtr => if i0 < 0 {
+            RtRes::Fault(Fault::NegativeSize, w)
+        } else {
+            ret_new(Obj::Array(copies(i0, Val::Ptr(ptr_arg(vs, 1)))), m, w)
+        },
+        Rt::StringEq => ret_int(bool_val(s0 == s1), m, w),
+        Rt::StringCmp => ret_int(compare(s0, s1), m, w),
+    }
+}
+
+/// The temporaries of `env`, with memory `m` and world `w`.
+pub open spec fn after(env: Env, m: Mem, w: World) -> Env {
+    Env { temps: env.temps, ptrs: env.ptrs, mem: m, world: w }
+}
+
+/// A runtime call from `env`, with its result assigned to `d`.  Its calls
+/// use no fuel.
+pub open spec fn rt_exec(
+    f: Rt,
+    d: Option<Dst>,
+    vs: Seq<Val>,
+    env: Env,
+    w: Width,
+) -> Outcome {
+    match rt_call(f, vs, env.mem, env.world, w) {
+        RtRes::Ret(r, m, wd) => Outcome::Done(give(after(env, m, wd), d, r)),
+        RtRes::Fault(e, wd) => Outcome::Fault(e, wd),
+        RtRes::Exit(c, wd) => Outcome::Exit(c, wd),
+    }
+}
+
+// ----- statements -----------------------------------------------------------
 
 pub open spec fn exec(s: Stm, env: Env, fuel: nat, mode: Mode, fs: Seq<Fun>) -> Outcome
     decreases fuel, s,
@@ -386,11 +832,18 @@ pub open spec fn exec(s: Stm, env: Env, fuel: nat, mode: Mode, fs: Seq<Fun>) -> 
             Ev::Val(v) => Outcome::Done(set_temp(env, t, v)),
             Ev::Err(f) => Outcome::Fault(f, env.world),
         },
-        Stm::Store(a, v) => match eval(a, env, mode) {
-            Ev::Err(f) => Outcome::Fault(f, env.world),
-            Ev::Val(x) => match eval(v, env, mode) {
-                Ev::Err(f) => Outcome::Fault(f, env.world),
-                Ev::Val(y) => Outcome::Done(set_mem(env, x, y)),
+        Stm::PMove(t, p) => match peval(p, env, mode) {
+            PEv::Val(x) => Outcome::Done(set_ptr(env, t, x)),
+            PEv::Err(f) => Outcome::Fault(f, env.world),
+        },
+        // the place first, then the value
+        Stm::Store(a, v) => match eval_addr(a, env, mode) {
+            LEv::Err(f) => Outcome::Fault(f, env.world),
+            LEv::Loc(l) => match eval_arg(v, env, mode) {
+                VEv::Err(f) => Outcome::Fault(f, env.world),
+                VEv::Val(x) => {
+                    Outcome::Done(with_mem(env, write_loc(env.mem, l, x)))
+                },
             },
         },
         Stm::Seq(a, b) => match exec(*a, env, fuel, mode, fs) {
@@ -441,15 +894,17 @@ pub open spec fn exec(s: Stm, env: Env, fuel: nat, mode: Mode, fs: Seq<Fun>) -> 
                 }
             },
         },
-        Stm::RtCall(_, f, a) => match eval_args(a, env, mode) {
+        Stm::RtCall(d, f, a) => match eval_args(a, env, mode) {
             Evs::Err(e) => Outcome::Fault(e, env.world),
-            Evs::Vals(vs) => rt_exec(f, vs, env),
+            Evs::Vals(vs) => rt_exec(f, d, vs, env, mode.width),
         },
     }
 }
 
+// ----- facts about updates --------------------------------------------------
+
 /// Reading after a write: the written temporary reads `v` truncated to `W`
-/// bits, the others read as before, and memory is unchanged.
+/// bits, and the others read as before.
 pub proof fn lemma_set_temp(env: Env, t: Temp, v: int, w: Width)
     requires
         i64::MIN <= v <= i64::MAX,
@@ -461,41 +916,144 @@ pub proof fn lemma_set_temp(env: Env, t: Temp, v: int, w: Width)
     reveal(set_temp);
 }
 
-/// A memory write changes no temporary.
-pub proof fn lemma_set_mem(env: Env, addr: int, v: int, w: Width)
+/// Writing an integer temporary changes nothing else.
+pub proof fn lemma_set_temp_frame(env: Env, t: Temp, v: int)
     ensures
-        forall|r: Temp| #[trigger] read_temp(set_mem(env, addr, v), r, w) == read_temp(env, r, w),
-{
-    reveal(set_mem);
-}
-
-/// Writing a temporary or memory leaves the outside world alone.
-pub proof fn lemma_set_world(env: Env, t: Temp, addr: int, v: int)
-    ensures
+        set_temp(env, t, v).ptrs == env.ptrs,
+        set_temp(env, t, v).mem == env.mem,
         set_temp(env, t, v).world == env.world,
-        set_mem(env, addr, v).world == env.world,
 {
     reveal(set_temp);
-    reveal(set_mem);
 }
 
-proof fn lemma_bind_world(ps: Seq<Temp>, vs: Seq<int>, env: Env)
+/// Assigning a temporary changes neither memory nor the outside world.
+pub proof fn lemma_assign(env: Env, d: Dst, v: Val)
+    ensures
+        assign(env, d, v).mem == env.mem,
+        assign(env, d, v).world == env.world,
+{
+    reveal(set_temp);
+}
+
+pub proof fn lemma_give(env: Env, d: Option<Dst>, r: Option<Val>)
+    ensures
+        give(env, d, r).mem == env.mem,
+        give(env, d, r).world == env.world,
+{
+    reveal(set_temp);
+}
+
+/// Assigning a result to anything but the integer temporary `t` leaves `t`
+/// as it was.
+pub proof fn lemma_give_temp(
+    env: Env,
+    d: Option<Dst>,
+    r: Option<Val>,
+    t: Temp,
+    w: Width,
+)
+    requires
+        d != Some(Dst::Int(t)),
+    ensures
+        read_temp(give(env, d, r), t, w) == read_temp(env, t, w),
+{
+    reveal(set_temp);
+}
+
+proof fn lemma_bind_world(ps: Seq<Dst>, vs: Seq<Val>, env: Env)
     ensures
         bind(ps, vs, env).world == env.world,
     decreases ps.len(),
 {
     if ps.len() > 0 && vs.len() > 0 {
-        lemma_set_world(env, ps[0], 0, vs[0]);
-        lemma_bind_world(ps.drop_first(), vs.drop_first(), set_temp(env, ps[0], vs[0]));
+        lemma_assign(env, ps[0], vs[0]);
+        let env1 = assign(env, ps[0], vs[0]);
+        lemma_bind_world(ps.drop_first(), vs.drop_first(), env1);
     }
 }
 
 /// A call starts in the caller's world.
-pub proof fn lemma_entry_world(fun: Fun, vs: Seq<int>, env: Env)
+pub proof fn lemma_entry_world(fun: Fun, vs: Seq<Val>, env: Env)
     ensures
         entry(fun, vs, env).world == env.world,
 {
-    lemma_bind_world(fun.params@, vs, Env { temps: Map::empty(), mem: env.mem, world: env.world });
+    lemma_bind_world(fun.params@, vs, start(env));
+}
+
+/// The world a runtime call leaves.
+pub open spec fn rt_world(r: RtRes) -> World {
+    match r {
+        RtRes::Ret(_, _, w) => w,
+        RtRes::Fault(_, w) => w,
+        RtRes::Exit(_, w) => w,
+    }
+}
+
+/// A runtime call adds at most one event.
+pub proof fn lemma_rt_events(
+    f: Rt,
+    vs: Seq<Val>,
+    m: Mem,
+    w: World,
+    width: Width,
+)
+    ensures
+        prefix(w.events, rt_world(rt_call(f, vs, m, w, width)).events),
+{
+    reveal(rt_call);
+    match f {
+        Rt::Print => {
+            lemma_prefix_push(w.events, Event::Out(str_of(m, ptr_arg(vs, 0))));
+        },
+        Rt::Flush => lemma_prefix_push(w.events, Event::Flush),
+        Rt::Getchar => {
+            if w.input.len() > 0 {
+                lemma_prefix_push(w.events, Event::In(Some(w.input[0])));
+            } else {
+                lemma_prefix_push(w.events, Event::In(None));
+            }
+        },
+        _ => {},
+    }
+}
+
+/// The runtime changes no block it did not allocate: every block below
+/// `m.next` holds what it held, and new blocks come after them.
+pub proof fn lemma_rt_frame(
+    f: Rt,
+    vs: Seq<Val>,
+    m: Mem,
+    w: World,
+    width: Width,
+)
+    ensures
+        rt_call(f, vs, m, w, width) matches RtRes::Ret(_, m2, _) ==> {
+            &&& m.next <= m2.next
+            &&& forall|b: Block|
+                b < m.next ==> #[trigger] block(m2, b) == block(m, b)
+        },
+{
+    reveal(rt_call);
+    assert forall|o: Obj, b: Block|
+        b < m.next implies #[trigger] block(alloc(m, o), b) == block(m, b) by {}
+}
+
+/// A runtime call followed by the assignment of its result adds at most
+/// one event.
+pub proof fn lemma_rt_exec_events(
+    f: Rt,
+    d: Option<Dst>,
+    vs: Seq<Val>,
+    env: Env,
+    w: Width,
+)
+    ensures
+        prefix(env.world.events, events_of(rt_exec(f, d, vs, env, w))),
+{
+    lemma_rt_events(f, vs, env.mem, env.world, w);
+    if let RtRes::Ret(r, m, wd) = rt_call(f, vs, env.mem, env.world, w) {
+        lemma_give(after(env, m, wd), d, r);
+    }
 }
 
 // ----- expressions that cannot fault ---------------------------------------
@@ -510,17 +1068,33 @@ pub open spec fn op_total(op: BinOp, mode: Mode) -> bool {
     }
 }
 
+/// A pointer expression that cannot fault: anything but a load (whose
+/// pointer may be `nil`).
+pub open spec fn ptotal(p: PExp) -> bool {
+    !(p is Load)
+}
+
 /// `e` evaluates to a value in every state.  Rules that drop an operand
 /// (`x * 0 -> 0`, `x - x -> 0`) require it, so as not to drop a fault.
+/// A load is never total: its pointer may be `nil`, or its index outside
+/// the array.
 pub open spec fn total(e: Exp, mode: Mode) -> bool
     decreases e,
 {
     match e {
         Exp::Const(_) => true,
         Exp::Temp(_) => true,
-        Exp::Mem(a) => total(*a, mode),
         Exp::BinOp(op, a, b) => op_total(op, mode) && total(*a, mode) && total(*b, mode),
+        Exp::Load(_) => false,
+        Exp::PtrEq(p, q) => ptotal(*p) && ptotal(*q),
     }
+}
+
+fn is_ptotal(p: &PExp) -> (r: bool)
+    ensures
+        r == ptotal(*p),
+{
+    !matches!(p, PExp::Load(_))
 }
 
 pub fn is_total(e: &Exp, mode: Mode) -> (r: bool)
@@ -531,7 +1105,6 @@ pub fn is_total(e: &Exp, mode: Mode) -> (r: bool)
     match e {
         Exp::Const(_) => true,
         Exp::Temp(_) => true,
-        Exp::Mem(a) => is_total(a, mode),
         Exp::BinOp(op, a, b) => {
             let op_ok = match op {
                 BinOp::Add | BinOp::Sub | BinOp::Mul => matches!(mode.overflow, Overflow::Wrap),
@@ -540,6 +1113,8 @@ pub fn is_total(e: &Exp, mode: Mode) -> (r: bool)
             };
             op_ok && is_total(a, mode) && is_total(b, mode)
         },
+        Exp::Load(_) => false,
+        Exp::PtrEq(p, q) => is_ptotal(p) && is_ptotal(q),
     }
 }
 
@@ -596,13 +1171,6 @@ pub proof fn lemma_eval_in_range(e: Exp, env: Env, mode: Mode)
                 lemma_wrap_in_range(env.temps[t] as int, w);
             }
         },
-        Exp::Mem(a) => {
-            if let Ev::Val(addr) = eval(*a, env, mode) {
-                if env.mem.dom().contains(addr as i64) {
-                    lemma_wrap_in_range(env.mem[addr as i64] as int, w);
-                }
-            }
-        },
         Exp::BinOp(op, a, b) => {
             lemma_eval_in_range(*a, env, mode);
             lemma_eval_in_range(*b, env, mode);
@@ -617,6 +1185,12 @@ pub proof fn lemma_eval_in_range(e: Exp, env: Env, mode: Mode)
                 }
             }
         },
+        Exp::Load(a) => {
+            if let LEv::Loc(l) = eval_addr(*a, env, mode) {
+                lemma_wrap_in_range(as_int(read_loc(env.mem, l)), w);
+            }
+        },
+        Exp::PtrEq(_, _) => {},
     }
 }
 
@@ -628,10 +1202,13 @@ pub proof fn lemma_total_val(e: Exp, env: Env, mode: Mode)
     decreases e,
 {
     match e {
-        Exp::Mem(a) => lemma_total_val(*a, env, mode),
         Exp::BinOp(op, a, b) => {
             lemma_total_val(*a, env, mode);
             lemma_total_val(*b, env, mode);
+        },
+        Exp::PtrEq(p, q) => {
+            assert(peval(*p, env, mode) is Val);
+            assert(peval(*q, env, mode) is Val);
         },
         _ => {},
     }
@@ -663,11 +1240,6 @@ pub proof fn lemma_no_write(s: Stm, t: Temp, env: Env, fuel: nat, mode: Mode, fs
                 lemma_set_temp(env, d, v, w);
             }
         },
-        Stm::Store(a, v) => {
-            if let (Ev::Val(x), Ev::Val(y)) = (eval(a, env, mode), eval(v, env, mode)) {
-                lemma_set_mem(env, x, y, w);
-            }
-        },
         Stm::Seq(a, b) => {
             lemma_no_write(*a, t, env, fuel, mode, fs);
             if let Outcome::Done(env1) = exec(*a, env, fuel, mode, fs) {
@@ -689,17 +1261,25 @@ pub proof fn lemma_no_write(s: Stm, t: Temp, env: Env, fuel: nat, mode: Mode, fs
         },
         Stm::Call(d, k, a) => {
             // the callee has temporaries of its own; only `d` changes here
-            if let (Evs::Vals(vs), Some(d)) = (eval_args(a, env, mode), d) {
+            if let Evs::Vals(vs) = eval_args(a, env, mode) {
                 if k < fs.len() && fuel > 0 {
                     let fun = fs[k as int];
-                    if let Some(env1) = end_env(
-                        exec(fun.body, entry(fun, vs, env), (fuel - 1) as nat, mode, fs),
-                    ) {
-                        lemma_eval_in_range(fun.result, env1, mode);
-                        if let Ev::Val(v) = eval(fun.result, env1, mode) {
-                            lemma_set_temp(Env { temps: env.temps, mem: env1.mem, world: env1.world }, d, v, w);
+                    let env0 = entry(fun, vs, env);
+                    let o = exec(fun.body, env0, (fuel - 1) as nat, mode, fs);
+                    if let Some(env1) = end_env(o) {
+                        if let VEv::Val(v) = eval_arg(fun.result, env1, mode) {
+                            let back = after(env, env1.mem, env1.world);
+                            lemma_give_temp(back, d, Some(v), t, w);
                         }
                     }
+                }
+            }
+        },
+        Stm::RtCall(d, f, a) => {
+            if let Evs::Vals(vs) = eval_args(a, env, mode) {
+                let res = rt_call(f, vs, env.mem, env.world, w);
+                if let RtRes::Ret(r, m, wd) = res {
+                    lemma_give_temp(after(env, m, wd), d, r, t, w);
                 }
             }
         },
@@ -718,12 +1298,7 @@ pub proof fn lemma_events_grow(s: Stm, env: Env, fuel: nat, mode: Mode, fs: Seq<
     match s {
         Stm::Move(t, e) => {
             if let Ev::Val(v) = eval(e, env, mode) {
-                lemma_set_world(env, t, 0, v);
-            }
-        },
-        Stm::Store(a, v) => {
-            if let (Ev::Val(x), Ev::Val(y)) = (eval(a, env, mode), eval(v, env, mode)) {
-                lemma_set_world(env, 0, x, y);
+                lemma_set_temp_frame(env, t, v);
             }
         },
         Stm::Seq(a, b) => {
@@ -755,11 +1330,17 @@ pub proof fn lemma_events_grow(s: Stm, env: Env, fuel: nat, mode: Mode, fs: Seq<
                     lemma_entry_world(fun, vs, env);
                     lemma_events_grow(fun.body, env0, (fuel - 1) as nat, mode, fs);
                     if let Some(env1) = end_env(exec(fun.body, env0, (fuel - 1) as nat, mode, fs)) {
-                        if let (Ev::Val(v), Some(t)) = (eval(fun.result, env1, mode), d) {
-                            lemma_set_world(Env { temps: env.temps, mem: env1.mem, world: env1.world }, t, 0, v);
+                        if let VEv::Val(v) = eval_arg(fun.result, env1, mode) {
+                            let back = after(env, env1.mem, env1.world);
+                            lemma_give(back, d, Some(v));
                         }
                     }
                 }
+            }
+        },
+        Stm::RtCall(d, f, a) => {
+            if let Evs::Vals(vs) = eval_args(a, env, mode) {
+                lemma_rt_exec_events(f, d, vs, env, mode.width);
             }
         },
         _ => {},
@@ -831,8 +1412,10 @@ pub proof fn lemma_exec_mono(s: Stm, env: Env, f1: nat, f2: nat, mode: Mode, fs:
                     if let Outcome::Timeout(w) = exec(fun.body, env0, g1, mode, fs) {
                         // returning only adds the callee's events
                         if let Some(env2) = end_env(exec(fun.body, env0, g2, mode, fs)) {
-                            if let (Ev::Val(v), Some(t)) = (eval(fun.result, env2, mode), d) {
-                                lemma_set_world(Env { temps: env.temps, mem: env2.mem, world: env2.world }, t, 0, v);
+                            let r = eval_arg(fun.result, env2, mode);
+                            if let VEv::Val(v) = r {
+                                let back = after(env, env2.mem, env2.world);
+                                lemma_give(back, d, Some(v));
                             }
                         }
                     }

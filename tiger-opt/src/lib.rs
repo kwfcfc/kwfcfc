@@ -7,7 +7,8 @@
 //! - [`refine`]: the correctness criterion and its soundness theorem
 //! - [`tiger`]: the interface from the Tiger AST: what lowering builds for
 //!   each construct, and the constructs built from IR nodes (`>`, `>=`,
-//!   `while` with statements in its condition, `for`) with their meaning
+//!   `<>` on pointers, `while` with statements in its condition, `for`)
+//!   with their meaning
 //! - [`simplify`], [`fold`], [`unroll`]: the optimisation passes
 //! - [`pipeline`]: running passes in sequence, with per-step guarantees
 //! - [`prog`]: whole programs (functions and a main statement), and

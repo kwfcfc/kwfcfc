@@ -6,49 +6,89 @@
 //! the specification and what was meant (and to show the rules firing).
 use std::cell::Cell;
 use std::collections::HashMap;
-use tiger_opt::ir::{Args, BinOp, Exp, Fun, Prog, Rt, Stm, args_of, copy_exp, copy_stm};
+use tiger_opt::ir::{
+    Addr, Arg, Args, BinOp, Dst, Exp, Fun, PExp, Prog, Rt, Stm, args_of,
+    copy_arg, copy_exp, copy_stm,
+};
 use tiger_opt::pipeline::{Pass, optimize, run_pipeline};
 use tiger_opt::prog::optimize_prog;
 use tiger_opt::sem::{Fault, Mode, Overflow, Width};
-use tiger_opt::tiger::{mk_for, mk_ge, mk_gt, mk_while_pre};
+use tiger_opt::tiger::{mk_for, mk_ge, mk_gt, mk_ptr_ne, mk_while_pre};
 use tiger_opt::wf::check_prog;
 
 // ----- reference interpreter (mirrors src/sem.rs) --------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ptr {
+    Null,
+    Ref(usize),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Val {
+    Int(i128),
+    Ptr(Ptr),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Obj {
+    Record(Vec<Val>),
+    Array(Vec<Val>),
+    Str(Vec<u8>),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Event {
+    Out(Vec<u8>),
     Flush,
+    In(Option<u8>),
+}
+
+/// The events so far, and the input not yet read.
+#[derive(Clone, Debug, PartialEq, Default)]
+struct World {
+    events: Vec<Event>,
+    input: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
 struct Env {
     temps: HashMap<u32, i64>,
-    mem: HashMap<i64, i64>,
-    /// The events so far (the world; no input is read yet).
-    events: Vec<Event>,
+    ptrs: HashMap<u32, Ptr>,
+    blocks: HashMap<usize, Obj>,
+    /// The next block to allocate.
+    next: usize,
+    world: World,
 }
 
-/// Every outcome keeps the events, as in `src/sem.rs`.
+/// Every outcome keeps the world, as in `src/sem.rs`.
 #[derive(Clone, Debug, PartialEq)]
 enum Outcome {
     Done(Env),
     Break(u32, Env),
-    Fault(&'static str, Vec<Event>),
-    Exit(i128, Vec<Event>),
-    Timeout(Vec<Event>),
+    Fault(&'static str, World),
+    Exit(i128, World),
+    Timeout(World),
 }
 
 fn events(o: &Outcome) -> &[Event] {
     match o {
-        Outcome::Done(e) | Outcome::Break(_, e) => &e.events,
-        Outcome::Fault(_, w) | Outcome::Exit(_, w) | Outcome::Timeout(w) => w,
+        Outcome::Done(e) | Outcome::Break(_, e) => &e.world.events,
+        Outcome::Fault(_, w) | Outcome::Exit(_, w) | Outcome::Timeout(w) => {
+            &w.events
+        }
     }
+}
+
+/// A world with these events and no input left.
+fn saw(events: Vec<Event>) -> World {
+    World { events, input: vec![] }
 }
 
 /// `b` gets at least as far as `a` (`approx` in `src/sem.rs`).
 fn approx(a: &Outcome, b: &Outcome) -> bool {
     match a {
-        Outcome::Timeout(w) => events(b).starts_with(w),
+        Outcome::Timeout(w) => events(b).starts_with(&w.events),
         _ => a == b,
     }
 }
@@ -57,6 +97,11 @@ fn fault_name(f: Fault) -> &'static str {
     match f {
         Fault::DivByZero => "div0",
         Fault::Overflow => "overflow",
+        Fault::Nil => "nil",
+        Fault::Bounds => "bounds",
+        Fault::ChrRange => "chr",
+        Fault::SubstringRange => "substring",
+        Fault::NegativeSize => "negative size",
     }
 }
 
@@ -86,14 +131,70 @@ fn finish(v: i128, m: Mode) -> Result<i128, Fault> {
     }
 }
 
+/// A place: field `k` of the record in block `b`, or element `i` of the
+/// array in block `b`.
+#[derive(Clone, Copy, Debug)]
+enum Loc {
+    Field(usize, usize),
+    Elem(usize, usize),
+}
+
+fn array_len(env: &Env, b: usize) -> i128 {
+    match env.blocks.get(&b) {
+        Some(Obj::Array(es)) => es.len() as i128,
+        _ => 0,
+    }
+}
+
+/// What a place holds; nothing for a field the block has no record with.
+fn read_loc(env: &Env, l: Loc) -> Option<Val> {
+    match l {
+        Loc::Field(b, k) => match env.blocks.get(&b) {
+            Some(Obj::Record(fs)) => fs.get(k).cloned(),
+            _ => None,
+        },
+        Loc::Elem(b, i) => match env.blocks.get(&b) {
+            Some(Obj::Array(es)) => es.get(i).cloned(),
+            _ => None,
+        },
+    }
+}
+
+fn write_loc(env: &mut Env, l: Loc, v: Val) {
+    let slot = match l {
+        Loc::Field(b, k) => match env.blocks.get_mut(&b) {
+            Some(Obj::Record(fs)) => fs.get_mut(k),
+            _ => None,
+        },
+        Loc::Elem(b, i) => match env.blocks.get_mut(&b) {
+            Some(Obj::Array(es)) => es.get_mut(i),
+            _ => None,
+        },
+    };
+    if let Some(slot) = slot {
+        *slot = v;
+    }
+}
+
+/// A value of the wrong sort, or none, reads as `0` or `nil`.
+fn as_int(v: Option<Val>) -> i128 {
+    match v {
+        Some(Val::Int(x)) => x,
+        _ => 0,
+    }
+}
+
+fn as_ptr(v: Option<Val>) -> Ptr {
+    match v {
+        Some(Val::Ptr(p)) => p,
+        _ => Ptr::Null,
+    }
+}
+
 fn eval(e: &Exp, env: &Env, m: Mode) -> Result<i128, Fault> {
     match e {
         Exp::Const(c) => Ok(wrap(*c as i128, m)),
         Exp::Temp(t) => Ok(wrap(*env.temps.get(t).unwrap_or(&0) as i128, m)),
-        Exp::Mem(a) => {
-            let a = eval(a, env, m)?;
-            Ok(wrap(*env.mem.get(&(a as i64)).unwrap_or(&0) as i128, m))
-        }
         Exp::BinOp(op, a, b) => {
             let x = eval(a, env, m)?;
             let y = eval(b, env, m)?;
@@ -110,17 +211,168 @@ fn eval(e: &Exp, env: &Env, m: Mode) -> Result<i128, Fault> {
                 BinOp::Ne => Ok((x != y) as i128),
             }
         }
+        Exp::Load(a) => {
+            let l = eval_addr(a, env, m)?;
+            Ok(wrap(as_int(read_loc(env, l)), m))
+        }
+        Exp::PtrEq(p, q) => {
+            let x = peval(p, env, m)?;
+            let y = peval(q, env, m)?;
+            Ok((x == y) as i128)
+        }
     }
 }
 
-fn eval_args(a: &Args, env: &Env, m: Mode) -> Result<Vec<i128>, Fault> {
+fn peval(p: &PExp, env: &Env, m: Mode) -> Result<Ptr, Fault> {
+    match p {
+        PExp::Nil => Ok(Ptr::Null),
+        PExp::Temp(t) => Ok(*env.ptrs.get(t).unwrap_or(&Ptr::Null)),
+        // the literals are the first blocks
+        PExp::Str(k) => Ok(Ptr::Ref(*k as usize)),
+        PExp::Load(a) => Ok(as_ptr(read_loc(env, eval_addr(a, env, m)?))),
+    }
+}
+
+/// The pointer, then the index; then `nil` and the bounds.
+fn eval_addr(a: &Addr, env: &Env, m: Mode) -> Result<Loc, Fault> {
+    match a {
+        Addr::Field(p, k) => match peval(p, env, m)? {
+            Ptr::Null => Err(Fault::Nil),
+            Ptr::Ref(b) => Ok(Loc::Field(b, *k as usize)),
+        },
+        Addr::Elem(p, i) => {
+            let x = peval(p, env, m)?;
+            let v = eval(i, env, m)?;
+            match x {
+                Ptr::Null => Err(Fault::Nil),
+                Ptr::Ref(b) if 0 <= v && v < array_len(env, b) => {
+                    Ok(Loc::Elem(b, v as usize))
+                }
+                Ptr::Ref(_) => Err(Fault::Bounds),
+            }
+        }
+    }
+}
+
+fn eval_arg(a: &Arg, env: &Env, m: Mode) -> Result<Val, Fault> {
+    Ok(match a {
+        Arg::Int(e) => Val::Int(eval(e, env, m)?),
+        Arg::Ptr(p) => Val::Ptr(peval(p, env, m)?),
+    })
+}
+
+fn eval_args(a: &Args, env: &Env, m: Mode) -> Result<Vec<Val>, Fault> {
     let mut vs = Vec::new();
     let mut a = a;
-    while let Args::Cons(e, rest) = a {
-        vs.push(eval(e, env, m)?);
+    while let Args::Cons(x, rest) = a {
+        vs.push(eval_arg(x, env, m)?);
         a = rest;
     }
     Ok(vs)
+}
+
+fn assign(env: &mut Env, d: Dst, v: Val) {
+    match d {
+        Dst::Int(t) => {
+            env.temps.insert(t, as_int(Some(v)) as i64);
+        }
+        Dst::Ptr(t) => {
+            env.ptrs.insert(t, as_ptr(Some(v)));
+        }
+    }
+}
+
+fn give(env: &mut Env, d: Option<Dst>, r: Option<Val>) {
+    if let (Some(d), Some(v)) = (d, r) {
+        assign(env, d, v);
+    }
+}
+
+/// How a runtime call ends.
+enum RtEnd {
+    Ret(Option<Val>),
+    Fault(Fault),
+    Exit(i128),
+}
+
+fn str_of(env: &Env, p: Ptr) -> Vec<u8> {
+    match p {
+        Ptr::Ref(b) => match env.blocks.get(&b) {
+            Some(Obj::Str(s)) => s.clone(),
+            _ => vec![],
+        },
+        Ptr::Null => vec![],
+    }
+}
+
+/// A pointer to a new block holding `o`.
+fn new_block(env: &mut Env, o: Obj) -> Option<Val> {
+    let b = env.next;
+    env.blocks.insert(b, o);
+    env.next += 1;
+    Some(Val::Ptr(Ptr::Ref(b)))
+}
+
+/// The runtime library, as `RUNTIME_SPEC.md` gives it.
+fn rt_call(f: Rt, vs: &[Val], env: &mut Env, m: Mode) -> RtEnd {
+    let int = |k: usize| as_int(vs.get(k).cloned());
+    let ptr = |k: usize| as_ptr(vs.get(k).cloned());
+    let (s0, s1) = (str_of(env, ptr(0)), str_of(env, ptr(1)));
+    let (i0, i1, i2) = (int(0), int(1), int(2));
+    let ret_int = |v: i128| RtEnd::Ret(Some(Val::Int(v)));
+    match f {
+        Rt::Print => {
+            env.world.events.push(Event::Out(s0));
+            RtEnd::Ret(None)
+        }
+        Rt::Flush => {
+            env.world.events.push(Event::Flush);
+            RtEnd::Ret(None)
+        }
+        Rt::Getchar => {
+            if env.world.input.is_empty() {
+                env.world.events.push(Event::In(None));
+                RtEnd::Ret(new_block(env, Obj::Str(vec![])))
+            } else {
+                let c = env.world.input.remove(0);
+                env.world.events.push(Event::In(Some(c)));
+                RtEnd::Ret(new_block(env, Obj::Str(vec![c])))
+            }
+        }
+        Rt::Ord => ret_int(s0.first().map_or(-1, |c| *c as i128)),
+        Rt::Chr if (0..=255).contains(&i0) => {
+            RtEnd::Ret(new_block(env, Obj::Str(vec![i0 as u8])))
+        }
+        Rt::Chr => RtEnd::Fault(Fault::ChrRange),
+        Rt::Size => ret_int(wrap(s0.len() as i128, m)),
+        Rt::Substring if i1 >= 0 && i2 >= 0 && i1 + i2 <= s0.len() as i128 => {
+            let s = s0[i1 as usize..(i1 + i2) as usize].to_vec();
+            RtEnd::Ret(new_block(env, Obj::Str(s)))
+        }
+        Rt::Substring => RtEnd::Fault(Fault::SubstringRange),
+        Rt::Concat => RtEnd::Ret(new_block(env, Obj::Str([s0, s1].concat()))),
+        Rt::Not => ret_int((i0 == 0) as i128),
+        Rt::Exit => RtEnd::Exit(i0),
+        Rt::AllocRecord => {
+            let fields = vec![Val::Int(0); i0.max(0) as usize];
+            RtEnd::Ret(new_block(env, Obj::Record(fields)))
+        }
+        Rt::InitArray | Rt::InitArrayPtr if i0 < 0 => {
+            RtEnd::Fault(Fault::NegativeSize)
+        }
+        Rt::InitArray => {
+            let es = vec![Val::Int(i1); i0 as usize];
+            RtEnd::Ret(new_block(env, Obj::Array(es)))
+        }
+        Rt::InitArrayPtr => {
+            let es = vec![Val::Ptr(ptr(1)); i0 as usize];
+            RtEnd::Ret(new_block(env, Obj::Array(es)))
+        }
+        Rt::StringEq => ret_int((s0 == s1) as i128),
+        // `Vec<u8>` orders lexicographically, by unsigned bytes, with a
+        // proper prefix first
+        Rt::StringCmp => ret_int(s0.cmp(&s1) as i128),
+    }
 }
 
 thread_local! {
@@ -131,6 +383,10 @@ thread_local! {
 /// A statement without calls.
 fn exec(s: &Stm, env: Env, fuel: u64, mode: Mode) -> Outcome {
     run(s, env, fuel, mode, &[])
+}
+
+fn fault(f: Fault, env: &Env) -> Outcome {
+    Outcome::Fault(fault_name(f), env.world.clone())
 }
 
 /// A statement against a table of functions.
@@ -144,16 +400,28 @@ fn run(s: &Stm, env: Env, fuel: u64, mode: Mode, funs: &[Fun]) -> Outcome {
                 env.temps.insert(*t, v as i64);
                 Outcome::Done(env)
             }
-            Err(f) => Outcome::Fault(fault_name(f), env.events.clone()),
+            Err(f) => fault(f, &env),
         },
-        Stm::Store(a, v) => match eval(a, &env, mode).and_then(|a| Ok((a, eval(v, &env, mode)?))) {
-            Ok((a, v)) => {
+        Stm::PMove(t, p) => match peval(p, &env, mode) {
+            Ok(x) => {
                 let mut env = env;
-                env.mem.insert(a as i64, v as i64);
+                env.ptrs.insert(*t, x);
                 Outcome::Done(env)
             }
-            Err(f) => Outcome::Fault(fault_name(f), env.events.clone()),
+            Err(f) => fault(f, &env),
         },
+        // the place first, then the value
+        Stm::Store(a, v) => {
+            let place = eval_addr(a, &env, mode);
+            match place.and_then(|l| Ok((l, eval_arg(v, &env, mode)?))) {
+                Ok((l, x)) => {
+                    let mut env = env;
+                    write_loc(&mut env, l, x);
+                    Outcome::Done(env)
+                }
+                Err(f) => fault(f, &env),
+            }
+        }
         Stm::Seq(a, b) => match run(a, env, fuel, mode, funs) {
             Outcome::Done(env) => run(b, env, fuel, mode, funs),
             o => o,
@@ -161,69 +429,117 @@ fn run(s: &Stm, env: Env, fuel: u64, mode: Mode, funs: &[Fun]) -> Outcome {
         Stm::If(c, a, b) => match eval(c, &env, mode) {
             Ok(0) => run(b, env, fuel, mode, funs),
             Ok(_) => run(a, env, fuel, mode, funs),
-            Err(f) => Outcome::Fault(fault_name(f), env.events.clone()),
+            Err(f) => fault(f, &env),
         },
         Stm::While(c, b) => match eval(c, &env, mode) {
             Ok(0) => Outcome::Done(env),
-            Ok(_) if fuel == 0 => Outcome::Timeout(env.events),
+            Ok(_) if fuel == 0 => Outcome::Timeout(env.world),
             Ok(_) => match run(b, env, fuel - 1, mode, funs) {
                 Outcome::Done(env) => run(s, env, fuel - 1, mode, funs),
                 Outcome::Break(0, env) => Outcome::Done(env),
                 Outcome::Break(n, env) => Outcome::Break(n - 1, env),
                 o => o,
             },
-            Err(f) => Outcome::Fault(fault_name(f), env.events.clone()),
+            Err(f) => fault(f, &env),
         },
         // the callee starts with only its parameters set and shares memory;
         // a call uses one unit of fuel, and a missing function never returns
         Stm::Call(d, k, a) => match eval_args(a, &env, mode) {
-            Err(f) => Outcome::Fault(fault_name(f), env.events.clone()),
+            Err(f) => fault(f, &env),
             Ok(vs) => {
-                let Some(fun) = funs.get(*k as usize) else { return Outcome::Timeout(env.events) };
+                let Some(fun) = funs.get(*k as usize) else {
+                    return Outcome::Timeout(env.world);
+                };
                 if fuel == 0 {
-                    return Outcome::Timeout(env.events);
+                    return Outcome::Timeout(env.world);
                 }
                 CALLS.with(|c| c.set(c.get() + 1));
-                let mut callee = Env { temps: HashMap::new(), mem: env.mem.clone(), events: env.events.clone() };
-                for (p, v) in fun.params.iter().zip(&vs) {
-                    callee.temps.insert(*p, *v as i64);
+                let mut callee = Env {
+                    blocks: env.blocks.clone(),
+                    next: env.next,
+                    world: env.world.clone(),
+                    ..Env::default()
+                };
+                for (p, v) in fun.params.iter().zip(vs) {
+                    assign(&mut callee, *p, v);
                 }
                 let end = match run(&fun.body, callee, fuel - 1, mode, funs) {
                     Outcome::Done(e) | Outcome::Break(_, e) => e,
                     o => return o,
                 };
-                match eval(&fun.result, &end, mode) {
-                    Err(f) => Outcome::Fault(fault_name(f), end.events),
+                match eval_arg(&fun.result, &end, mode) {
+                    Err(f) => fault(f, &end),
                     Ok(v) => {
-                        let mut env = Env { temps: env.temps, mem: end.mem, events: end.events };
-                        if let Some(t) = d {
-                            env.temps.insert(*t, v as i64);
-                        }
-                        Outcome::Done(env)
+                        let mut back = Env {
+                            temps: env.temps,
+                            ptrs: env.ptrs,
+                            blocks: end.blocks,
+                            next: end.next,
+                            world: end.world,
+                        };
+                        give(&mut back, *d, Some(v));
+                        Outcome::Done(back)
                     }
                 }
             }
         },
         // the runtime library: no fuel
-        Stm::RtCall(_, f, a) => match eval_args(a, &env, mode) {
-            Err(e) => Outcome::Fault(fault_name(e), env.events.clone()),
-            Ok(vs) => match f {
-                Rt::Flush => {
-                    let mut env = env;
-                    env.events.push(Event::Flush);
-                    Outcome::Done(env)
+        Stm::RtCall(d, f, a) => match eval_args(a, &env, mode) {
+            Err(e) => fault(e, &env),
+            Ok(vs) => {
+                let mut env = env;
+                match rt_call(*f, &vs, &mut env, mode) {
+                    RtEnd::Ret(r) => {
+                        give(&mut env, *d, r);
+                        Outcome::Done(env)
+                    }
+                    RtEnd::Fault(e) => fault(e, &env),
+                    RtEnd::Exit(c) => Outcome::Exit(c, env.world),
                 }
-                Rt::Exit => Outcome::Exit(vs.first().copied().unwrap_or(0), env.events),
-            },
+            }
         },
     }
+}
+
+/// The state a program starts in (`prog::init_env`): literal `k` in block
+/// `k`.
+fn init(p: &Prog, input: &[u8]) -> Env {
+    let mut env = Env::default();
+    for (k, s) in p.strs.iter().enumerate() {
+        env.blocks.insert(k, Obj::Str(s.clone()));
+    }
+    env.next = p.strs.len();
+    env.world.input = input.to_vec();
+    env
 }
 
 fn size_e(e: &Exp) -> u64 {
     match e {
         Exp::Const(_) | Exp::Temp(_) => 1,
-        Exp::Mem(a) => 1 + size_e(a),
         Exp::BinOp(_, a, b) => 1 + size_e(a) + size_e(b),
+        Exp::Load(a) => 1 + size_a(a),
+        Exp::PtrEq(p, q) => 1 + size_p(p) + size_p(q),
+    }
+}
+
+fn size_p(p: &PExp) -> u64 {
+    match p {
+        PExp::Load(a) => 1 + size_a(a),
+        _ => 1,
+    }
+}
+
+fn size_a(a: &Addr) -> u64 {
+    match a {
+        Addr::Field(p, _) => size_p(p),
+        Addr::Elem(p, i) => size_p(p) + size_e(i),
+    }
+}
+
+fn size_arg(a: &Arg) -> u64 {
+    match a {
+        Arg::Int(e) => size_e(e),
+        Arg::Ptr(p) => size_p(p),
     }
 }
 
@@ -231,7 +547,8 @@ fn size(s: &Stm) -> u64 {
     match s {
         Stm::Nop => 0,
         Stm::Move(_, e) => 1 + size_e(e),
-        Stm::Store(a, v) => 1 + size_e(a) + size_e(v),
+        Stm::PMove(_, p) => 1 + size_p(p),
+        Stm::Store(a, v) => 1 + size_a(a) + size_arg(v),
         Stm::Seq(a, b) => size(a) + size(b),
         Stm::If(c, a, b) => 1 + size_e(c) + size(a) + size(b),
         Stm::While(c, b) => 1 + size_e(c) + size(b),
@@ -239,8 +556,8 @@ fn size(s: &Stm) -> u64 {
         Stm::Call(_, _, a) | Stm::RtCall(_, _, a) => {
             let mut n = 1;
             let mut a = a;
-            while let Args::Cons(e, rest) = a {
-                n += size_e(e);
+            while let Args::Cons(x, rest) = a {
+                n += size_arg(x);
                 a = rest;
             }
             n
@@ -270,6 +587,40 @@ fn while_(c: Exp, b: Stm) -> Stm {
 }
 fn if_(c: Exp, a: Stm, b: Stm) -> Stm {
     Stm::If(c, Box::new(a), Box::new(b))
+}
+fn pt(n: u32) -> PExp {
+    PExp::Temp(n)
+}
+fn field(p: PExp, k: u32) -> Addr {
+    Addr::Field(p, k)
+}
+fn elem(p: PExp, i: Exp) -> Addr {
+    Addr::Elem(p, i)
+}
+fn load(a: Addr) -> Exp {
+    Exp::Load(Box::new(a))
+}
+fn pload(a: Addr) -> PExp {
+    PExp::Load(Box::new(a))
+}
+fn ptr_eq(p: PExp, q: PExp) -> Exp {
+    Exp::PtrEq(Box::new(p), Box::new(q))
+}
+fn int(e: Exp) -> Arg {
+    Arg::Int(e)
+}
+fn ptr(p: PExp) -> Arg {
+    Arg::Ptr(p)
+}
+fn ints(es: Vec<Exp>) -> Vec<Arg> {
+    es.into_iter().map(Arg::Int).collect()
+}
+fn rt(d: Option<Dst>, f: Rt, a: Vec<Arg>) -> Stm {
+    Stm::RtCall(d, f, args_of(a))
+}
+/// The statements in order.
+fn block(ss: Vec<Stm>) -> Stm {
+    ss.into_iter().reduce(seq).unwrap_or(Stm::Nop)
 }
 
 fn simplify(e: Exp, mode: Mode) -> String {
@@ -335,6 +686,10 @@ fn identities() {
         assert_eq!(simplify(bin(Mul, t(1), c(0)), mode), "Const(0)");
         assert_eq!(simplify(bin(Sub, t(1), t(1)), mode), "Const(0)");
         assert_eq!(simplify(bin(Le, t(1), t(1)), mode), "Const(1)");
+        // inside an index too
+        let idx = |i: Exp| load(elem(pt(0), i));
+        let e = idx(bin(Add, t(1), c(0)));
+        assert_eq!(simplify(e, mode), show(&idx(t(1))));
     }
 }
 
@@ -347,6 +702,15 @@ fn faults_are_not_dropped() {
         assert_eq!(simplify(e(), mode), show(&e()));
         let e = || bin(Sub, bin(Div, t(1), t(2)), bin(Div, t(1), t(2)));
         assert_eq!(simplify(e(), mode), show(&e()));
+        // a load may meet `nil` or an index outside the array
+        let e = || bin(Mul, load(elem(pt(0), t(1))), c(0));
+        assert_eq!(simplify(e(), mode), show(&e()));
+        let f = || load(field(pt(0), 0));
+        let e = || bin(Sub, f(), f());
+        assert_eq!(simplify(e(), mode), show(&e()));
+        // comparing pointers cannot fault
+        let e = bin(Mul, ptr_eq(pt(0), PExp::Nil), c(0));
+        assert_eq!(simplify(e, mode), "Const(0)");
     }
     // with trapping overflow, `x + 1` may fault too
     let e = || bin(Mul, bin(Add, t(1), c(1)), c(0));
@@ -365,7 +729,9 @@ fn reassociation_only_when_overflow_wraps() {
     let env = Env { temps: HashMap::from([(1, i64::MAX)]), ..Env::default() };
     let e = bin(Add, bin(Add, t(1), c(1)), c(-1));
     assert_eq!(eval(&e, &env, TRAP64).map_err(fault_name), Err("overflow"));
-    assert_eq!(eval(&bin(Add, t(1), c(0)), &env, TRAP64).map_err(fault_name), Ok(i64::MAX as i128));
+    let e = bin(Add, t(1), c(0));
+    let max = i64::MAX as i128;
+    assert_eq!(eval(&e, &env, TRAP64).map_err(fault_name), Ok(max));
 }
 
 #[test]
@@ -448,6 +814,22 @@ fn counting_for(lo: Exp, hi: Exp) -> Stm {
     seq(mv(2, c(0)), mk_for(0, 1, lo, hi, body))
 }
 
+/// An environment whose pointer temporary `k` points to the `k`-th of
+/// `blocks`, which are blocks `0`, `1`, ...
+fn heap(blocks: Vec<Obj>) -> Env {
+    let mut env = Env::default();
+    for (b, o) in blocks.into_iter().enumerate() {
+        env.blocks.insert(b, o);
+        env.ptrs.insert(b as u32, Ptr::Ref(b));
+    }
+    env.next = env.blocks.len();
+    env
+}
+
+fn ints_of(vs: &[i128]) -> Vec<Val> {
+    vs.iter().map(|v| Val::Int(*v)).collect()
+}
+
 #[test]
 fn for_loops_run_from_lo_to_hi() {
     use BinOp::*;
@@ -471,23 +853,24 @@ fn for_loops_run_from_lo_to_hi() {
         let step = seq(mv(2, bin(Add, t(2), c(1))), mv(0, bin(Add, t(0), c(1))));
         let naive = seq(mv(0, c(max - 1)), while_(bin(Le, t(0), c(max)), step));
         let expect = match mode.overflow {
-            Overflow::Trap => Outcome::Fault("overflow", vec![]),
-            Overflow::Wrap => Outcome::Timeout(vec![]),
+            Overflow::Trap => Outcome::Fault("overflow", World::default()),
+            Overflow::Wrap => Outcome::Timeout(World::default()),
         };
         assert_eq!(exec(&naive, Env::default(), 64, mode), expect);
     }
-    // the bounds are evaluated once, left to right: `hi` reads `mem[0]`,
-    // which the body changes
-    let body = Stm::Store(c(0), bin(Add, Exp::Mem(Box::new(c(0))), c(1)));
-    let prog = mk_for(0, 1, c(1), Exp::Mem(Box::new(c(0))), body);
-    let env = Env { mem: HashMap::from([(0, 3)]), ..Env::default() };
-    let out = exec(&prog, env, 64, WRAP64);
+    // the bounds are evaluated once, left to right: `hi` reads field 0 of
+    // a record, which the body changes
+    let f0 = || field(pt(0), 0);
+    let body = Stm::Store(f0(), int(bin(Add, load(f0()), c(1))));
+    let prog = mk_for(0, 1, c(1), load(f0()), body);
+    let out = exec(&prog, heap(vec![Obj::Record(ints_of(&[3]))]), 64, WRAP64);
     let Outcome::Done(end) = out else { panic!("{out:?}") };
-    assert_eq!(end.mem[&0], 6);
+    assert_eq!(end.blocks[&0], Obj::Record(ints_of(&[6])));
     let div0 = || bin(Div, c(1), c(0));
     let ovf = || bin(Mul, c(i64::MIN), c(2));
     let prog = mk_for(0, 1, div0(), ovf(), Stm::Nop);
-    assert_eq!(exec(&prog, Env::default(), 64, TRAP64), Outcome::Fault("div0", vec![]));
+    let out = exec(&prog, Env::default(), 64, TRAP64);
+    assert_eq!(out, Outcome::Fault("div0", World::default()));
     // `Break(0)` in the body ends the `for`
     let body = seq(if_(bin(Eq, t(0), c(4)), Stm::Break(0), Stm::Nop), mv(2, bin(Add, t(2), c(1))));
     let out = exec(&mk_for(0, 1, c(1), c(10), body), Env::default(), 64, WRAP64);
@@ -521,79 +904,268 @@ fn a_break_in_a_while_condition_leaves_the_enclosing_loop() {
     assert_eq!(plain, pre);
 }
 
+// ----- memory and the runtime library -----------------------------------
+
+#[test]
+fn nil_and_bounds_are_faults() {
+    use BinOp::*;
+    // p0 points to a record (5, 6), p1 to an array [1, 2, 3]
+    let rec = Obj::Record(ints_of(&[5, 6]));
+    let env = heap(vec![rec, Obj::Array(ints_of(&[1, 2, 3]))]);
+    let get = |e: Exp| eval(&e, &env, WRAP64).map_err(fault_name);
+    assert_eq!(get(load(field(pt(0), 1))), Ok(6));
+    assert_eq!(get(load(elem(pt(1), c(2)))), Ok(3));
+    assert_eq!(get(load(field(PExp::Nil, 0))), Err("nil"));
+    assert_eq!(get(load(elem(PExp::Nil, c(0)))), Err("nil"));
+    assert_eq!(get(load(elem(pt(1), c(3)))), Err("bounds"));
+    assert_eq!(get(load(elem(pt(1), c(-1)))), Err("bounds"));
+    // an unset pointer temporary is `nil`
+    assert_eq!(get(load(field(pt(7), 0))), Err("nil"));
+    // the pointer and the index are evaluated before the checks
+    assert_eq!(get(load(elem(PExp::Nil, bin(Div, c(1), c(0))))), Err("div0"));
+    // a store finds its place before it evaluates the value
+    let s = Stm::Store(elem(pt(1), c(3)), int(bin(Div, c(1), c(0))));
+    let out = exec(&s, env.clone(), 0, WRAP64);
+    assert_eq!(out, Outcome::Fault("bounds", World::default()));
+    // pointers compare equal when they point to the same block
+    assert_eq!(get(ptr_eq(pt(0), pt(0))), Ok(1));
+    assert_eq!(get(ptr_eq(pt(0), pt(1))), Ok(0));
+    assert_eq!(get(ptr_eq(PExp::Nil, pt(7))), Ok(1));
+    assert_eq!(get(mk_ptr_ne(pt(0), pt(1))), Ok(1));
+}
+
+#[test]
+fn records_and_arrays_are_shared_through_pointers() {
+    // p0 := alloc_record(2); p0.0 := 1; p0.1 := 2; p1 := p0; p1.1 := 9;
+    // p2 := alloc_record(2); t0 := p0 = p1; t1 := p0 = p2; t2 := p0.1
+    let rec = |p: u32| rt(Some(Dst::Ptr(p)), Rt::AllocRecord, ints(vec![c(2)]));
+    let prog = block(vec![
+        rec(0),
+        Stm::Store(field(pt(0), 0), int(c(1))),
+        Stm::Store(field(pt(0), 1), int(c(2))),
+        Stm::PMove(1, pt(0)),
+        Stm::Store(field(pt(1), 1), int(c(9))),
+        rec(2),
+        mv(0, ptr_eq(pt(0), pt(1))),
+        mv(1, ptr_eq(pt(0), pt(2))),
+        mv(2, load(field(pt(0), 1))),
+    ]);
+    let out = exec(&prog, Env::default(), 0, WRAP64);
+    let Outcome::Done(end) = out else { panic!("{out:?}") };
+    assert_eq!((end.temps[&0], end.temps[&1], end.temps[&2]), (1, 0, 9));
+    // blocks are allocated in order, and a new record's fields are 0
+    assert_eq!(end.blocks[&0], Obj::Record(ints_of(&[1, 9])));
+    assert_eq!(end.blocks[&1], Obj::Record(ints_of(&[0, 0])));
+    assert_eq!(end.next, 2);
+    // an array holds n copies of its initial value; n < 0 is a fault
+    let arr = |n: i64| {
+        rt(Some(Dst::Ptr(0)), Rt::InitArray, ints(vec![c(n), c(7)]))
+    };
+    let out = exec(&arr(3), Env::default(), 0, WRAP64);
+    let Outcome::Done(end) = out else { panic!("{out:?}") };
+    assert_eq!(end.blocks[&0], Obj::Array(ints_of(&[7, 7, 7])));
+    let out = exec(&arr(-1), Env::default(), 0, WRAP64);
+    assert_eq!(out, Outcome::Fault("negative size", World::default()));
+    let two_nils = vec![int(c(2)), ptr(PExp::Nil)];
+    let nils = rt(Some(Dst::Ptr(0)), Rt::InitArrayPtr, two_nils);
+    let out = exec(&nils, Env::default(), 0, WRAP64);
+    let Outcome::Done(end) = out else { panic!("{out:?}") };
+    assert_eq!(end.blocks[&0], Obj::Array(vec![Val::Ptr(Ptr::Null); 2]));
+}
+
+/// A program with the literals "ab", "", "b" and "\xff".
+fn literals() -> Prog {
+    let strs = vec![b"ab".to_vec(), vec![], b"b".to_vec(), vec![0xff]];
+    Prog { strs, funs: vec![], main: Stm::Nop }
+}
+
+fn lit(k: u32) -> Arg {
+    ptr(PExp::Str(k))
+}
+
+#[test]
+fn the_string_functions_follow_the_manual() {
+    let start = init(&literals(), b"");
+    let to_int = |f: Rt, a: Vec<Arg>| {
+        match exec(&rt(Some(Dst::Int(0)), f, a), start.clone(), 0, WRAP64) {
+            Outcome::Done(e) => Ok(e.temps[&0] as i128),
+            Outcome::Fault(n, _) => Err(n),
+            o => panic!("{o:?}"),
+        }
+    };
+    assert_eq!(to_int(Rt::Size, vec![lit(0)]), Ok(2));
+    assert_eq!(to_int(Rt::Ord, vec![lit(0)]), Ok(97));
+    assert_eq!(to_int(Rt::Ord, vec![lit(1)]), Ok(-1));
+    assert_eq!(to_int(Rt::Not, ints(vec![c(0)])), Ok(1));
+    assert_eq!(to_int(Rt::Not, ints(vec![c(5)])), Ok(0));
+    // lexicographic by unsigned bytes; a proper prefix comes first
+    let order = [(0, 2, -1), (2, 0, 1), (0, 0, 0), (1, 0, -1), (3, 0, 1)];
+    for (a, b, want) in order {
+        assert_eq!(to_int(Rt::StringCmp, vec![lit(a), lit(b)]), Ok(want));
+    }
+    assert_eq!(to_int(Rt::StringEq, vec![lit(0), lit(0)]), Ok(1));
+    assert_eq!(to_int(Rt::StringEq, vec![lit(0), lit(2)]), Ok(0));
+    let to_str = |f: Rt, a: Vec<Arg>| {
+        match exec(&rt(Some(Dst::Ptr(0)), f, a), start.clone(), 0, WRAP64) {
+            Outcome::Done(e) => Ok(str_of(&e, e.ptrs[&0])),
+            Outcome::Fault(n, _) => Err(n),
+            o => panic!("{o:?}"),
+        }
+    };
+    assert_eq!(to_str(Rt::Chr, ints(vec![c(65)])), Ok(b"A".to_vec()));
+    assert_eq!(to_str(Rt::Chr, ints(vec![c(256)])), Err("chr"));
+    assert_eq!(to_str(Rt::Chr, ints(vec![c(-1)])), Err("chr"));
+    assert_eq!(to_str(Rt::Concat, vec![lit(0), lit(2)]), Ok(b"abb".to_vec()));
+    let sub = |f: i64, n: i64| {
+        to_str(Rt::Substring, vec![lit(0), int(c(f)), int(c(n))])
+    };
+    assert_eq!(sub(1, 1), Ok(b"b".to_vec()));
+    assert_eq!(sub(2, 0), Ok(vec![]));
+    assert_eq!(sub(2, 1), Err("substring"));
+    assert_eq!(sub(-1, 1), Err("substring"));
+    assert_eq!(sub(0, -1), Err("substring"));
+}
+
+#[test]
+fn input_and_output_are_events() {
+    // print("ab"); p0 := getchar(); p1 := getchar(); p2 := getchar();
+    // print(p0)
+    let get = |p: u32| rt(Some(Dst::Ptr(p)), Rt::Getchar, vec![]);
+    let print = |q: PExp| rt(None, Rt::Print, vec![ptr(q)]);
+    let main = block(vec![
+        print(PExp::Str(0)),
+        get(0),
+        get(1),
+        get(2),
+        print(pt(0)),
+    ]);
+    let out = exec(&main, init(&literals(), b"x"), 0, WRAP64);
+    let Outcome::Done(end) = out else { panic!("{out:?}") };
+    let x = b"x".to_vec();
+    let want = vec![
+        Event::Out(b"ab".to_vec()),
+        Event::In(Some(b'x')),
+        Event::In(None),
+        Event::In(None),
+        Event::Out(x.clone()),
+    ];
+    assert_eq!(end.world, saw(want));
+    // every string result is a new block, so the two "" differ as pointers
+    assert_eq!(str_of(&end, end.ptrs[&0]), x);
+    assert_eq!(str_of(&end, end.ptrs[&1]), str_of(&end, end.ptrs[&2]));
+    assert_ne!(end.ptrs[&1], end.ptrs[&2]);
+    // a fault keeps the events before it
+    let bad = seq(print(PExp::Str(0)), rt(None, Rt::Chr, ints(vec![c(300)])));
+    let out = exec(&bad, init(&literals(), b""), 0, WRAP64);
+    let before = saw(vec![Event::Out(b"ab".to_vec())]);
+    assert_eq!(out, Outcome::Fault("chr", before));
+}
+
 // ----- calls ---------------------------------------------------------------
 
-fn call(d: Option<u32>, k: u32, a: Vec<Exp>) -> Stm {
+fn call(d: Option<Dst>, k: u32, a: Vec<Arg>) -> Stm {
     Stm::Call(d, k, args_of(a))
+}
+
+fn into(t: u32) -> Option<Dst> {
+    Some(Dst::Int(t))
 }
 
 #[test]
 fn calls_bind_parameters_and_share_memory() {
     use BinOp::*;
-    // f(x, y) = (mem[0] := x; x * y + t7): the callee's t7 is its own, so 0
+    // f(r, x, y) = (r.0 := x; x * y + t7): the callee's t7 is its own, so 0
     let f = || Fun {
-        params: vec![0, 1],
-        body: Stm::Store(c(0), t(0)),
-        result: bin(Add, bin(Mul, t(0), t(1)), t(7)),
+        params: vec![Dst::Ptr(0), Dst::Int(0), Dst::Int(1)],
+        body: Stm::Store(field(pt(0), 0), int(t(0))),
+        result: int(bin(Add, bin(Mul, t(0), t(1)), t(7))),
     };
     let funs = [f()];
-    let env = Env { temps: HashMap::from([(0, 10), (7, 100)]), ..Env::default() };
-    let out = run(&call(Some(3), 0, vec![c(6), c(7)]), env, 8, WRAP64, &funs);
+    let mut env = heap(vec![Obj::Record(ints_of(&[0]))]);
+    env.temps = HashMap::from([(0, 10), (7, 100)]);
+    let args = vec![ptr(pt(0)), int(c(6)), int(c(7))];
+    let out = run(&call(into(3), 0, args), env.clone(), 8, WRAP64, &funs);
     // the caller's temporaries stay, its destination gets the result, and
     // the callee's store is visible
-    let end = Env {
-        temps: HashMap::from([(0, 10), (7, 100), (3, 42)]),
-        mem: HashMap::from([(0, 6)]),
-        ..Env::default()
-    };
+    let mut end = env.clone();
+    end.temps.insert(3, 42);
+    end.blocks.insert(0, Obj::Record(ints_of(&[6])));
     assert_eq!(out, Outcome::Done(end));
     // the arguments are evaluated left to right, before the call
     let div0 = || bin(Div, c(1), c(0));
     let ovf = || bin(Mul, c(i64::MIN), c(2));
-    let out = run(&call(None, 0, vec![div0(), ovf()]), Env::default(), 8, TRAP64, &funs);
-    assert_eq!(out, Outcome::Fault("div0", vec![]));
+    let args = vec![ptr(pt(0)), int(div0()), int(ovf())];
+    let out = run(&call(None, 0, args), env.clone(), 8, TRAP64, &funs);
+    assert_eq!(out, Outcome::Fault("div0", World::default()));
     // a fault in the result is the call's
-    let g = Fun { params: vec![0], body: Stm::Nop, result: bin(Div, c(1), t(0)) };
-    let out = run(&call(Some(0), 0, vec![c(0)]), Env::default(), 8, WRAP64, &[g]);
-    assert_eq!(out, Outcome::Fault("div0", vec![]));
+    let g = Fun {
+        params: vec![Dst::Int(0)],
+        body: Stm::Nop,
+        result: int(bin(Div, c(1), t(0))),
+    };
+    let s = call(into(0), 0, ints(vec![c(0)]));
+    let out = run(&s, Env::default(), 8, WRAP64, &[g]);
+    assert_eq!(out, Outcome::Fault("div0", World::default()));
     // a call uses one unit of fuel, and a missing function never returns
-    assert_eq!(run(&call(None, 0, vec![c(1), c(2)]), Env::default(), 0, WRAP64, &funs), Outcome::Timeout(vec![]));
-    assert_eq!(run(&call(None, 1, vec![]), Env::default(), 8, WRAP64, &funs), Outcome::Timeout(vec![]));
+    let args = || vec![ptr(PExp::Nil), int(c(1)), int(c(2))];
+    let out = run(&call(None, 0, args()), Env::default(), 0, WRAP64, &funs);
+    assert_eq!(out, Outcome::Timeout(World::default()));
+    let out = run(&call(None, 1, vec![]), Env::default(), 8, WRAP64, &funs);
+    assert_eq!(out, Outcome::Timeout(World::default()));
 }
 
 /// fact(n) = (if n <= 1 then r := 1 else (r := fact(n - 1); r := n * r); r)
 fn fact() -> Fun {
     use BinOp::*;
-    let rec = seq(call(Some(1), 0, vec![bin(Sub, t(0), c(1))]), mv(1, bin(Mul, t(0), t(1))));
-    Fun { params: vec![0], body: if_(bin(Le, t(0), c(1)), mv(1, c(1)), rec), result: t(1) }
+    let down = call(into(1), 0, ints(vec![bin(Sub, t(0), c(1))]));
+    let rec = seq(down, mv(1, bin(Mul, t(0), t(1))));
+    Fun {
+        params: vec![Dst::Int(0)],
+        body: if_(bin(Le, t(0), c(1)), mv(1, c(1)), rec),
+        result: int(t(1)),
+    }
 }
 
 #[test]
 fn recursion_uses_fuel() {
     let funs = [fact()];
-    let prog = call(Some(2), 0, vec![c(5)]);
+    let prog = call(into(2), 0, ints(vec![c(5)]));
     // five nested calls need fuel 5
-    assert_eq!(run(&prog, Env::default(), 4, WRAP64, &funs), Outcome::Timeout(vec![]));
+    let out = run(&prog, Env::default(), 4, WRAP64, &funs);
+    assert_eq!(out, Outcome::Timeout(World::default()));
     let end = Env { temps: HashMap::from([(2, 120)]), ..Env::default() };
     assert_eq!(run(&prog, Env::default(), 5, WRAP64, &funs), Outcome::Done(end));
     // endless recursion times out for every fuel
-    let forever = [Fun { params: vec![], body: call(None, 0, vec![]), result: c(0) }];
+    let again = || call(None, 0, vec![]);
+    let forever = [Fun { params: vec![], body: again(), result: int(c(0)) }];
     for fuel in [0, 10, 100] {
-        assert_eq!(run(&call(None, 0, vec![]), Env::default(), fuel, WRAP64, &forever), Outcome::Timeout(vec![]));
+        let out = run(&again(), Env::default(), fuel, WRAP64, &forever);
+        assert_eq!(out, Outcome::Timeout(World::default()));
     }
 }
 
 #[test]
 fn optimize_prog_optimises_every_function() {
     use BinOp::*;
-    // f(x) = (t1 := x + 0; t1 * 1), called from main
-    let f = Fun { params: vec![0], body: mv(1, bin(Add, t(0), c(0))), result: bin(Mul, t(1), c(1)) };
-    let prog = Prog { funs: vec![f, fact()], main: call(Some(2), 0, vec![c(7)]) };
+    // f(x) = (t1 := x + 0; t1 * 1), called from main, which then prints
+    // literal 0
+    let f = Fun {
+        params: vec![Dst::Int(0)],
+        body: mv(1, bin(Add, t(0), c(0))),
+        result: int(bin(Mul, t(1), c(1))),
+    };
+    let print = rt(None, Rt::Print, vec![lit(0)]);
+    let main = seq(call(into(2), 0, ints(vec![c(7)])), print);
+    let prog = Prog { strs: vec![b"hi".to_vec()], funs: vec![f, fact()], main };
     let opt = optimize_prog(&vec![Pass::Simplify], prog, WRAP64);
     assert_eq!(format!("{:?}", opt.funs[0].body), format!("{:?}", mv(1, t(0))));
-    assert_eq!(format!("{:?}", opt.funs[0].result), "Temp(1)");
-    let end = Env { temps: HashMap::from([(2, 7)]), ..Env::default() };
-    assert_eq!(run(&opt.main, Env::default(), 4, WRAP64, &opt.funs), Outcome::Done(end));
+    assert_eq!(format!("{:?}", opt.funs[0].result), "Int(Temp(1))");
+    // the literals stay, so the program starts the same way
+    let mut end = init(&opt, b"");
+    end.temps.insert(2, 7);
+    end.world.events.push(Event::Out(b"hi".to_vec()));
+    let out = run(&opt.main, init(&opt, b""), 4, WRAP64, &opt.funs);
+    assert_eq!(out, Outcome::Done(end));
 }
 
 // ----- the outside world ---------------------------------------------------
@@ -609,45 +1181,71 @@ fn events_and_exit_are_observable() {
     // but only the first produces events: they are not equivalent
     let loud = while_(c(1), flush());
     let quiet = while_(c(1), Stm::Nop);
-    assert_eq!(exec(&loud, Env::default(), 3, WRAP64), Outcome::Timeout(vec![Event::Flush; 3]));
-    assert_eq!(exec(&quiet, Env::default(), 3, WRAP64), Outcome::Timeout(vec![]));
+    let flushes = |n: usize| saw(vec![Event::Flush; n]);
+    let go = |s: &Stm| exec(s, Env::default(), 3, WRAP64);
+    assert_eq!(go(&loud), Outcome::Timeout(flushes(3)));
+    assert_eq!(go(&quiet), Outcome::Timeout(flushes(0)));
     // the events before a fault are kept
     let prog = seq(flush(), mv(0, bin(Div, c(1), c(0))));
-    assert_eq!(exec(&prog, Env::default(), 0, WRAP64), Outcome::Fault("div0", vec![Event::Flush]));
+    assert_eq!(go(&prog), Outcome::Fault("div0", flushes(1)));
     // `exit` in a function ends the whole program
-    let exit3 = Stm::RtCall(None, Rt::Exit, args_of(vec![c(3)]));
-    let f = Fun { params: vec![], body: seq(flush(), exit3), result: c(0) };
+    let exit3 = rt(None, Rt::Exit, ints(vec![c(3)]));
+    let body = seq(flush(), exit3);
+    let f = Fun { params: vec![], body, result: int(c(0)) };
     let main = seq(call(None, 0, vec![]), mv(0, c(99)));
-    assert_eq!(run(&main, Env::default(), 4, WRAP64, &[f]), Outcome::Exit(3, vec![Event::Flush]));
+    let out = run(&main, Env::default(), 4, WRAP64, &[f]);
+    assert_eq!(out, Outcome::Exit(3, flushes(1)));
     // unrolling keeps every flush, in order
-    let lp = || seq(mv(0, c(0)), while_(bin(Lt, t(0), c(3)), seq(flush(), mv(0, bin(Add, t(0), c(1))))));
+    let step = seq(flush(), mv(0, bin(Add, t(0), c(1))));
+    let lp = || seq(mv(0, c(0)), while_(bin(Lt, t(0), c(3)), copy_stm(&step)));
     let out = optimize(&vec![Pass::Unroll { max_body: 100 }], lp(), WRAP64);
-    assert_eq!(events(&exec(&out, Env::default(), 8, WRAP64)), &[Event::Flush, Event::Flush, Event::Flush]);
+    let got = exec(&out, Env::default(), 8, WRAP64);
+    assert_eq!(events(&got), &flushes(3).events[..]);
     assert_eq!(exec(&out, Env::default(), 8, WRAP64), exec(&lp(), Env::default(), 8, WRAP64));
 }
 
 #[test]
 fn check_prog_follows_the_type_checker() {
-    let ok = |funs: Vec<Fun>, main: Stm| check_prog(&Prog { funs, main });
-    let f = || Fun { params: vec![0, 1], body: Stm::Nop, result: t(0) };
-    assert!(ok(vec![f()], call(Some(0), 0, vec![c(1), c(2)])));
+    let ok = |funs: Vec<Fun>, main: Stm| {
+        check_prog(&Prog { strs: vec![], funs, main })
+    };
+    let fun = |params: Vec<Dst>, result: Arg| {
+        Fun { params, body: Stm::Nop, result }
+    };
+    let f = || fun(vec![Dst::Int(0), Dst::Int(1)], int(t(0)));
+    assert!(ok(vec![f()], call(into(0), 0, ints(vec![c(1), c(2)]))));
     // a missing function, or the wrong number of arguments
     assert!(!ok(vec![f()], call(None, 1, vec![])));
-    assert!(!ok(vec![f()], call(None, 0, vec![c(1)])));
+    assert!(!ok(vec![f()], call(None, 0, ints(vec![c(1)]))));
+    // arguments and results of the right sorts
+    let g = || fun(vec![Dst::Ptr(0)], ptr(pt(0)));
+    assert!(ok(vec![g()], call(Some(Dst::Ptr(1)), 0, vec![ptr(PExp::Nil)])));
+    assert!(ok(vec![g()], call(None, 0, vec![ptr(PExp::Nil)])));
+    assert!(!ok(vec![g()], call(None, 0, ints(vec![c(0)]))));
+    assert!(!ok(vec![g()], call(into(1), 0, vec![ptr(PExp::Nil)])));
     // a `break` must be inside a loop of its own function ...
     assert!(ok(vec![], while_(c(1), Stm::Break(0))));
     assert!(!ok(vec![], Stm::Break(0)));
     assert!(!ok(vec![], while_(c(1), Stm::Break(1))));
-    let g = || Fun { params: vec![], body: Stm::Break(0), result: c(0) };
-    assert!(!ok(vec![g()], Stm::Nop));
+    let h = || Fun { params: vec![], body: Stm::Break(0), result: int(c(0)) };
+    assert!(!ok(vec![h()], Stm::Nop));
     // ... and a loop around the call does not count
-    assert!(!ok(vec![g()], while_(c(1), call(None, 0, vec![]))));
+    assert!(!ok(vec![h()], while_(c(1), call(None, 0, vec![]))));
     // `Break(1)` in a `while` condition belongs to the enclosing loop
     assert!(ok(vec![], while_(c(1), mk_while_pre(Stm::Break(1), c(1), Stm::Nop))));
-    // the runtime functions take their own numbers of arguments
-    assert!(ok(vec![], Stm::RtCall(None, Rt::Exit, args_of(vec![c(0)]))));
-    assert!(!ok(vec![], Stm::RtCall(None, Rt::Exit, Args::Nil)));
-    assert!(!ok(vec![], Stm::RtCall(Some(0), Rt::Flush, Args::Nil)));
+    // the runtime functions take their own numbers and sorts of arguments,
+    // and a result goes to a temporary of its sort
+    assert!(ok(vec![], rt(None, Rt::Exit, ints(vec![c(0)]))));
+    assert!(!ok(vec![], rt(None, Rt::Exit, vec![])));
+    assert!(!ok(vec![], rt(into(0), Rt::Flush, vec![])));
+    assert!(ok(vec![], rt(into(0), Rt::Size, vec![lit(0)])));
+    assert!(!ok(vec![], rt(into(0), Rt::Size, ints(vec![c(0)]))));
+    assert!(!ok(vec![], rt(Some(Dst::Ptr(0)), Rt::Size, vec![lit(0)])));
+    assert!(ok(vec![], rt(None, Rt::Getchar, vec![])));
+    let arr = |v: Arg| vec![int(c(2)), v];
+    assert!(ok(vec![], rt(Some(Dst::Ptr(0)), Rt::InitArray, arr(int(c(0))))));
+    assert!(!ok(vec![], rt(Some(Dst::Ptr(0)), Rt::InitArray, arr(lit(0)))));
+    assert!(ok(vec![], rt(Some(Dst::Ptr(0)), Rt::InitArrayPtr, arr(lit(0)))));
 }
 
 #[test]
@@ -691,11 +1289,14 @@ const OPS: [BinOp; 8] = [
     BinOp::Ne,
 ];
 
+const CONSTS: [i64; 10] =
+    [0, 1, 2, -1, 3, 7, i64::MAX, i64::MIN, i32::MAX as i64, 1 << 32];
+
 fn gen_exp(r: &mut Rng, depth: u32) -> Exp {
-    match if depth == 0 { r.below(2) } else { r.below(7) } {
-        0 => c([0, 1, 2, -1, 3, 7, i64::MAX, i64::MIN, i32::MAX as i64, 1 << 32][r.below(10) as usize]),
+    match if depth == 0 { r.below(2) } else { r.below(9) } {
+        0 => c(CONSTS[r.below(10) as usize]),
         1 => t(r.below(3) as u32),
-        2 => Exp::Mem(Box::new(gen_exp(r, depth - 1))),
+        2 => load(field(gen_pexp(r, depth - 1), r.below(3) as u32)),
         // bias towards shapes the rules look for
         3 => bin(BinOp::Add, gen_exp(r, depth - 1), c(r.below(4) as i64 - 1)),
         4 => {
@@ -709,38 +1310,127 @@ fn gen_exp(r: &mut Rng, depth: u32) -> Exp {
                 _ => bin(BinOp::Add, bin(BinOp::Add, x, c(k)), c(r.below(5) as i64 - 2)),
             }
         }
+        5 => load(elem(gen_pexp(r, depth - 1), gen_index(r, depth - 1))),
+        6 => ptr_eq(gen_pexp(r, depth - 1), gen_pexp(r, depth - 1)),
         _ => bin(OPS[r.below(8) as usize], gen_exp(r, depth - 1), gen_exp(r, depth - 1)),
     }
 }
 
+/// An index: mostly small, so in the bounds of `gen_env`'s arrays or just
+/// outside them.
+fn gen_index(r: &mut Rng, depth: u32) -> Exp {
+    match r.below(3) {
+        0 => gen_exp(r, depth),
+        _ => c(r.below(4) as i64 - 1),
+    }
+}
+
+fn gen_pexp(r: &mut Rng, depth: u32) -> PExp {
+    match if depth == 0 { r.below(3) } else { r.below(5) } {
+        0 => PExp::Nil,
+        1 => pt(r.below(3) as u32),
+        2 => PExp::Str(r.below(2) as u32),
+        3 => pload(field(gen_pexp(r, depth - 1), r.below(3) as u32)),
+        _ => pload(elem(gen_pexp(r, depth - 1), gen_index(r, depth - 1))),
+    }
+}
+
+fn gen_val(r: &mut Rng) -> Arg {
+    match r.below(3) {
+        0 => ptr(gen_pexp(r, 1)),
+        _ => int(gen_exp(r, 2)),
+    }
+}
+
+/// A runtime call with arguments of the right sorts.  Sizes are small, and
+/// `concat` appends a literal, so that strings grow slowly.
+fn gen_rt(r: &mut Rng) -> Stm {
+    let s = |r: &mut Rng| ptr(gen_pexp(r, 1));
+    let small = |r: &mut Rng| int(c(r.below(4) as i64 - 1));
+    let i = |r: &mut Rng| int(gen_exp(r, 1));
+    let pd = Some(Dst::Ptr(r.below(3) as u32));
+    let id = into(r.below(3) as u32);
+    match r.below(13) {
+        0 => rt(None, Rt::Print, vec![s(r)]),
+        1 => rt(pd, Rt::Getchar, vec![]),
+        2 => rt(id, Rt::Ord, vec![s(r)]),
+        3 => rt(pd, Rt::Chr, vec![i(r)]),
+        4 => rt(id, Rt::Size, vec![s(r)]),
+        5 => rt(pd, Rt::Substring, vec![s(r), small(r), small(r)]),
+        6 => rt(pd, Rt::Concat, vec![s(r), lit(r.below(2) as u32)]),
+        7 => rt(id, Rt::StringCmp, vec![s(r), s(r)]),
+        8 => rt(id, Rt::StringEq, vec![s(r), s(r)]),
+        9 => rt(id, Rt::Not, vec![i(r)]),
+        10 => rt(pd, Rt::AllocRecord, ints(vec![c(r.below(3) as i64)])),
+        11 => rt(pd, Rt::InitArray, vec![small(r), i(r)]),
+        _ => rt(pd, Rt::InitArrayPtr, vec![small(r), s(r)]),
+    }
+}
+
+/// The signatures of the functions a statement may call: parameters, and
+/// whether the result is a pointer.
+type Sigs = [(Vec<Dst>, bool)];
+
 fn gen_stm(r: &mut Rng, depth: u32) -> Stm {
-    gen_stm_in(r, depth, 0..0)
+    gen_stm_in(r, depth, &[], 0..0)
 }
 
 /// A statement that may call the functions in `callees`.
-fn gen_stm_in(r: &mut Rng, depth: u32, callees: std::ops::Range<u32>) -> Stm {
+fn gen_stm_in(
+    r: &mut Rng,
+    depth: u32,
+    sigs: &Sigs,
+    callees: std::ops::Range<u32>,
+) -> Stm {
     if !callees.is_empty() && r.below(5) == 0 {
         let k = callees.start + r.below((callees.end - callees.start) as u64) as u32;
-        let d = [None, Some(0), Some(1), Some(2)][r.below(4) as usize];
-        let args = (0..r.below(3)).map(|_| gen_exp(r, 1)).collect();
+        let (params, ptr_result) = &sigs[k as usize];
+        let d = match r.below(3) {
+            0 => None,
+            _ if *ptr_result => Some(Dst::Ptr(r.below(3) as u32)),
+            _ => into(r.below(3) as u32),
+        };
+        let args = params
+            .iter()
+            .map(|p| match p {
+                Dst::Int(_) => int(gen_exp(r, 1)),
+                Dst::Ptr(_) => ptr(gen_pexp(r, 1)),
+            })
+            .collect();
         return call(d, k, args);
     }
-    let gen_stm = |r: &mut Rng, depth: u32| gen_stm_in(r, depth, callees.clone());
-    match if depth == 0 { r.below(2) } else { r.below(9) } {
+    let gen_stm = |r: &mut Rng, depth: u32| {
+        gen_stm_in(r, depth, sigs, callees.clone())
+    };
+    match if depth == 0 { r.below(4) } else { r.below(12) } {
         0 => mv(r.below(3) as u32, gen_exp(r, 2)),
-        1 => Stm::Store(gen_exp(r, 1), gen_exp(r, 2)),
-        2 => seq(gen_stm(r, depth - 1), gen_stm(r, depth - 1)),
-        3 => if_(gen_exp(r, 2), gen_stm(r, depth - 1), gen_stm(r, depth - 1)),
+        1 => match r.below(2) {
+            0 => {
+                let k = r.below(3) as u32;
+                Stm::Store(field(gen_pexp(r, 1), k), gen_val(r))
+            }
+            _ => Stm::Store(elem(gen_pexp(r, 1), gen_index(r, 1)), gen_val(r)),
+        },
+        2 => Stm::PMove(r.below(3) as u32, gen_pexp(r, 2)),
+        3 => gen_rt(r),
+        4 => seq(gen_stm(r, depth - 1), gen_stm(r, depth - 1)),
+        5 => if_(gen_exp(r, 2), gen_stm(r, depth - 1), gen_stm(r, depth - 1)),
         // `flush()`, a conditional `exit`, or nothing
-        4 => match r.below(4) {
-            0 => Stm::RtCall(None, Rt::Flush, Args::Nil),
-            1 => if_(gen_exp(r, 1), Stm::RtCall(None, Rt::Exit, args_of(vec![gen_exp(r, 1)])), Stm::Nop),
+        6 => match r.below(4) {
+            0 => flush(),
+            1 => {
+                let exit = rt(None, Rt::Exit, vec![int(gen_exp(r, 1))]);
+                if_(gen_exp(r, 1), exit, Stm::Nop)
+            }
             _ => Stm::Nop,
         },
         // a conditional `break`; outside a loop it ends the program
-        5 => if_(gen_exp(r, 1), Stm::Break([0, 0, 1][r.below(3) as usize]), Stm::Nop),
+        7 => {
+            let n = [0, 0, 1][r.below(3) as usize];
+            if_(gen_exp(r, 1), Stm::Break(n), Stm::Nop)
+        }
         // a `for` on temporaries of its own; the bounds are small, or may fault
-        6 => {
+        8 => {
             let i = 5 + 2 * depth;
             let bound = |r: &mut Rng| match r.below(4) {
                 0 => gen_exp(r, 1),
@@ -750,7 +1440,7 @@ fn gen_stm_in(r: &mut Rng, depth: u32, callees: std::ops::Range<u32>) -> Stm {
             mk_for(i, i + 1, lo, hi, gen_stm(r, depth - 1))
         }
         // a `while` whose condition needs statements: they count down `k`
-        7 => {
+        9 => {
             let k = 3 + r.below(2) as u32;
             let pre = seq(mv(k, bin(BinOp::Sub, t(k), c(1))), gen_stm(r, depth - 1));
             let body = gen_stm(r, depth - 1);
@@ -770,32 +1460,74 @@ fn gen_stm_in(r: &mut Rng, depth: u32, callees: std::ops::Range<u32>) -> Stm {
     }
 }
 
+/// Random integer temporaries 0..3; the literals "ab" and "" in blocks 0
+/// and 1, then a record, an array of integers and an array of pointers;
+/// pointer temporaries 0..3 pointing to some of them or `nil`; and a short
+/// input.
 fn gen_env(r: &mut Rng) -> Env {
     let mut env = Env::default();
     for i in 0..3 {
         env.temps.insert(i, [0, 1, -1, 5, i64::MAX, i64::MIN, i32::MAX as i64][r.below(7) as usize]);
     }
+    let blocks = [
+        Obj::Str(b"ab".to_vec()),
+        Obj::Str(vec![]),
+        Obj::Record(vec![Val::Int(5), Val::Ptr(Ptr::Ref(3))]),
+        Obj::Array(ints_of(&[1, -1, 7])),
+        Obj::Array(vec![Val::Ptr(Ptr::Ref(2)), Val::Ptr(Ptr::Null)]),
+    ];
+    for (b, o) in blocks.into_iter().enumerate() {
+        env.blocks.insert(b, o);
+    }
+    env.next = 5;
+    let ptrs = [Ptr::Null, Ptr::Ref(0), Ptr::Ref(2), Ptr::Ref(3), Ptr::Ref(4)];
+    for i in 0..3 {
+        env.ptrs.insert(i, ptrs[r.below(5) as usize]);
+    }
+    env.world.input = [&b""[..], b"x", b"yz"][r.below(3) as usize].to_vec();
     env
 }
 
 const NFUNS: u32 = 3;
 
+const PARAMS: [&[Dst]; 4] = [
+    &[],
+    &[Dst::Int(0)],
+    &[Dst::Int(0), Dst::Int(1)],
+    &[Dst::Ptr(0), Dst::Int(0)],
+];
+
 /// Three functions and a main statement.  A function calls only those
 /// after it, so that most runs end.
 fn gen_prog(r: &mut Rng) -> Prog {
+    let sigs: Vec<(Vec<Dst>, bool)> = (0..NFUNS)
+        .map(|_| (PARAMS[r.below(4) as usize].to_vec(), r.below(4) == 0))
+        .collect();
     let funs = (0..NFUNS)
         .map(|j| Fun {
-            params: [vec![], vec![0], vec![0, 1]][r.below(3) as usize].clone(),
-            body: gen_stm_in(r, 2, j + 1..NFUNS),
-            result: gen_exp(r, 2),
+            params: sigs[j as usize].0.clone(),
+            body: gen_stm_in(r, 2, &sigs, j + 1..NFUNS),
+            result: match sigs[j as usize].1 {
+                true => ptr(gen_pexp(r, 1)),
+                false => int(gen_exp(r, 2)),
+            },
         })
         .collect();
-    Prog { funs, main: gen_stm_in(r, 3, 0..NFUNS) }
+    let main = gen_stm_in(r, 3, &sigs, 0..NFUNS);
+    Prog { strs: vec![b"ab".to_vec(), vec![]], funs, main }
 }
 
 fn copy_prog(p: &Prog) -> Prog {
-    let copy = |f: &Fun| Fun { params: f.params.clone(), body: copy_stm(&f.body), result: copy_exp(&f.result) };
-    Prog { funs: p.funs.iter().map(copy).collect(), main: copy_stm(&p.main) }
+    let copy = |f: &Fun| Fun {
+        params: f.params.clone(),
+        body: copy_stm(&f.body),
+        result: copy_arg(&f.result),
+    };
+    Prog {
+        strs: p.strs.clone(),
+        funs: p.funs.iter().map(copy).collect(),
+        main: copy_stm(&p.main),
+    }
 }
 
 #[test]
@@ -858,7 +1590,7 @@ fn random_programs_are_equivalent() {
     let fuel = 64;
     let mut r = Rng(0x5eed_1234_abcd_0001);
     let (mut finished, mut faulted, mut broke, mut changed) = (0, 0, 0, 0);
-    let (mut exited, mut flushed) = (0, 0);
+    let (mut exited, mut with_events, mut memory_faults) = (0, 0, 0);
     for _ in 0..4000 {
         let mode = MODES[r.below(4) as usize];
         let prog = gen_stm(&mut r, 3);
@@ -882,8 +1614,10 @@ fn random_programs_are_equivalent() {
                 faulted += matches!(a, Outcome::Fault(..)) as u32;
                 broke += matches!(a, Outcome::Break(..)) as u32;
                 exited += matches!(a, Outcome::Exit(..)) as u32;
+                let memory = matches!(a, Outcome::Fault("nil" | "bounds", _));
+                memory_faults += memory as u32;
             }
-            flushed += !events(&a).is_empty() as u32;
+            with_events += !events(&a).is_empty() as u32;
             assert!(approx(&a, &b), "{mode:?} {shown}\n=> {opt:?}\n{env:?}\n{a:?}\n{b:?}");
             // ... and the original gets as far as the optimised one with
             // twice the fuel (one unrolling pass)
@@ -894,8 +1628,9 @@ fn random_programs_are_equivalent() {
     // make sure the test is not vacuous
     assert!(finished > 4000, "only {finished} finished runs");
     assert!(faulted > 500, "only {faulted} faulting runs");
+    assert!(memory_faults > 200, "only {memory_faults} nil or bounds faults");
     assert!(broke > 500, "only {broke} runs ending in a break");
     assert!(exited > 100, "only {exited} runs ending in exit");
-    assert!(flushed > 500, "only {flushed} runs with events");
+    assert!(with_events > 500, "only {with_events} runs with events");
     assert!(changed > 1000, "only {changed} programs changed");
 }

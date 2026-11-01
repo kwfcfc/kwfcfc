@@ -1,11 +1,17 @@
-//! Whole programs: a table of functions and a main statement.
+//! Whole programs: a table of string literals, a table of functions and a
+//! main statement.
+//!
+//! A program starts in `init_env`: no temporary set, string literal `k` in
+//! block `k`, no other block, no events, and the input given.
 //!
 //! The passes are proved for statements under every table of functions
 //! (`equiv` quantifies over it).  Optimising a program, though, changes the
 //! table too: `optimize_prog` optimises every function's body and result as
 //! well as the main statement.  `theorem_prog_equiv` covers that: replacing
 //! every function by an equivalent one and the main statement by an
-//! equivalent one gives an equivalent program.
+//! equivalent one gives an equivalent program.  `prog_equiv` quantifies
+//! over every start state, `init_env` among them, and `optimize_prog`
+//! keeps the string literals.
 //!
 //! The proof (`lemma_replace`) runs a statement under the new table instead
 //! of the old one, by induction on fuel.  At a call it switches to the new
@@ -23,6 +29,43 @@ use vstd::prelude::*;
 
 verus! {
 
+// ===== where a program starts ================================================
+
+/// The memory a program starts with: string literal `k` in block `k`.
+pub open spec fn init_mem(strs: Seq<Vec<u8>>) -> Mem {
+    Mem {
+        blocks: Map::new(
+            Set::range(0, strs.len()),
+            |b: Block| Obj::Str(strs[b as int]@),
+        ),
+        next: strs.len(),
+    }
+}
+
+/// The state a program starts in, reading `input`.
+pub open spec fn init_env(p: Prog, input: Seq<u8>) -> Env {
+    Env {
+        temps: Map::empty(),
+        ptrs: Map::empty(),
+        mem: init_mem(p.strs@),
+        world: World { events: Seq::empty(), input },
+    }
+}
+
+/// String literal `k` evaluates to a pointer to its characters.
+pub proof fn lemma_init_str(p: Prog, input: Seq<u8>, k: u32, mode: Mode)
+    requires
+        (k as int) < p.strs@.len(),
+    ensures
+        peval(PExp::Str(k), init_env(p, input), mode) == PEv::Val(
+            Ptr::Ref(k as nat),
+        ),
+        str_of(init_env(p, input).mem, Ptr::Ref(k as nat))
+            == p.strs@[k as int]@,
+{
+    vstd::set_lib::range_set_properties(0, p.strs@.len());
+}
+
 // ===== equivalence of programs ===========================================================
 
 /// `b` can stand in for `a`: the same parameters, an equivalent body, and an
@@ -30,7 +73,7 @@ verus! {
 pub open spec fn fun_equiv(a: Fun, b: Fun, mode: Mode) -> bool {
     &&& a.params@ == b.params@
     &&& equiv(a.body, b.body, mode)
-    &&& exp_equiv(a.result, b.result, mode)
+    &&& arg_equiv(a.result, b.result, mode)
 }
 
 /// `fq` replaces each function of `fp` by one that can stand in for it.
@@ -197,12 +240,13 @@ proof fn lemma_funs_equiv_sym(fp: Seq<Fun>, fq: Seq<Fun>, mode: Mode)
 {
     assert forall|k: int| 0 <= k < fq.len() implies #[trigger] fun_equiv(fq[k], fp[k], mode) by {
         assert(fun_equiv(fp[k], fq[k], mode));
-        assert forall|env: Env| #[trigger] eval(fp[k].result, env, mode) == eval(
-            fq[k].result,
+        let (rp, rq) = (fp[k].result, fq[k].result);
+        assert forall|env: Env| #[trigger] eval_arg(rp, env, mode) == eval_arg(
+            rq,
             env,
             mode,
         ) by {
-            assert(eval(fq[k].result, env, mode) == eval(fp[k].result, env, mode));
+            assert(eval_arg(rq, env, mode) == eval_arg(rp, env, mode));
         }
     }
 }
@@ -311,15 +355,18 @@ proof fn lemma_replace(s: Stm, env: Env, f: nat, mode: Mode, fp: Seq<Fun>, fq: S
                         Outcome::Timeout(_) => {
                             // returning keeps the callee's events
                             if let Some(env2) = end_env(exec(fun_q.body, env0, g2, mode, fq)) {
-                                if let (Ev::Val(v), Some(t)) = (eval(fun_q.result, env2, mode), d) {
-                                    lemma_set_world(Env { temps: env.temps, mem: env2.mem, world: env2.world }, t, 0, v);
+                                let r = eval_arg(fun_q.result, env2, mode);
+                                if let VEv::Val(v) = r {
+                                    let back = after(env, env2.mem, env2.world);
+                                    lemma_give(back, d, Some(v));
                                 }
                             }
                         },
                         o => {
                             // { the same results }
                             if let Some(env1) = end_env(o) {
-                                assert(eval(fun_q.result, env1, mode) == eval(fun_p.result, env1, mode));
+                                assert(eval_arg(fun_q.result, env1, mode)
+                                    == eval_arg(fun_p.result, env1, mode));
                             }
                         },
                     }
@@ -381,11 +428,15 @@ pub proof fn theorem_prog_equiv(p: Prog, q: Prog, mode: Mode)
 // ===== optimising a program ==============================================================
 
 /// A program whose main statement and functions keep what the old ones
-/// guarantee, with the same parameters, is well-formed if the old one is.
+/// guarantee, with the same parameters and sorts of results, is
+/// well-formed if the old one is.
 proof fn lemma_optimized_wf(p: Prog, q: Prog)
     requires
         p.funs@.len() == q.funs@.len(),
         forall|k: int| 0 <= k < p.funs@.len() ==> #[trigger] p.funs@[k].params@ == q.funs@[k].params@,
+        forall|k: int|
+            0 <= k < p.funs@.len() ==> #[trigger] arg_sort(p.funs@[k].result)
+                == arg_sort(q.funs@[k].result),
         keeps_wf(p.main, q.main),
         forall|k: int| 0 <= k < p.funs@.len() ==> #[trigger] keeps_wf(p.funs@[k].body, q.funs@[k].body),
     ensures
@@ -393,7 +444,8 @@ proof fn lemma_optimized_wf(p: Prog, q: Prog)
 {
     let (fp, fq) = (p.funs@, q.funs@);
     if wf_prog(p) {
-        // calls are checked against the parameters, which have not changed
+        // calls are checked against the parameters and the sorts of the
+        // results, which have not changed
         lemma_calls_ok_tables(q.main, fp, fq);
         assert(calls_ok(q.main, fp));
         assert forall|k: int| 0 <= k < fq.len() implies #[trigger] body_ok(fq[k].body, fq) by {
@@ -405,11 +457,11 @@ proof fn lemma_optimized_wf(p: Prog, q: Prog)
     }
 }
 
-fn copy_temps(v: &Vec<Temp>) -> (r: Vec<Temp>)
+fn copy_params(v: &Vec<Dst>) -> (r: Vec<Dst>)
     ensures
         r@ == v@,
 {
-    let mut r: Vec<Temp> = Vec::new();
+    let mut r: Vec<Dst> = Vec::new();
     let mut i: usize = 0;
     while i < v.len()
         invariant
@@ -430,11 +482,14 @@ fn copy_temps(v: &Vec<Temp>) -> (r: Vec<Temp>)
 }
 
 /// Run `passes` on the main statement and on every function body, and
-/// simplify every function's result.
+/// simplify every function's result.  The string literals stay as they
+/// are, so the optimised program starts in the same state.
 pub fn optimize_prog(passes: &Vec<Pass>, p: Prog, mode: Mode) -> (q: Prog)
     ensures
         prog_equiv(p, q, mode),
         wf_prog(p) ==> wf_prog(q),
+        q.strs == p.strs,
+        forall|input: Seq<u8>| init_env(q, input) == init_env(p, input),
         q.funs@.len() == p.funs@.len(),
         size(q.main) <= growth_bound(passes@) * size(p.main),
         forall|k: int|
@@ -442,7 +497,7 @@ pub fn optimize_prog(passes: &Vec<Pass>, p: Prog, mode: Mode) -> (q: Prog)
                 * size(p.funs@[k].body),
 {
     let ghost p0 = p;
-    let Prog { funs: old, main: old_main } = p;
+    let Prog { strs: lits, funs: old, main: old_main } = p;
     let ghost bound = growth_bound(passes@);
     let mut funs: Vec<Fun> = Vec::new();
     let mut i: usize = 0;
@@ -454,13 +509,17 @@ pub fn optimize_prog(passes: &Vec<Pass>, p: Prog, mode: Mode) -> (q: Prog)
             bound == growth_bound(passes@),
             forall|k: int| 0 <= k < i ==> #[trigger] fun_equiv(old@[k], funs@[k], mode),
             forall|k: int| 0 <= k < i ==> #[trigger] keeps_wf(old@[k].body, funs@[k].body),
+            forall|k: int|
+                0 <= k < i ==> #[trigger] arg_sort(old@[k].result) == arg_sort(
+                    funs@[k].result,
+                ),
             forall|k: int| 0 <= k < i ==> size(#[trigger] funs@[k].body) <= bound * size(old@[k].body),
         decreases old@.len() - i,
     {
         let fun = &old[i];
         let body = optimize(passes, copy_stm(&fun.body), mode);
-        let result = simplify_exp(copy_exp(&fun.result), mode);
-        let params = copy_temps(&fun.params);
+        let result = simplify_arg(copy_arg(&fun.result), mode);
+        let params = copy_params(&fun.params);
         let ghost prev = funs@;
         let new = Fun { params, body, result };
         proof {
@@ -479,6 +538,13 @@ pub fn optimize_prog(passes: &Vec<Pass>, p: Prog, mode: Mode) -> (q: Prog)
                     assert(funs@[k] == prev[k]);
                 }
             }
+            assert forall|k: int| 0 <= k < i + 1 implies #[trigger] arg_sort(
+                old@[k].result,
+            ) == arg_sort(funs@[k].result) by {
+                if k < i {
+                    assert(funs@[k] == prev[k]);
+                }
+            }
             assert forall|k: int| 0 <= k < i + 1 implies size(#[trigger] funs@[k].body) <= bound * size(
                 old@[k].body,
             ) by {
@@ -490,12 +556,18 @@ pub fn optimize_prog(passes: &Vec<Pass>, p: Prog, mode: Mode) -> (q: Prog)
         i = i + 1;
     }
     let main = optimize(passes, old_main, mode);
-    let q = Prog { funs, main };
+    let q = Prog { strs: lits, funs, main };
     proof {
         theorem_prog_equiv(p0, q, mode);
         assert forall|k: int| 0 <= k < p0.funs@.len() implies #[trigger] p0.funs@[k].params@
             == q.funs@[k].params@ by {
             assert(fun_equiv(old@[k], funs@[k], mode));
+        }
+        let n = p0.funs@.len();
+        assert forall|k: int| 0 <= k < n implies #[trigger] arg_sort(
+            p0.funs@[k].result,
+        ) == arg_sort(q.funs@[k].result) by {
+            assert(arg_sort(old@[k].result) == arg_sort(funs@[k].result));
         }
         lemma_optimized_wf(p0, q);
     }

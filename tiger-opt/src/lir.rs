@@ -11,6 +11,9 @@
 //! used, including where they are undefined: `sdiv` by zero or of `MIN` by
 //! `-1` is immediate undefined behaviour.  Arithmetic carries no `nsw`, so
 //! it wraps.
+//!
+//! There are no pointers, loads or stores yet: code generation does not
+//! handle memory so far.
 use crate::sem::*;
 use vstd::prelude::*;
 
@@ -59,10 +62,6 @@ pub enum Instr {
     Cmp(Pred, Reg, Opd, Opd),
     /// `icmp ne 0` + `select`.
     Select(Reg, Opd, Opd, Opd),
-    /// Load from the runtime's memory.
-    Load(Reg, Opd),
-    /// Store to the runtime's memory.
-    Store(Opd, Opd),
     /// `icmp ne 0` + `br` to a block that calls the runtime's
     /// `noreturn` error handler with this fault, or on to the rest of the
     /// block.
@@ -134,8 +133,6 @@ pub open spec fn step(i: Instr, st: Env, w: Width) -> LRes {
                 },
             ),
         ),
-        Instr::Load(d, a) => LRes::Ok(set_temp(st, d, read_mem(st, opd_val(a, st, w), w))),
-        Instr::Store(a, v) => LRes::Ok(set_mem(st, opd_val(a, st, w), opd_val(v, st, w))),
         Instr::Guard(c, f) => if opd_val(c, st, w) != 0 {
             LRes::Fault(f)
         } else {

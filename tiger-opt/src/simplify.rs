@@ -423,14 +423,6 @@ pub fn simplify_exp(e: Exp, mode: Mode) -> (r: Exp)
     decreases e,
 {
     match e {
-        Exp::Mem(a) => {
-            let ghost a0 = *a;
-            let a2 = simplify_exp(*a, mode);
-            proof {
-                lemma_exp_equiv_mem(a0, a2, mode);
-            }
-            Exp::Mem(Box::new(a2))
-        },
         Exp::BinOp(op, a, b) => {
             let ghost (a0, b0) = (*a, *b);
             let a2 = simplify_exp(*a, mode);
@@ -443,7 +435,98 @@ pub fn simplify_exp(e: Exp, mode: Mode) -> (r: Exp)
             }
             r
         },
+        Exp::Load(a) => {
+            let ghost a0 = *a;
+            let a2 = simplify_addr(*a, mode);
+            proof {
+                lemma_exp_equiv_load(a0, a2, mode);
+            }
+            Exp::Load(Box::new(a2))
+        },
+        Exp::PtrEq(p, q) => {
+            let ghost (p0, q0) = (*p, *q);
+            let p2 = simplify_pexp(*p, mode);
+            let q2 = simplify_pexp(*q, mode);
+            proof {
+                lemma_exp_equiv_ptr_eq(p0, p2, q0, q2, mode);
+            }
+            Exp::PtrEq(Box::new(p2), Box::new(q2))
+        },
         other => other,
+    }
+}
+
+/// Simplify the integer expressions inside a pointer expression (the
+/// indices of its loads).
+pub fn simplify_pexp(p: PExp, mode: Mode) -> (r: PExp)
+    ensures
+        pexp_equiv(p, r, mode),
+        size_p(r) <= size_p(p),
+    decreases p,
+{
+    match p {
+        PExp::Load(a) => {
+            let ghost a0 = *a;
+            let a2 = simplify_addr(*a, mode);
+            proof {
+                lemma_pexp_equiv_load(a0, a2, mode);
+            }
+            PExp::Load(Box::new(a2))
+        },
+        other => other,
+    }
+}
+
+pub fn simplify_addr(a: Addr, mode: Mode) -> (r: Addr)
+    ensures
+        addr_equiv(a, r, mode),
+        size_a(r) <= size_a(a),
+    decreases a,
+{
+    match a {
+        Addr::Field(p, k) => {
+            let ghost p0 = p;
+            let p2 = simplify_pexp(p, mode);
+            proof {
+                lemma_addr_equiv_field(p0, p2, k, mode);
+            }
+            Addr::Field(p2, k)
+        },
+        Addr::Elem(p, i) => {
+            let ghost (p0, i0) = (p, i);
+            let p2 = simplify_pexp(p, mode);
+            let i2 = simplify_exp(i, mode);
+            proof {
+                lemma_addr_equiv_elem(p0, p2, i0, i2, mode);
+            }
+            Addr::Elem(p2, i2)
+        },
+    }
+}
+
+pub fn simplify_arg(a: Arg, mode: Mode) -> (r: Arg)
+    ensures
+        arg_equiv(a, r, mode),
+        size_arg(r) <= size_arg(a),
+        arg_sort(r) == arg_sort(a),
+{
+    match a {
+        Arg::Int(e) => {
+            let ghost e0 = e;
+            let e2 = simplify_exp(e, mode);
+            proof {
+                lemma_arg_equiv_int(e0, e2, mode);
+            }
+            Arg::Int(e2)
+        },
+        Arg::Ptr(p) => {
+            let ghost p0 = p;
+            let p2 = simplify_pexp(p, mode);
+            proof {
+                lemma_arg_equiv_ptr(p0, p2, mode);
+            }
+            Arg::Ptr(p2)
+        },
     }
 }
 
@@ -451,19 +534,19 @@ pub fn simplify_args(a: Args, mode: Mode) -> (r: Args)
     ensures
         args_equiv(a, r, mode),
         size_args(r) <= size_args(a),
-        args_len(r) == args_len(a),
+        arg_sorts(r) == arg_sorts(a),
     decreases a,
 {
     match a {
         Args::Nil => Args::Nil,
-        Args::Cons(e, rest) => {
-            let ghost (e0, r0) = (e, *rest);
-            let e2 = simplify_exp(e, mode);
+        Args::Cons(x, rest) => {
+            let ghost (x0, r0) = (x, *rest);
+            let x2 = simplify_arg(x, mode);
             let r2 = simplify_args(*rest, mode);
             proof {
-                lemma_args_equiv_cons(e0, e2, r0, r2, mode);
+                lemma_args_equiv_cons(x0, x2, r0, r2, mode);
             }
-            Args::Cons(e2, Box::new(r2))
+            Args::Cons(x2, Box::new(r2))
         },
     }
 }
@@ -504,10 +587,18 @@ pub fn simplify_stm(s: Stm, mode: Mode) -> (r: Stm)
             }
             Stm::Move(t, e2)
         },
+        Stm::PMove(t, p) => {
+            let ghost p0 = p;
+            let p2 = simplify_pexp(p, mode);
+            proof {
+                lemma_lockstep_pmove(t, p0, p2, mode);
+            }
+            Stm::PMove(t, p2)
+        },
         Stm::Store(a, v) => {
             let ghost (a0, v0) = (a, v);
-            let a2 = simplify_exp(a, mode);
-            let v2 = simplify_exp(v, mode);
+            let a2 = simplify_addr(a, mode);
+            let v2 = simplify_arg(v, mode);
             proof {
                 lemma_lockstep_store(a0, a2, v0, v2, mode);
             }

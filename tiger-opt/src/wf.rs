@@ -1,16 +1,18 @@
 //! What the type checker guarantees of a checked program, stated on the IR.
 //!
 //! The type checker rejects a call of a function that is not declared, a
-//! call with the wrong number of arguments, and a `break` outside a loop of
-//! its own function.  `exec` is a total function, so `sem.rs` still has to
-//! say what such programs do: a missing function never returns, arguments
-//! are bound to parameters by position, and a `break` that leaves a function
-//! body ends the body.  `wf_prog` states that none of this happens, so for a
-//! well-formed program those choices are never used:
+//! call with the wrong number or sorts of arguments, and a `break` outside
+//! a loop of its own function.  `exec` is a total function, so `sem.rs`
+//! still has to say what such programs do: a missing function never
+//! returns, arguments are bound to parameters by position, a value of the
+//! wrong sort assigns `0` or `nil`, and a `break` that leaves a function
+//! body ends the body.  `wf_prog` states that none of this happens, so for
+//! a well-formed program those choices are never used:
 //!
-//! - every call names a function of the table and passes one argument per
-//!   parameter (`calls_ok`), so the arguments give exactly one value per
-//!   parameter (`lemma_eval_args_len`);
+//! - every call names a function of the table, passes one argument of the
+//!   right sort per parameter, and assigns the result to a temporary of
+//!   its sort, if to any (`calls_ok`); so the arguments give one value of
+//!   the right sort per parameter (`lemma_eval_args_sorts`);
 //! - no `break` leaves the main statement or a function body
 //!   (`break_depth` is `0`), so neither ends in `Break`
 //!   (`theorem_wf_no_break`).
@@ -70,14 +72,32 @@ pub fn check_prog(p: &Prog) -> (r: bool)
 
 // ===== what well-formedness means for a run ===============================================
 
-/// The arguments give one value each.
-pub proof fn lemma_eval_args_len(a: Args, env: Env, mode: Mode)
+/// The arguments give one value each, of the sort of its expression.
+pub proof fn lemma_eval_args_sorts(a: Args, env: Env, mode: Mode)
     ensures
-        eval_args(a, env, mode) matches Evs::Vals(vs) ==> vs.len() == args_len(a),
+        eval_args(a, env, mode) matches Evs::Vals(vs) ==> {
+            &&& vs.len() == arg_sorts(a).len()
+            &&& forall|k: int|
+                0 <= k < vs.len() ==> #[trigger] val_sort(vs[k])
+                    == arg_sorts(a)[k]
+        },
     decreases a,
 {
-    if let Args::Cons(_, r) = a {
-        lemma_eval_args_len(*r, env, mode);
+    reveal(eval_args);
+    if let Args::Cons(x, r) = a {
+        lemma_eval_args_sorts(*r, env, mode);
+        if let Evs::Vals(vs) = eval_args(a, env, mode) {
+            let rest = eval_args(*r, env, mode)->Vals_0;
+            let v = eval_arg(x, env, mode)->Val_0;
+            assert(vs == seq![v] + rest);
+            assert forall|k: int| 0 <= k < vs.len() implies #[trigger] val_sort(
+                vs[k],
+            ) == arg_sorts(a)[k] by {
+                if k > 0 {
+                    assert(vs[k] == rest[k - 1]);
+                }
+            }
+        }
     }
 }
 
@@ -235,28 +255,33 @@ pub proof fn lemma_keeps_while(c: Exp, c2: Exp, b: Stm, b2: Stm)
     }
 }
 
-pub proof fn lemma_keeps_call(d: Option<Temp>, k: FunId, a: Args, a2: Args)
+pub proof fn lemma_keeps_call(d: Option<Dst>, k: FunId, a: Args, a2: Args)
     requires
-        args_len(a2) == args_len(a),
+        arg_sorts(a2) == arg_sorts(a),
     ensures
         keeps_wf(Stm::Call(d, k, a), Stm::Call(d, k, a2)),
 {
 }
 
-pub proof fn lemma_keeps_rtcall(d: Option<Temp>, f: Rt, a: Args, a2: Args)
+pub proof fn lemma_keeps_rtcall(d: Option<Dst>, f: Rt, a: Args, a2: Args)
     requires
-        args_len(a2) == args_len(a),
+        arg_sorts(a2) == arg_sorts(a),
     ensures
         keeps_wf(Stm::RtCall(d, f, a), Stm::RtCall(d, f, a2)),
 {
 }
 
-/// Whether calls are fine depends only on how many functions there are and
-/// on their parameters.
+/// Whether calls are fine depends only on how many functions there are,
+/// on their parameters, and on the sorts of their results.
 pub proof fn lemma_calls_ok_tables(s: Stm, fp: Seq<Fun>, fq: Seq<Fun>)
     requires
         fp.len() == fq.len(),
-        forall|k: int| 0 <= k < fp.len() ==> #[trigger] fp[k].params@ == fq[k].params@,
+        forall|k: int|
+            0 <= k < fp.len() ==> #[trigger] fp[k].params@ == fq[k].params@,
+        forall|k: int|
+            0 <= k < fp.len() ==> #[trigger] arg_sort(fp[k].result) == arg_sort(
+                fq[k].result,
+            ),
     ensures
         calls_ok(s, fp) == calls_ok(s, fq),
     decreases s,
@@ -265,6 +290,9 @@ pub proof fn lemma_calls_ok_tables(s: Stm, fp: Seq<Fun>, fq: Seq<Fun>)
         Stm::Call(_, k, _) => {
             if (k as int) < fp.len() {
                 assert(fp[k as int].params@ == fq[k as int].params@);
+                assert(arg_sort(fp[k as int].result) == arg_sort(
+                    fq[k as int].result,
+                ));
             }
         },
         Stm::Seq(a, b) => {

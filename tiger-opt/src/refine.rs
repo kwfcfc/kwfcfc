@@ -289,16 +289,21 @@ pub proof fn lemma_exp_equiv_trans(e1: Exp, e2: Exp, e3: Exp, mode: Mode)
     }
 }
 
-pub proof fn lemma_exp_equiv_mem(a: Exp, a2: Exp, mode: Mode)
-    requires
-        exp_equiv(a, a2, mode),
-    ensures
-        exp_equiv(Exp::Mem(Box::new(a)), Exp::Mem(Box::new(a2)), mode),
-{
-    assert forall|env: Env| #[trigger]
-        eval(Exp::Mem(Box::new(a2)), env, mode) == eval(Exp::Mem(Box::new(a)), env, mode) by {
-        assert(eval(a2, env, mode) == eval(a, env, mode));
-    }
+/// `p2` evaluates exactly like `p`, faults included.
+pub open spec fn pexp_equiv(p: PExp, p2: PExp, mode: Mode) -> bool {
+    forall|env: Env| #[trigger] peval(p2, env, mode) == peval(p, env, mode)
+}
+
+/// `a2` finds the same place as `a`, or faults the same way.
+pub open spec fn addr_equiv(a: Addr, a2: Addr, mode: Mode) -> bool {
+    forall|env: Env|
+        #[trigger] eval_addr(a2, env, mode) == eval_addr(a, env, mode)
+}
+
+/// `a2` evaluates exactly like `a`, faults included.
+pub open spec fn arg_equiv(a: Arg, a2: Arg, mode: Mode) -> bool {
+    forall|env: Env|
+        #[trigger] eval_arg(a2, env, mode) == eval_arg(a, env, mode)
 }
 
 pub proof fn lemma_exp_equiv_bin(op: BinOp, a: Exp, a2: Exp, b: Exp, b2: Exp, mode: Mode)
@@ -315,25 +320,151 @@ pub proof fn lemma_exp_equiv_bin(op: BinOp, a: Exp, a2: Exp, b: Exp, b2: Exp, mo
     }
 }
 
+pub proof fn lemma_exp_equiv_load(a: Addr, a2: Addr, mode: Mode)
+    requires
+        addr_equiv(a, a2, mode),
+    ensures
+        exp_equiv(Exp::Load(Box::new(a)), Exp::Load(Box::new(a2)), mode),
+{
+    let (e, e2) = (Exp::Load(Box::new(a)), Exp::Load(Box::new(a2)));
+    assert forall|env: Env|
+        #[trigger] eval(e2, env, mode) == eval(e, env, mode) by {
+        assert(eval_addr(a2, env, mode) == eval_addr(a, env, mode));
+    }
+}
+
+pub proof fn lemma_exp_equiv_ptr_eq(
+    p: PExp,
+    p2: PExp,
+    q: PExp,
+    q2: PExp,
+    mode: Mode,
+)
+    requires
+        pexp_equiv(p, p2, mode),
+        pexp_equiv(q, q2, mode),
+    ensures
+        exp_equiv(
+            Exp::PtrEq(Box::new(p), Box::new(q)),
+            Exp::PtrEq(Box::new(p2), Box::new(q2)),
+            mode,
+        ),
+{
+    let e = Exp::PtrEq(Box::new(p), Box::new(q));
+    let e2 = Exp::PtrEq(Box::new(p2), Box::new(q2));
+    assert forall|env: Env|
+        #[trigger] eval(e2, env, mode) == eval(e, env, mode) by {
+        assert(peval(p2, env, mode) == peval(p, env, mode));
+        assert(peval(q2, env, mode) == peval(q, env, mode));
+    }
+}
+
+pub proof fn lemma_pexp_equiv_refl(p: PExp, mode: Mode)
+    ensures
+        pexp_equiv(p, p, mode),
+{
+}
+
+pub proof fn lemma_pexp_equiv_load(a: Addr, a2: Addr, mode: Mode)
+    requires
+        addr_equiv(a, a2, mode),
+    ensures
+        pexp_equiv(PExp::Load(Box::new(a)), PExp::Load(Box::new(a2)), mode),
+{
+    let (p, p2) = (PExp::Load(Box::new(a)), PExp::Load(Box::new(a2)));
+    assert forall|env: Env|
+        #[trigger] peval(p2, env, mode) == peval(p, env, mode) by {
+        assert(eval_addr(a2, env, mode) == eval_addr(a, env, mode));
+    }
+}
+
+pub proof fn lemma_addr_equiv_field(p: PExp, p2: PExp, k: u32, mode: Mode)
+    requires
+        pexp_equiv(p, p2, mode),
+    ensures
+        addr_equiv(Addr::Field(p, k), Addr::Field(p2, k), mode),
+{
+    let (a, a2) = (Addr::Field(p, k), Addr::Field(p2, k));
+    assert forall|env: Env|
+        #[trigger] eval_addr(a2, env, mode) == eval_addr(a, env, mode) by {
+        assert(peval(p2, env, mode) == peval(p, env, mode));
+    }
+}
+
+pub proof fn lemma_addr_equiv_elem(
+    p: PExp,
+    p2: PExp,
+    i: Exp,
+    i2: Exp,
+    mode: Mode,
+)
+    requires
+        pexp_equiv(p, p2, mode),
+        exp_equiv(i, i2, mode),
+    ensures
+        addr_equiv(Addr::Elem(p, i), Addr::Elem(p2, i2), mode),
+{
+    let (a, a2) = (Addr::Elem(p, i), Addr::Elem(p2, i2));
+    assert forall|env: Env|
+        #[trigger] eval_addr(a2, env, mode) == eval_addr(a, env, mode) by {
+        assert(peval(p2, env, mode) == peval(p, env, mode));
+        assert(eval(i2, env, mode) == eval(i, env, mode));
+    }
+}
+
+pub proof fn lemma_arg_equiv_int(e: Exp, e2: Exp, mode: Mode)
+    requires
+        exp_equiv(e, e2, mode),
+    ensures
+        arg_equiv(Arg::Int(e), Arg::Int(e2), mode),
+{
+    assert forall|env: Env| #[trigger]
+        eval_arg(Arg::Int(e2), env, mode)
+            == eval_arg(Arg::Int(e), env, mode) by {
+        assert(eval(e2, env, mode) == eval(e, env, mode));
+    }
+}
+
+pub proof fn lemma_arg_equiv_ptr(p: PExp, p2: PExp, mode: Mode)
+    requires
+        pexp_equiv(p, p2, mode),
+    ensures
+        arg_equiv(Arg::Ptr(p), Arg::Ptr(p2), mode),
+{
+    assert forall|env: Env| #[trigger]
+        eval_arg(Arg::Ptr(p2), env, mode)
+            == eval_arg(Arg::Ptr(p), env, mode) by {
+        assert(peval(p2, env, mode) == peval(p, env, mode));
+    }
+}
+
 /// `a2` evaluates exactly like `a`, faults included.
 pub open spec fn args_equiv(a: Args, a2: Args, mode: Mode) -> bool {
     forall|env: Env| #[trigger] eval_args(a2, env, mode) == eval_args(a, env, mode)
 }
 
-pub proof fn lemma_args_equiv_cons(e: Exp, e2: Exp, r: Args, r2: Args, mode: Mode)
+pub proof fn lemma_args_equiv_cons(
+    x: Arg,
+    x2: Arg,
+    r: Args,
+    r2: Args,
+    mode: Mode,
+)
     requires
-        exp_equiv(e, e2, mode),
+        arg_equiv(x, x2, mode),
         args_equiv(r, r2, mode),
     ensures
-        args_equiv(Args::Cons(e, Box::new(r)), Args::Cons(e2, Box::new(r2)), mode),
-{
-    assert forall|env: Env| #[trigger]
-        eval_args(Args::Cons(e2, Box::new(r2)), env, mode) == eval_args(
-            Args::Cons(e, Box::new(r)),
-            env,
+        args_equiv(
+            Args::Cons(x, Box::new(r)),
+            Args::Cons(x2, Box::new(r2)),
             mode,
-        ) by {
-        assert(eval(e2, env, mode) == eval(e, env, mode));
+        ),
+{
+    reveal(eval_args);
+    let (a, a2) = (Args::Cons(x, Box::new(r)), Args::Cons(x2, Box::new(r2)));
+    assert forall|env: Env|
+        #[trigger] eval_args(a2, env, mode) == eval_args(a, env, mode) by {
+        assert(eval_arg(x2, env, mode) == eval_arg(x, env, mode));
         assert(eval_args(r2, env, mode) == eval_args(r, env, mode));
     }
 }
@@ -371,17 +502,37 @@ pub proof fn lemma_lockstep_move(t: Temp, e: Exp, e2: Exp, mode: Mode)
     }
 }
 
-pub proof fn lemma_lockstep_store(a: Exp, a2: Exp, v: Exp, v2: Exp, mode: Mode)
+pub proof fn lemma_lockstep_pmove(t: Temp, p: PExp, p2: PExp, mode: Mode)
     requires
-        exp_equiv(a, a2, mode),
-        exp_equiv(v, v2, mode),
+        pexp_equiv(p, p2, mode),
+    ensures
+        lockstep(Stm::PMove(t, p), Stm::PMove(t, p2), mode),
+{
+    let (s, s2) = (Stm::PMove(t, p), Stm::PMove(t, p2));
+    assert forall|fs: Seq<Fun>, env: Env, f: nat| #[trigger]
+        exec(s2, env, f, mode, fs) == exec(s, env, f, mode, fs) by {
+        assert(peval(p2, env, mode) == peval(p, env, mode));
+    }
+}
+
+pub proof fn lemma_lockstep_store(
+    a: Addr,
+    a2: Addr,
+    v: Arg,
+    v2: Arg,
+    mode: Mode,
+)
+    requires
+        addr_equiv(a, a2, mode),
+        arg_equiv(v, v2, mode),
     ensures
         lockstep(Stm::Store(a, v), Stm::Store(a2, v2), mode),
 {
+    let (s, s2) = (Stm::Store(a, v), Stm::Store(a2, v2));
     assert forall|fs: Seq<Fun>, env: Env, f: nat| #[trigger]
-        exec(Stm::Store(a2, v2), env, f, mode, fs) == exec(Stm::Store(a, v), env, f, mode, fs) by {
-        assert(eval(a2, env, mode) == eval(a, env, mode));
-        assert(eval(v2, env, mode) == eval(v, env, mode));
+        exec(s2, env, f, mode, fs) == exec(s, env, f, mode, fs) by {
+        assert(eval_addr(a2, env, mode) == eval_addr(a, env, mode));
+        assert(eval_arg(v2, env, mode) == eval_arg(v, env, mode));
     }
 }
 
@@ -423,7 +574,13 @@ pub proof fn lemma_lockstep_if(c: Exp, c2: Exp, a: Stm, a2: Stm, b: Stm, b2: Stm
     }
 }
 
-pub proof fn lemma_lockstep_call(d: Option<Temp>, k: FunId, a: Args, a2: Args, mode: Mode)
+pub proof fn lemma_lockstep_call(
+    d: Option<Dst>,
+    k: FunId,
+    a: Args,
+    a2: Args,
+    mode: Mode,
+)
     requires
         args_equiv(a, a2, mode),
     ensures
@@ -435,7 +592,13 @@ pub proof fn lemma_lockstep_call(d: Option<Temp>, k: FunId, a: Args, a2: Args, m
     }
 }
 
-pub proof fn lemma_lockstep_rtcall(d: Option<Temp>, f: Rt, a: Args, a2: Args, mode: Mode)
+pub proof fn lemma_lockstep_rtcall(
+    d: Option<Dst>,
+    f: Rt,
+    a: Args,
+    a2: Args,
+    mode: Mode,
+)
     requires
         args_equiv(a, a2, mode),
     ensures
