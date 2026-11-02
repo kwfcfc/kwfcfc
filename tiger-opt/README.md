@@ -12,7 +12,8 @@ cargo test -p tiger-opt   # run the executable tests
 ## Where it sits
 
 ```text
-AST --tiger-semant--> checked AST --lower--> IR --(optimise)--> IR --codegen--> LLVM IR
+AST --tiger-semant--> checked AST --lower--> IR
+    --(optimise)--> IR --codegen--> LLVM IR
 ```
 
 The optimiser is optional. It is proved to produce an IR program
@@ -296,12 +297,13 @@ from their parts, and `Unroll` copies the loop's own condition and body.
 
 ## Passes and what is proved
 
-| Pass                       | Correctness                     | Size bound                                       |
-|----------------------------|---------------------------------|--------------------------------------------------|
-| `Simplify` (`simplify.rs`) | lock-step equivalence           | `size(q) <= size(p)`                             |
-| `FoldBranches` (`fold.rs`) | lock-step equivalence           | `size(q) <= size(p)`                             |
-| `Unroll { max_body }`      | simulation (same / double fuel) | `size(q) <= 2 size(p)` and                       |
-| (`unroll.rs`)              |                                 | `size(q) <= size(p) + (max_body + 1) * loops(p)` |
+- `Simplify` (`simplify.rs`): lock-step equivalence;
+  `size(q) <= size(p)`.
+- `FoldBranches` (`fold.rs`): lock-step equivalence;
+  `size(q) <= size(p)`.
+- `Unroll { max_body }` (`unroll.rs`): simulation (same or double fuel);
+  `size(q) <= 2 size(p)` and
+  `size(q) <= size(p) + (max_body + 1) * loops(p)`.
 
 `size` counts IR nodes; `Seq` and `Nop` are glue and count zero. All of
 these results hold for both widths and both overflow modes.
@@ -311,12 +313,12 @@ function with the same verified contract, `rule_ok`: when the rule fires,
 its result evaluates exactly like its input, faults included, and is no
 larger.
 
-| Rule            | Rewrites                                                  | Side condition                         |
-|-----------------|-----------------------------------------------------------|----------------------------------------|
-| `rule_fold`     | operator on two constants → constant                      | operands and result fit `W`; no fault  |
-| `rule_identity` | `x+0`, `0+x`, `x-0`, `x*1`, `1*x`, `x/1` → `x`            | none (a fault in `x` is kept)          |
-|                 | `x*0`, `0*x`, `x-x` → `0`; `x rel x` → constant           | `x` is `total` (cannot fault)          |
-| `rule_reassoc`  | `(x+c1)+c2` → `x+(c1+c2)`                                 | `Wrap` only                            |
+- `rule_fold`: an operator on two constants → a constant, when the
+  operands and the result fit `W` and nothing faults.
+- `rule_identity`: `x+0`, `0+x`, `x-0`, `x*1`, `1*x`, `x/1` → `x`,
+  always (a fault in `x` is kept); `x*0`, `0*x`, `x-x` → `0` and
+  `x rel x` → a constant, when `x` is `total` (cannot fault).
+- `rule_reassoc`: `(x+c1)+c2` → `x+(c1+c2)`, under `Wrap` only.
 
 Faults are observable, so a rule may not remove one. `(a/b) * 0` is
 therefore left alone, because `b` may be zero, and so is `a[i] * 0`,
