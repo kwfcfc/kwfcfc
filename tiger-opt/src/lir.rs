@@ -165,6 +165,17 @@ pub open spec fn word_bytes(w: Width) -> int {
     }
 }
 
+/// The word size, for code generation.
+pub fn word_size(w: Width) -> (s: i64)
+    ensures
+        s as int == word_bytes(w),
+{
+    match w {
+        Width::W32 => 4,
+        Width::W64 => 8,
+    }
+}
+
 /// The word at byte offset `off` of the object `p` points to: there is one
 /// if `p` points to an object of words and `off` is a multiple of the word
 /// size inside it.
@@ -185,6 +196,27 @@ pub open spec fn word_at(h: Heap, p: Ptr, off: int, w: Width) -> Option<Loc> {
         },
         Ptr::Null => None,
     }
+}
+
+/// Word `k` of an object of words is at byte offset `k * W/8`.
+pub proof fn lemma_word_at(h: Heap, b: Block, k: int, w: Width)
+    requires
+        0 <= k < words_len(h, b),
+    ensures
+        word_at(h, Ptr::Ref(b), k * word_bytes(w), w) == Some(
+            Loc { block: b, index: k as nat },
+        ),
+{
+    reveal(word_at);
+    let s = word_bytes(w);
+    vstd::arithmetic::div_mod::lemma_mod_multiples_basic(k, s);
+    vstd::arithmetic::div_mod::lemma_div_multiples_vanish(k, s);
+    assert(k * s == s * k) by (nonlinear_arith);
+    assert(0 <= k * s) by (nonlinear_arith)
+        requires
+            0 <= k,
+            0 < s,
+    ;
 }
 
 // ===== instructions =====================================================
@@ -247,18 +279,18 @@ pub enum Instr {
     /// same object, `0` otherwise.
     PtrEq(Reg, POpd, POpd),
     /// `getelementptr inbounds i8` + `load iW`: the integer in the word at
-    /// the byte offset the operand gives, in the object the pointer
-    /// register points to.  Undefined if there is no such word, or if it
+    /// the byte offset the second operand gives, in the object the pointer
+    /// operand points to.  Undefined if there is no such word, or if it
     /// holds a pointer.
-    Load(Reg, Reg, Opd),
+    Load(Reg, POpd, Opd),
     /// The same with `load ptr`: undefined if there is no such word, or if
     /// it holds an integer.
-    PLoad(Reg, Reg, Opd),
+    PLoad(Reg, POpd, Opd),
     /// `getelementptr inbounds i8` + `store iW` to the word at that byte
     /// offset: undefined if there is no such word.
-    Store(Reg, Opd, Opd),
+    Store(POpd, Opd, Opd),
     /// The same with `store ptr`.
-    PStore(Reg, Opd, POpd),
+    PStore(POpd, Opd, POpd),
 }
 
 /// Result of running instructions.
@@ -303,10 +335,10 @@ pub open spec fn pred(p: Pred, a: int, b: int) -> bool {
 
 /// What the word at byte offset `off` of the object `p` points to holds;
 /// `None` if there is no such word.
-pub open spec fn load_word(st: LState, p: Reg, off: Opd, w: Width) -> Option<
+pub open spec fn load_word(st: LState, p: POpd, off: Opd, w: Width) -> Option<
     Val,
 > {
-    match word_at(st.heap, read_preg(st, p), opd_val(off, st, w), w) {
+    match word_at(st.heap, popd_val(p, st), opd_val(off, st, w), w) {
         Some(l) => read_loc(st.heap, l),
         None => None,
     }
@@ -316,12 +348,12 @@ pub open spec fn load_word(st: LState, p: Reg, off: Opd, w: Width) -> Option<
 /// undefined if there is no such word.
 pub open spec fn store_word(
     st: LState,
-    p: Reg,
+    p: POpd,
     off: Opd,
     v: Val,
     w: Width,
 ) -> LRes {
-    match word_at(st.heap, read_preg(st, p), opd_val(off, st, w), w) {
+    match word_at(st.heap, popd_val(p, st), opd_val(off, st, w), w) {
         Some(l) => LRes::Ok(with_heap(st, write_loc(st.heap, l, v))),
         None => LRes::UB,
     }

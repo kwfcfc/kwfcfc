@@ -19,6 +19,12 @@
 //! the states agree for an extension of the heap typing (`agree_grown`).
 //!
 //! A program starts in states that agree (`lemma_init_agree`).
+//!
+//! Place `l` of the IR's memory is word `lay_loc(l)` of the heap: the same
+//! word of a record, the next one of an array.  In agreeing states that
+//! word holds what the place holds (`lemma_lay_read`), an array has its
+//! length in word `0` (`lemma_lay_len`), and writing a value of the
+//! place's type to both keeps them agreeing (`lemma_agree_write`).
 #[allow(unused_imports)] // used only in specifications and proofs
 use crate::ir::*;
 #[allow(unused_imports)] // used only in specifications and proofs
@@ -66,6 +72,126 @@ pub open spec fn mem_rel(
             &&& h.blocks[b] == lay_out(c, ht[b], m.blocks[b])
             &&& words_len(h, b) * word_bytes(w) <= max_int(w)
         }
+}
+
+/// The word of a block of type `t` that holds word `i` of the IR's block:
+/// the same one, or for an array the next one, after its length.
+pub open spec fn lay_index(c: Cert, t: Ty, i: nat) -> nat {
+    match shape_of(c, t) {
+        Some(Shape::Array(_)) => i + 1,
+        _ => i,
+    }
+}
+
+/// Where place `l` of the IR's memory is in the heap.
+pub open spec fn lay_loc(c: Cert, ht: HeapTys, l: Loc) -> Loc {
+    Loc { block: l.block, index: lay_index(c, ht[l.block], l.index) }
+}
+
+/// Block `b` of `h` is an array of `len` elements: its length in word `0`,
+/// the elements after it, and its size in bytes within `max_int(W)`.
+pub open spec fn arr_at(h: Heap, b: Block, len: int, w: Width) -> bool {
+    &&& 0 <= len
+    &&& words_len(h, b) == len + 1
+    &&& read_loc(h, Loc { block: b, index: 0 }) == Some(Val::Int(len))
+    &&& (len + 1) * word_bytes(w) <= max_int(w)
+}
+
+/// The heap holds at `lay_loc(l)` what the IR's memory holds at `l`.
+pub proof fn lemma_lay_read(
+    c: Cert,
+    ht: HeapTys,
+    m: Mem,
+    h: Heap,
+    w: Width,
+    l: Loc,
+)
+    requires
+        mem_rel(c, ht, m, h, w),
+        ht.dom().contains(l.block),
+        read_loc(m, l) is Some,
+    ensures
+        read_loc(h, lay_loc(c, ht, l)) == read_loc(m, l),
+        (lay_loc(c, ht, l).index as int) < words_len(h, l.block),
+{
+    let b = l.block;
+    assert(h.blocks.dom().contains(b));
+    if let Obj::Words(ws) = m.blocks[b] {
+        if let Some(Shape::Array(_)) = shape_of(c, ht[b]) {
+            // { the block is the length, then ws }
+            let cs = seq![Val::Int(ws.len() as int)] + ws;
+            assert(cs[l.index as int + 1] == ws[l.index as int]);
+        }
+    }
+}
+
+/// An array's block in the heap has its length first.
+pub proof fn lemma_lay_len(
+    c: Cert,
+    ht: HeapTys,
+    m: Mem,
+    h: Heap,
+    w: Width,
+    b: Block,
+)
+    requires
+        mem_rel(c, ht, m, h, w),
+        ht.dom().contains(b),
+        shape_of(c, ht[b]) matches Some(Shape::Array(_)),
+        m.blocks.dom().contains(b),
+        m.blocks[b] is Words,
+    ensures
+        arr_at(h, b, words_len(m, b), w),
+{
+    let ws = m.blocks[b]->Words_0;
+    let cs = seq![Val::Int(ws.len() as int)] + ws;
+    assert(h.blocks[b] == Obj::Words(cs));
+    assert(cs[0] == Val::Int(ws.len() as int));
+}
+
+/// Writing `v` to place `l` and to its word in the heap keeps `mem_rel`.
+pub proof fn lemma_lay_write(
+    c: Cert,
+    ht: HeapTys,
+    m: Mem,
+    h: Heap,
+    w: Width,
+    l: Loc,
+    v: Val,
+)
+    requires
+        mem_rel(c, ht, m, h, w),
+        ht.dom().contains(l.block),
+        read_loc(m, l) is Some,
+    ensures
+        mem_rel(
+            c,
+            ht,
+            write_loc(m, l, v),
+            write_loc(h, lay_loc(c, ht, l), v),
+            w,
+        ),
+{
+    let (b0, i) = (l.block, l.index as int);
+    let (m2, h2) = (write_loc(m, l, v), write_loc(h, lay_loc(c, ht, l), v));
+    lemma_lay_read(c, ht, m, h, w, l);
+    let ws = m.blocks[b0]->Words_0;
+    assert forall|b: Block| #[trigger] ht.dom().contains(b) implies {
+        &&& h2.blocks.dom().contains(b)
+        &&& h2.blocks[b] == lay_out(c, ht[b], m2.blocks[b])
+        &&& words_len(h2, b) * word_bytes(w) <= max_int(w)
+    } by {
+        if b == b0 {
+            if let Some(Shape::Array(_)) = shape_of(c, ht[b]) {
+                // { the length stays, element i is word i + 1 }
+                let n = Val::Int(ws.len() as int);
+                assert(seq![n] + ws.update(i, v) =~= (seq![n] + ws).update(
+                    i + 1,
+                    v,
+                ));
+            }
+        }
+    }
 }
 
 // ===== agreement ========================================================
@@ -226,6 +352,56 @@ pub proof fn lemma_agree_set_ptr(
         if r != x {
             assert(read_preg(st, r) == read_ptr(env, r));
         }
+    }
+}
+
+/// Writing a value of type `t` to a place of type `t` and to its word in
+/// the heap keeps agreement.
+pub proof fn lemma_agree_write(
+    c: Cert,
+    lits: nat,
+    g: Seq<Ty>,
+    ht: HeapTys,
+    env: Env,
+    st: LState,
+    base: Reg,
+    w: Width,
+    l: Loc,
+    v: Val,
+    t: Ty,
+)
+    requires
+        agree(c, lits, g, ht, env, st, base, w),
+        ht.dom().contains(l.block),
+        word_ty(c, ht[l.block], l.index) == Some(t),
+        val_has(ht, v, t),
+        read_loc(env.mem, l) is Some,
+    ensures
+        agree(
+            c,
+            lits,
+            g,
+            ht,
+            with_mem(env, write_loc(env.mem, l, v)),
+            with_heap(st, write_loc(st.heap, lay_loc(c, ht, l), v)),
+            base,
+            w,
+        ),
+{
+    let env2 = with_mem(env, write_loc(env.mem, l, v));
+    let st2 = with_heap(st, write_loc(st.heap, lay_loc(c, ht, l), v));
+    // { the IR's memory stays well-typed, and laid out in the heap }
+    lemma_write_has(c, ht, env.mem, l, v, t);
+    lemma_temps_same(ht, env, env2, g);
+    lemma_lay_write(c, ht, env.mem, st.heap, w, l, v);
+    // { the registers and temporaries are as they were }
+    assert forall|r: Reg| r < base implies #[trigger] read_reg(st2, r, w)
+        == read_temp(env2, r, w) by {
+        assert(read_reg(st, r, w) == read_temp(env, r, w));
+    }
+    assert forall|r: Reg| r < base implies #[trigger] read_preg(st2, r)
+        == read_ptr(env2, r) by {
+        assert(read_preg(st, r) == read_ptr(env, r));
     }
 }
 

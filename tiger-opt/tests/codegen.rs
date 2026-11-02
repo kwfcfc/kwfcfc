@@ -1,20 +1,25 @@
 //! Executable checks of code generation: straight-line blocks, and
-//! control-flow graphs of structured statements.  Code generation does not
-//! handle memory yet, so the programs use integer and pointer temporaries,
-//! `nil` and string literals, but no loads or stores.
+//! control-flow graphs of structured statements, with integer and pointer
+//! temporaries, `nil`, string literals, and loads and stores of records
+//! and arrays.
 //!
 //! The proofs cover `codegen` and `cfg` against the LLVM model in
 //! `src/lir.rs`.  This test runs generated code on an independent
 //! interpreter written from the LLVM Language Reference (wrapping
 //! `add`/`sub`/`mul`, the `*.with.overflow` intrinsics, `sdiv` and its
-//! undefined cases, `icmp` on integers and on pointers, `select`, `br`,
-//! `ret`), and compares the result with a direct interpreter of the IR.
+//! undefined cases, `icmp` on integers and on pointers, `select`,
+//! `getelementptr inbounds` with `load` and `store` on a memory of bytes,
+//! `br`, `ret`), and compares the result with a direct interpreter of the
+//! IR.  The heap of both starts from the same blocks, which this file lays
+//! out by the ABI itself: a record's fields in order, an array's length
+//! and then its elements, one word of `W` bits each.
 use std::collections::HashMap;
 use tiger_opt::cfg::compile_body;
 use tiger_opt::codegen::compile_block;
-use tiger_opt::ir::{BinOp, Exp, PExp, Stm};
+use tiger_opt::ir::{Addr, Arg, BinOp, Exp, PExp, Stm};
 use tiger_opt::lir::{Arith, BasicBlock, Instr, Opd, POpd, Pred, Term};
 use tiger_opt::sem::{Fault, Mode, Overflow, Width};
+use tiger_opt::shape::{check_stm, Cert, Shape, Ty};
 
 fn bits(m: Mode) -> u32 {
     match m.width {
@@ -29,12 +34,32 @@ fn wrap(v: i128, m: Mode) -> i128 {
     (v - min).rem_euclid(modulus) + min
 }
 
+/// A word of the IR's memory.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum V {
+    I(i64),
+    P(u64),
+}
+
+/// A block of the IR's memory: the fields of a record, or the elements of
+/// an array (the IR does not tell them apart; the layout does).
+#[derive(Clone, Debug, PartialEq)]
+struct Obj {
+    array: bool,
+    words: Vec<V>,
+}
+
 #[derive(Clone, Debug, PartialEq, Default)]
 struct State {
     regs: HashMap<u32, i64>,
     /// Pointer temporaries (the IR) or `ptr` slots (LLVM), as addresses:
-    /// `0` is `nil` or `null`, and `literal(k)` is string literal `k`.
+    /// `0` is `nil` or `null`, `literal(k)` is string literal `k`, and
+    /// `block_addr(j)` is block `j`.
     ptrs: HashMap<u32, u64>,
+    /// The IR's memory, by block.
+    mem: HashMap<u64, Obj>,
+    /// LLVM's memory: the bytes of each object, by its address.
+    bytes: HashMap<u64, Vec<u8>>,
 }
 
 fn read(st: &State, r: u32, m: Mode) -> i128 {
@@ -50,15 +75,77 @@ fn literal(k: u32) -> u64 {
     0x1000 + 0x10 * k as u64
 }
 
+/// Where block `j` is, aligned for every word.
+fn block_addr(j: u64) -> u64 {
+    0x10000 * (j + 1)
+}
+
+fn word_size(m: Mode) -> usize {
+    bits(m) as usize / 8
+}
+
+/// The bytes of a block as the ABI lays it out, one word per value,
+/// little-endian: a record's fields in order; an array's length, then its
+/// elements.
+fn layout(o: &Obj, m: Mode) -> Vec<u8> {
+    let mut words: Vec<u64> = Vec::new();
+    if o.array {
+        words.push(o.words.len() as u64);
+    }
+    for v in &o.words {
+        words.push(match *v {
+            V::I(x) => x as u64,
+            V::P(a) => a,
+        });
+    }
+    let mut bytes = Vec::new();
+    for w in words {
+        for j in 0..word_size(m) {
+            bytes.push((w >> (8 * j)) as u8);
+        }
+    }
+    bytes
+}
+
 // ----- the IR, directly ------------------------------------------------------
 
-fn peval(p: &PExp, st: &State) -> u64 {
-    match p {
+/// The block and the word an address finds: the pointer, then the index,
+/// then the `nil` and bounds checks.
+fn eval_addr(a: &Addr, st: &State, m: Mode) -> Result<(u64, usize), Fault> {
+    match a {
+        Addr::Field(p, k) => match peval(p, st, m)? {
+            0 => Err(Fault::Nil),
+            b => Ok((b, *k as usize)),
+        },
+        Addr::Elem(p, i) => {
+            let b = peval(p, st, m)?;
+            let v = eval(i, st, m)?;
+            if b == 0 {
+                return Err(Fault::Nil);
+            }
+            if v < 0 || v >= st.mem[&b].words.len() as i128 {
+                return Err(Fault::Bounds);
+            }
+            Ok((b, v as usize))
+        }
+    }
+}
+
+fn load(a: &Addr, st: &State, m: Mode) -> Result<V, Fault> {
+    let (b, k) = eval_addr(a, st, m)?;
+    Ok(st.mem[&b].words[k])
+}
+
+fn peval(p: &PExp, st: &State, m: Mode) -> Result<u64, Fault> {
+    Ok(match p {
         PExp::Nil => 0,
         PExp::Temp(x) => read_ptr(st, *x),
         PExp::Str(k) => literal(*k),
-        PExp::Load(_) => unreachable!("memory is not compiled"),
-    }
+        PExp::Load(a) => match load(a, st, m)? {
+            V::P(x) => x,
+            V::I(_) => unreachable!("an ill-typed load"),
+        },
+    })
 }
 
 fn eval(e: &Exp, st: &State, m: Mode) -> Result<i128, Fault> {
@@ -89,8 +176,11 @@ fn eval(e: &Exp, st: &State, m: Mode) -> Result<i128, Fault> {
                 BinOp::Ne => (x != y) as i128,
             }
         }
-        Exp::PtrEq(p, q) => (peval(p, st) == peval(q, st)) as i128,
-        Exp::Load(_) => unreachable!("memory is not compiled"),
+        Exp::PtrEq(p, q) => (peval(p, st, m)? == peval(q, st, m)?) as i128,
+        Exp::Load(a) => match load(a, st, m)? {
+            V::I(x) => wrap(x as i128, m),
+            V::P(_) => unreachable!("an ill-typed load"),
+        },
     })
 }
 
@@ -102,8 +192,17 @@ fn exec(s: &Stm, st: &mut State, m: Mode) -> Result<(), Fault> {
             st.regs.insert(*t, v as i64);
         }
         Stm::PMove(x, p) => {
-            let v = peval(p, st);
+            let v = peval(p, st, m)?;
             st.ptrs.insert(*x, v);
+        }
+        Stm::Store(a, v) => {
+            // the place first, then the value
+            let (b, k) = eval_addr(a, st, m)?;
+            let x = match v {
+                Arg::Int(e) => V::I(eval(e, st, m)? as i64),
+                Arg::Ptr(p) => V::P(peval(p, st, m)?),
+            };
+            st.mem.get_mut(&b).unwrap().words[k] = x;
         }
         Stm::Seq(a, b) => {
             exec(a, st, m)?;
@@ -120,6 +219,47 @@ fn exec(s: &Stm, st: &mut State, m: Mode) -> Result<(), Fault> {
 enum LlvmEnd {
     Fault(Fault),
     Undefined(&'static str),
+}
+
+/// The word that `getelementptr inbounds i8, ptr p, iW off` points to: in
+/// the object `p` points into (its provenance), at the offset there.  An
+/// access outside that object, or not aligned to the word size, is
+/// undefined.
+fn access(
+    st: &State,
+    p: u64,
+    off: i128,
+    m: Mode,
+) -> Result<(u64, usize), LlvmEnd> {
+    let s = word_size(m) as i128;
+    let found = st
+        .bytes
+        .iter()
+        .find(|(b, o)| **b <= p && p < **b + o.len() as u64);
+    let Some((&b, o)) = found else {
+        return Err(LlvmEnd::Undefined("no object at the pointer"));
+    };
+    let at = (p - b) as i128 + off;
+    if at < 0 || at + s > o.len() as i128 {
+        return Err(LlvmEnd::Undefined("outside the object"));
+    }
+    if (b as i128 + at) % s != 0 {
+        return Err(LlvmEnd::Undefined("misaligned"));
+    }
+    Ok((b, at as usize))
+}
+
+/// The `W / 8` bytes at `at` of object `b`, little-endian, unsigned.
+fn read_bytes(st: &State, b: u64, at: usize, m: Mode) -> u64 {
+    let o = &st.bytes[&b];
+    (0..word_size(m)).fold(0, |v, j| v | (o[at + j] as u64) << (8 * j))
+}
+
+fn write_bytes(st: &mut State, b: u64, at: usize, v: u64, m: Mode) {
+    let o = st.bytes.get_mut(&b).unwrap();
+    for j in 0..word_size(m) {
+        o[at + j] = (v >> (8 * j)) as u8;
+    }
 }
 
 fn run_llvm(is: &[Instr], st: &mut State, m: Mode) -> Result<(), LlvmEnd> {
@@ -203,10 +343,26 @@ fn run_llvm(is: &[Instr], st: &mut State, m: Mode) -> Result<(), LlvmEnd> {
                 let t = pval(st, a) == pval(st, b);
                 st.regs.insert(d, t as i64);
             }
-            Instr::Load(..)
-            | Instr::PLoad(..)
-            | Instr::Store(..)
-            | Instr::PStore(..) => unreachable!("memory is not compiled"),
+            Instr::Load(d, p, off) => {
+                let (b, at) = access(st, pval(st, p), val(st, off), m)?;
+                let v = wrap(read_bytes(st, b, at, m) as i128, m);
+                st.regs.insert(d, v as i64);
+            }
+            Instr::PLoad(d, p, off) => {
+                let (b, at) = access(st, pval(st, p), val(st, off), m)?;
+                let v = read_bytes(st, b, at, m);
+                st.ptrs.insert(d, v);
+            }
+            Instr::Store(p, off, v) => {
+                let (b, at) = access(st, pval(st, p), val(st, off), m)?;
+                let x = val(st, v) as u64;
+                write_bytes(st, b, at, x, m);
+            }
+            Instr::PStore(p, off, v) => {
+                let (b, at) = access(st, pval(st, p), val(st, off), m)?;
+                let x = pval(st, v);
+                write_bytes(st, b, at, x, m);
+            }
         }
     }
     Ok(())
@@ -419,6 +575,278 @@ fn pointers_are_moved_and_compared() {
         let ts: Vec<i128> = (0..4).map(|t| read(&st, t, m)).collect();
         assert_eq!(ts, [1, 0, 1, 0]);
         assert_eq!((read_ptr(&st, 1), read_ptr(&st, 2)), (literal(0), 0));
+    }
+}
+
+// ----- memory ----------------------------------------------------------------
+
+/// The types of the memory programs: record type 0 `{int, int, 0}` (a
+/// list), array type 1 of `int` and array type 2 of records.  Pointer
+/// temporaries 0 and 1 are records, 2 an array of `int`, 3 an array of
+/// records.
+fn heap_cert() -> Cert {
+    Cert {
+        shapes: vec![
+            Shape::Record(vec![Ty::Int, Ty::Int, Ty::Ref(0)]),
+            Shape::Array(Ty::Int),
+            Shape::Array(Ty::Ref(0)),
+        ],
+        funs: vec![],
+        main: vec![Ty::Ref(0), Ty::Ref(0), Ty::Ref(1), Ty::Ref(2)],
+    }
+}
+
+/// Put blocks `objs` in both memories, laid out for LLVM.
+fn put_blocks(st: &mut State, objs: Vec<Obj>, m: Mode) {
+    for (j, o) in objs.into_iter().enumerate() {
+        let b = block_addr(j as u64);
+        st.bytes.insert(b, layout(&o, m));
+        st.mem.insert(b, o);
+    }
+}
+
+/// A start state with a heap of the types of `heap_cert`: records in
+/// blocks 0 to 2, an array of integers in block 3 and one of records in
+/// block 4, of random lengths and contents.  The pointer temporaries point
+/// to blocks of their types, or are `nil`.
+fn gen_heap_init(r: &mut Rng, m: Mode) -> State {
+    let mut st = gen_init(r);
+    let rec = |r: &mut Rng| {
+        if r.below(3) == 0 {
+            0
+        } else {
+            block_addr(r.below(3))
+        }
+    };
+    let int = |r: &mut Rng| wrap(VALUES[r.below(9) as usize] as i128, m) as i64;
+    let mut objs = Vec::new();
+    for _ in 0..3 {
+        let words = vec![V::I(int(r)), V::I(int(r)), V::P(rec(r))];
+        objs.push(Obj {
+            array: false,
+            words,
+        });
+    }
+    let n = r.below(4);
+    let words = (0..n).map(|_| V::I(int(r))).collect();
+    objs.push(Obj { array: true, words });
+    let n = r.below(3);
+    let words = (0..n).map(|_| V::P(rec(r))).collect();
+    objs.push(Obj { array: true, words });
+    put_blocks(&mut st, objs, m);
+    for (x, b) in [(0, rec(r)), (1, rec(r)), (2, 3), (3, 4)] {
+        let p = if x < 2 {
+            b
+        } else if r.below(5) == 0 {
+            0
+        } else {
+            block_addr(b)
+        };
+        st.ptrs.insert(x, p);
+    }
+    st
+}
+
+/// An index: mostly near the bounds of a small array, sometimes a random
+/// temporary.
+fn gen_index(r: &mut Rng) -> Exp {
+    match r.below(4) {
+        0 => Exp::Temp(r.below(4) as u32),
+        _ => Exp::Const(r.below(5) as i64 - 1),
+    }
+}
+
+/// A pointer to a record.
+fn gen_rec(r: &mut Rng, depth: u32) -> PExp {
+    match if depth == 0 { 0 } else { r.below(4) } {
+        0 | 1 => PExp::Temp(r.below(2) as u32),
+        2 => PExp::Load(Box::new(Addr::Field(gen_rec(r, depth - 1), 2))),
+        _ => PExp::Load(Box::new(Addr::Elem(PExp::Temp(3), gen_index(r)))),
+    }
+}
+
+/// A pointer to a record, or `nil`.
+fn gen_rec_or_nil(r: &mut Rng, depth: u32) -> PExp {
+    if r.below(4) == 0 {
+        PExp::Nil
+    } else {
+        gen_rec(r, depth)
+    }
+}
+
+/// An integer expression that reads memory.
+fn gen_mexp(r: &mut Rng, depth: u32) -> Exp {
+    match if depth == 0 { r.below(2) } else { r.below(6) } {
+        0 => Exp::Const(VALUES[r.below(9) as usize]),
+        1 => Exp::Temp(r.below(4) as u32),
+        2 => {
+            let k = r.below(2) as u32;
+            Exp::Load(Box::new(Addr::Field(gen_rec(r, 1), k)))
+        }
+        3 => Exp::Load(Box::new(Addr::Elem(PExp::Temp(2), gen_index(r)))),
+        // `nil = nil` is not well-typed: the right one is a record
+        4 => {
+            Exp::PtrEq(Box::new(gen_rec_or_nil(r, 1)), Box::new(gen_rec(r, 1)))
+        }
+        _ => Exp::BinOp(
+            OPS[r.below(8) as usize],
+            Box::new(gen_mexp(r, depth - 1)),
+            Box::new(gen_mexp(r, depth - 1)),
+        ),
+    }
+}
+
+/// A straight-line statement that reads and writes memory.
+fn gen_mstm(r: &mut Rng, depth: u32) -> Stm {
+    match if depth == 0 { r.below(6) } else { r.below(8) } {
+        0 => Stm::Move(r.below(4) as u32, gen_mexp(r, 2)),
+        1 => Stm::PMove(r.below(2) as u32, gen_rec_or_nil(r, 1)),
+        2 => {
+            let a = Addr::Field(gen_rec(r, 1), r.below(2) as u32);
+            Stm::Store(a, Arg::Int(gen_mexp(r, 1)))
+        }
+        3 => {
+            let a = Addr::Field(gen_rec(r, 1), 2);
+            Stm::Store(a, Arg::Ptr(gen_rec_or_nil(r, 1)))
+        }
+        4 => {
+            let a = Addr::Elem(PExp::Temp(2), gen_index(r));
+            Stm::Store(a, Arg::Int(gen_mexp(r, 1)))
+        }
+        5 => {
+            let a = Addr::Elem(PExp::Temp(3), gen_index(r));
+            Stm::Store(a, Arg::Ptr(gen_rec_or_nil(r, 1)))
+        }
+        _ => seq(gen_mstm(r, depth - 1), gen_mstm(r, depth - 1)),
+    }
+}
+
+/// The IR's memory, laid out, is LLVM's.
+fn same_heap(ir: &State, ll: &State, m: Mode) -> bool {
+    ir.mem.iter().all(|(b, o)| ll.bytes[b] == layout(o, m))
+}
+
+#[test]
+fn random_memory_blocks_match_the_ir() {
+    let mut r = Rng(0x3e3_0123_5eed_0001);
+    let cert = heap_cert();
+    let (mut ok, mut faults) = (0, 0);
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..3000 {
+        let m = MODES[r.below(4) as usize];
+        let s = gen_mstm(&mut r, 3);
+        // the theorem is about well-typed programs
+        assert!(check_stm(&s, &cert, 3, &cert.main), "{s:?}");
+        let block = compile_block(&s, m).expect("compiles");
+        for _ in 0..3 {
+            let init = gen_heap_init(&mut r, m);
+            let (mut ir, mut ll) = (init.clone(), init.clone());
+            let want = exec(&s, &mut ir, m);
+            let got = run_llvm(&block.instrs, &mut ll, m);
+            match want {
+                Ok(()) => {
+                    ok += 1;
+                    assert_eq!(got, Ok(()), "{m:?} {s:?}");
+                    for t in 0..block.base {
+                        assert_eq!(read(&ir, t, m), read(&ll, t, m), "{s:?}");
+                        assert_eq!(read_ptr(&ir, t), read_ptr(&ll, t), "{s:?}");
+                    }
+                    assert!(same_heap(&ir, &ll, m), "{m:?} {s:?}");
+                }
+                Err(f) => {
+                    faults += 1;
+                    seen.insert(format!("{f:?}"));
+                    assert_eq!(got, Err(LlvmEnd::Fault(f)), "{m:?} {s:?}");
+                }
+            }
+        }
+    }
+    assert!(ok > 2000 && faults > 1000, "{ok} ok, {faults} faults");
+    for f in ["Nil", "Bounds"] {
+        assert!(seen.contains(f), "no {f} fault: {seen:?}");
+    }
+}
+
+#[test]
+fn memory_faults_come_in_the_ir_order() {
+    use BinOp::*;
+    let (t, c, x) = (Exp::Temp, Exp::Const, PExp::Temp);
+    let elem = |p: PExp, i: Exp| Addr::Elem(p, i);
+    let ld = |a: Addr| Exp::Load(Box::new(a));
+    let div0 = || bin(Div, c(1), c(0));
+    // x0.f2
+    let next = || PExp::Load(Box::new(Addr::Field(x(0), 2)));
+    let cases = [
+        // element 1 of x2 = [7, 8]
+        (Stm::Move(0, ld(elem(x(2), c(1)))), Ok(8)),
+        (Stm::Move(0, ld(elem(x(2), c(2)))), Err(Fault::Bounds)),
+        (Stm::Move(0, ld(elem(x(2), c(-1)))), Err(Fault::Bounds)),
+        // x1 is nil
+        (Stm::Move(0, ld(Addr::Field(x(1), 0))), Err(Fault::Nil)),
+        // x3 is nil: the index first, then the nil check
+        (
+            Stm::PMove(0, PExp::Load(Box::new(elem(x(3), div0())))),
+            Err(Fault::DivByZero),
+        ),
+        (
+            Stm::PMove(0, PExp::Load(Box::new(elem(x(3), c(0))))),
+            Err(Fault::Nil),
+        ),
+        // the place before the value
+        (
+            Stm::Store(elem(x(2), c(5)), Arg::Int(div0())),
+            Err(Fault::Bounds),
+        ),
+        (
+            Stm::Store(elem(x(2), c(0)), Arg::Int(div0())),
+            Err(Fault::DivByZero),
+        ),
+        // a store, then a load of the same place
+        (
+            seq(
+                Stm::Store(elem(x(2), c(0)), Arg::Int(c(42))),
+                Stm::Move(0, ld(elem(x(2), t(1)))),
+            ),
+            Ok(42),
+        ),
+        // x0.f2 := x0;  t0 := x0.f2.f1
+        (
+            seq(
+                Stm::Store(Addr::Field(x(0), 2), Arg::Ptr(x(0))),
+                Stm::Move(0, ld(Addr::Field(next(), 1))),
+            ),
+            Ok(20),
+        ),
+    ];
+    let cert = heap_cert();
+    for (s, want) in cases {
+        assert!(check_stm(&s, &cert, 0, &cert.main), "{s:?}");
+        for m in MODES {
+            let mut st = State::default();
+            let rec = Obj {
+                array: false,
+                words: vec![V::I(10), V::I(20), V::P(0)],
+            };
+            let arr = Obj {
+                array: true,
+                words: vec![V::I(7), V::I(8)],
+            };
+            put_blocks(&mut st, vec![rec, arr], m);
+            st.ptrs.insert(0, block_addr(0));
+            st.ptrs.insert(2, block_addr(1));
+            let mut ir = st.clone();
+            let block = compile_block(&s, m).expect("compiles");
+            let got = run_llvm(&block.instrs, &mut st, m);
+            assert_eq!(exec(&s, &mut ir, m), want.map(|_| ()), "{s:?}");
+            match want {
+                Ok(v) => {
+                    assert_eq!(got, Ok(()), "{m:?} {s:?}");
+                    assert_eq!(read(&st, 0, m), v, "{m:?} {s:?}");
+                    assert!(same_heap(&ir, &st, m), "{m:?} {s:?}");
+                }
+                Err(f) => assert_eq!(got, Err(LlvmEnd::Fault(f)), "{s:?}"),
+            }
+        }
     }
 }
 

@@ -23,8 +23,8 @@
 //!   with a machine state of its own
 //! - [`layout`]: how a machine state represents a state of the IR: the
 //!   layout of blocks in the heap by their types, and agreement
-//! - [`codegen`]: translation from the IR to that model: expressions and
-//!   straight-line code to basic blocks
+//! - [`codegen`]: translation from the IR to that model: expressions,
+//!   loads and stores, and straight-line code to basic blocks
 //! - [`cfg`]: translation of structured control flow (`If`, `While`,
 //!   `Break`) to a control-flow graph of those blocks
 //!
