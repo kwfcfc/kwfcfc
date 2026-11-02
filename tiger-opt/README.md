@@ -427,11 +427,13 @@ does it. Arithmetic carries no `nsw`, so it wraps.
 | `Br`, `CondBr`    | `br`, and `icmp ne 0` + `br i1` (block terminators)  |
 | `Ret`             | `ret` (block terminator)                             |
 
-A `Call` of a runtime function follows the library's specification,
-which is trusted. Strings are laid out the same way in the heap and in the
-IR's memory, as bytes, so for the `Sys` and `Lib` functions it is the
-IR's `rt_call` on the heap (`lrt_call`). The allocation functions make
-blocks as the layout has them: `alloc_record(n)` a block of `n` words
+A `Call` of a runtime function follows the runtime's contract,
+`rt_contract`, which is trusted: the library's specification, with the
+room rule below. Strings are laid out the same way in the heap and in the
+IR's memory, as bytes, so for the `Sys` and `Lib` functions the
+specification is the IR's `rt_call` on the heap (`lrt_call`). The
+allocation functions make blocks as the layout has them:
+`alloc_record(n)` a block of `n` words
 whose contents are unspecified (an uninterpreted `junk`, so the proofs
 hold whatever the runtime leaves there, and it need not clear them), and
 `init_array(n, v)` and `init_array_ptr(n, p)` the length and then `n`
@@ -719,5 +721,5 @@ against its certificate.
   (`RUNTIME_SPEC.md` §6).
 - The trusted base is Verus/Z3, the `vstd` axioms, the claim that
   `src/sem.rs` describes the intended semantics, the model of LLVM in
-  `src/lir.rs`, and the claim that the runtime implements its
-  specification there (`lrt_call` and the allocator's room).
+  `src/lir.rs`, and the claim that the runtime implements its contract
+  there (`rt_contract`).

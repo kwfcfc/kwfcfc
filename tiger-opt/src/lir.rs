@@ -566,6 +566,44 @@ pub open spec fn put(st: LState, d: Option<LDst>, r: Option<Val>) -> LRes {
     }
 }
 
+/// How the runtime ends a call: it returns, maybe with a value, leaving
+/// the heap, the world and the room as given, or it ends the program.
+pub enum RtOut {
+    Ret(Option<Val>, Heap, World, nat),
+    Fault(Fault, World),
+    Exit(int, World),
+    /// No room for the object the function makes.
+    OutOfMemory(World),
+}
+
+/// **The runtime's contract**: what runtime function `f` does to the
+/// values `vs` of its operands, the heap `h`, the world `wd` and the
+/// `room` bytes left.  It is `lrt_call`, with the bytes of the object it
+/// makes, if any, taken from the room, or `OutOfMemory` if there are not
+/// enough.  Code generation trusts it (`call_step`); the runtime library
+/// implements it (`RUNTIME_SPEC.md`).
+pub open spec fn rt_contract(
+    f: LRt,
+    vs: Seq<Val>,
+    h: Heap,
+    wd: World,
+    room: nat,
+    w: Width,
+) -> RtOut {
+    match lrt_call(f, vs, h, wd, w) {
+        RtRes::Ret(r, h2, wd2) => {
+            let sz = new_bytes(h, h2, w);
+            if sz > room {
+                RtOut::OutOfMemory(wd2)
+            } else {
+                RtOut::Ret(r, h2, wd2, (room - sz) as nat)
+            }
+        },
+        RtRes::Fault(e, wd2) => RtOut::Fault(e, wd2),
+        RtRes::Exit(c, wd2) => RtOut::Exit(c, wd2),
+    }
+}
+
 /// `st` with the heap, the world and the room a call leaves.
 pub open spec fn after_call(
     st: LState,
@@ -576,8 +614,8 @@ pub open spec fn after_call(
     LState { ints: st.ints, ptrs: st.ptrs, heap: h, world: wd, room }
 }
 
-/// `call` of `f` on the operands `args`, its result to `d`.  The new
-/// object, if any, takes its bytes from `room`.
+/// `call` of `f` on the operands `args`, its result to `d`: the runtime's
+/// contract on the operands' values, the heap, the world and the room.
 ///
 /// Opaque, as `word_at` is, so that proofs about other instructions do not
 /// reason about the runtime: `step` mentions it.
@@ -592,17 +630,14 @@ pub open spec fn call_step(
     if larg_sorts(args) != lrt_params(f) {
         LRes::UB
     } else {
-        match lrt_call(f, larg_vals(args, st, w), st.heap, st.world, w) {
-            RtRes::Ret(r, h2, wd) => {
-                let sz = new_bytes(st.heap, h2, w);
-                if sz > st.room {
-                    LRes::OutOfMemory(wd)
-                } else {
-                    put(after_call(st, h2, wd, (st.room - sz) as nat), d, r)
-                }
+        let vs = larg_vals(args, st, w);
+        match rt_contract(f, vs, st.heap, st.world, st.room, w) {
+            RtOut::Ret(r, h2, wd, room2) => {
+                put(after_call(st, h2, wd, room2), d, r)
             },
-            RtRes::Fault(e, wd) => LRes::Fault(e, wd),
-            RtRes::Exit(c, wd) => LRes::Exit(c, wd),
+            RtOut::Fault(e, wd) => LRes::Fault(e, wd),
+            RtOut::Exit(c, wd) => LRes::Exit(c, wd),
+            RtOut::OutOfMemory(wd) => LRes::OutOfMemory(wd),
         }
     }
 }
