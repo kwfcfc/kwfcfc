@@ -1,10 +1,13 @@
 //! Verified translation from the IR to the LLVM model (`lir`).
 //!
 //! This part covers expressions of both sorts, loads included, and
-//! straight-line statements (`Nop`, `Move`, `PMove`, `Store`, `Seq`), which
-//! become one basic block.  The proof shows that the block computes what
-//! the IR computes, faults where the IR faults, and never reaches LLVM's
-//! undefined behaviour.  Calls and the runtime library come later.
+//! straight-line statements (`Nop`, `Move`, `PMove`, `Store`, `Seq`, and
+//! `RtCall` of the `Sys` and `Lib` functions), which become one basic
+//! block.  The proof shows that the block computes what the IR computes,
+//! faults or exits where the IR does, in the same world, and never reaches
+//! LLVM's undefined behaviour; or that it runs out of memory, with a
+//! prefix of the IR's events.  Calls of Tiger functions and the `Alloc`
+//! functions come later.
 //!
 //! A field or an element (`Addr`) is found by code that computes the
 //! pointer, then for an element the index, checks for `nil` and, for an
@@ -13,6 +16,13 @@
 //! (`addr_code_ok`): `k * S` for field `k`, `(i + 1) * S` for element `i`,
 //! where `S = W / 8`.  A load or a store then uses that word, which holds
 //! what the IR's place holds (`layout.rs`).
+//!
+//! A runtime call (`RtCall`) is the code for its arguments, left to right
+//! (`args_code_ok`), then a `call` with their operands, whose result goes
+//! straight to the register of the IR's temporary.  The runtime does on
+//! the heap what it does on the IR's memory (`layout::lemma_lib_same`), so
+//! the states still agree after it, for the heap typing extended with the
+//! new string, if any.
 //!
 //! The IR's temporaries are the registers below `base`, integer temporary
 //! `t` in integer register `t` and pointer temporary `x` in pointer
@@ -106,11 +116,11 @@ pub open spec fn args_below(a: Args, n: Reg) -> bool
     }
 }
 
-/// No result, or an integer temporary below `n`.
+/// No result, or a temporary below `n`.
 pub open spec fn dst_below(d: Option<Dst>, n: Reg) -> bool {
     match d {
         Some(Dst::Int(t)) => t < n,
-        Some(Dst::Ptr(_)) => false,
+        Some(Dst::Ptr(x)) => x < n,
         None => true,
     }
 }
@@ -444,7 +454,7 @@ proof fn rule_guard(
         is[k] == Instr::Guard(c, f),
     ensures
         run(from(is, k), st, w) == if opd_val(c, st, w) != 0 {
-            LRes::Fault(f)
+            LRes::Fault(f, st.world)
         } else {
             run(from(is, k + 1), st, w)
         },
@@ -458,7 +468,7 @@ proof fn rule_guard(
 /// `st`:
 ///
 /// - if `r` is a value `v`:  `{ st } is { o = v, same_below(st, ·, n) }`
-/// - if `r` is a fault `f`:  `{ st } is { fault f }`
+/// - if `r` is a fault `f`:  `{ st } is { fault f }`, in `st`'s world
 ///
 /// Either way the code has no undefined behaviour.
 pub open spec fn computes(
@@ -475,7 +485,7 @@ pub open spec fn computes(
             &&& opd_val(o, run(is, st, w)->Ok_0, w) == v
             &&& same_below(st, run(is, st, w)->Ok_0, n, w)
         },
-        Ev::Err(f) => run(is, st, w) == LRes::Fault(f),
+        Ev::Err(f) => run(is, st, w) == LRes::Fault(f, st.world),
     }
 }
 
@@ -533,7 +543,7 @@ pub open spec fn pcomputes(
             &&& popd_val(o, run(is, st, w)->Ok_0) == x
             &&& same_below(st, run(is, st, w)->Ok_0, n, w)
         },
-        PEv::Err(f) => run(is, st, w) == LRes::Fault(f),
+        PEv::Err(f) => run(is, st, w) == LRes::Fault(f, st.world),
     }
 }
 
@@ -602,7 +612,7 @@ pub open spec fn finds(
                 == Some(lay_loc(c, ht, l))
             &&& same_below(st, st2, n, w)
         },
-        LEv::Err(f) => run(is, st, w) == LRes::Fault(f),
+        LEv::Err(f) => run(is, st, w) == LRes::Fault(f, st.world),
     }
 }
 
@@ -1269,7 +1279,7 @@ proof fn lemma_nil_code(po: POpd, z: Reg, n: Reg, st: LState, w: Width) -> (st2:
         z >= n,
     ensures
         popd_val(po, st) is Null ==> run(nil_seq(po, z), st, w)
-            == LRes::Fault(Fault::Nil),
+            == LRes::Fault(Fault::Nil, st.world),
         popd_val(po, st) is Ref ==> {
             &&& run(nil_seq(po, z), st, w) == LRes::Ok(st2)
             &&& popd_val(po, st2) == popd_val(po, st)
@@ -1387,7 +1397,10 @@ proof fn lemma_bounds_code(
         ({
             let v = opd_val(oi, st, w);
             let c = bounds_seq(po, oi, d, w);
-            &&& !(0 <= v < len) ==> run(c, st, w) == LRes::Fault(Fault::Bounds)
+            &&& !(0 <= v < len) ==> run(c, st, w) == LRes::Fault(
+                Fault::Bounds,
+                st.world,
+            )
             &&& 0 <= v < len ==> {
                 &&& run(c, st, w) == LRes::Ok(st2)
                 &&& opd_val(Opd::Reg((d + 4) as Reg), st2, w) == (v + 1)
@@ -2436,9 +2449,663 @@ pub fn compile_exp(e: &Exp, base: Reg, n: Reg, mode: Mode) -> (r: Option<
     }
 }
 
+// ===== argument lists ===================================================
+
+/// The operand `a` is below `n`.
+pub open spec fn larg_below(a: LArg, n: Reg) -> bool {
+    match a {
+        LArg::Int(o) => opd_below(o, n),
+        LArg::Ptr(p) => popd_below(p, n),
+    }
+}
+
+pub open spec fn largs_below(os: Seq<LArg>, n: Reg) -> bool {
+    forall|k: int| 0 <= k < os.len() ==> #[trigger] larg_below(os[k], n)
+}
+
+/// Argument `x` is well-typed.
+pub open spec fn arg_ok(x: Arg, c: Cert, n: nat, g: Seq<Ty>) -> bool {
+    match x {
+        Arg::Int(e) => exp_ok(e, c, n, g),
+        Arg::Ptr(p) => p_ok(p, c, n, g),
+    }
+}
+
+/// Every argument of `a` is well-typed.
+pub open spec fn args_ok(a: Args, c: Cert, n: nat, g: Seq<Ty>) -> bool
+    decreases a,
+{
+    match a {
+        Args::Nil => true,
+        Args::Cons(x, r) => arg_ok(x, c, n, g) && args_ok(*r, c, n, g),
+    }
+}
+
+/// The Hoare triple of code that computes arguments, for one start state
+/// `st`:
+///
+/// - if `r` is the values `vs`:  `{ st } is { os = vs, same_below(st, ·, n) }`
+/// - if `r` is a fault `f`:      `{ st } is { fault f }`, in `st`'s world
+pub open spec fn args_run(
+    is: Seq<Instr>,
+    st: LState,
+    os: Seq<LArg>,
+    r: Evs,
+    n: Reg,
+    w: Width,
+) -> bool {
+    match r {
+        Evs::Vals(vs) => {
+            &&& run(is, st, w) is Ok
+            &&& larg_vals(os, run(is, st, w)->Ok_0, w) == vs
+            &&& same_below(st, run(is, st, w)->Ok_0, n, w)
+        },
+        Evs::Err(f) => run(is, st, w) == LRes::Fault(f, st.world),
+    }
+}
+
+/// From every machine state that agrees below `base` with a state of the
+/// IR in which the arguments `a` are well-typed, `is` computes them, left
+/// to right, into the operands `os` and keeps the registers below `n`.
+pub open spec fn args_computes(
+    a: Args,
+    is: Seq<Instr>,
+    os: Seq<LArg>,
+    base: Reg,
+    n: Reg,
+    mode: Mode,
+) -> bool {
+    let w = mode.width;
+    forall|cert: Cert, lits: nat, g: Seq<Ty>, ht: HeapTys, env: Env,
+        st: LState|
+        #![trigger agree(cert, lits, g, ht, env, st, base, w)]
+        args_ok(a, cert, lits, g) && agree(cert, lits, g, ht, env, st, base, w)
+            ==> args_run(is, st, os, eval_args(a, env, mode), n, w)
+}
+
+/// `is` computes the arguments `a` into the operands `os`, one each, of
+/// the arguments' sorts (`args_computes`); the temporaries of `a` are below
+/// `base`, and the scratch registers from `n` up to `n2`.
+pub open spec fn args_code_ok(
+    a: Args,
+    is: Seq<Instr>,
+    os: Seq<LArg>,
+    base: Reg,
+    n: Reg,
+    n2: Reg,
+    mode: Mode,
+) -> bool {
+    &&& base <= n <= n2
+    &&& largs_below(os, n2)
+    &&& larg_sorts(os) == arg_sorts(a)
+    &&& args_computes(a, is, os, base, n, mode)
+}
+
+/// `is` computes argument `x` into the operand `o` of its sort.
+pub open spec fn arg_code_ok(
+    x: Arg,
+    is: Seq<Instr>,
+    o: LArg,
+    base: Reg,
+    n: Reg,
+    n2: Reg,
+    mode: Mode,
+) -> bool {
+    match (x, o) {
+        (Arg::Int(e), LArg::Int(oe)) => {
+            exp_code_ok(e, is, oe, base, n, n2, mode)
+        },
+        (Arg::Ptr(p), LArg::Ptr(op)) => {
+            pexp_code_ok(p, is, op, base, n, n2, mode)
+        },
+        _ => false,
+    }
+}
+
+/// No arguments need no code.
+proof fn lemma_nil_args_code(base: Reg, n: Reg, mode: Mode)
+    requires
+        base <= n,
+    ensures
+        args_code_ok(Args::Nil, Seq::empty(), Seq::empty(), base, n, n, mode),
+{
+    let w = mode.width;
+    let none = Seq::<Instr>::empty();
+    reveal(eval_args);
+    assert(larg_sorts(Seq::empty()) =~= arg_sorts(Args::Nil));
+    assert forall|cert: Cert, lits: nat, g: Seq<Ty>, ht: HeapTys, env: Env,
+        st: LState|
+        #![trigger agree(cert, lits, g, ht, env, st, base, w)]
+        args_ok(Args::Nil, cert, lits, g) && agree(
+            cert,
+            lits,
+            g,
+            ht,
+            env,
+            st,
+            base,
+            w,
+        ) implies args_run(
+        none,
+        st,
+        Seq::empty(),
+        eval_args(Args::Nil, env, mode),
+        n,
+        w,
+    ) by {
+        assert(larg_vals(Seq::empty(), st, w) =~= Seq::<Val>::empty());
+        lemma_same_refl(st, n, w);
+    }
+}
+
+/// The code for `x, r`, for one start state: the code for `x`, then for
+/// the rest, which keeps `x`'s operand, as for `a op b`.
+proof fn lemma_cons_args_at(
+    x: Arg,
+    r: Args,
+    ix: Seq<Instr>,
+    ir: Seq<Instr>,
+    o: LArg,
+    os: Seq<LArg>,
+    base: Reg,
+    n: Reg,
+    n1: Reg,
+    n2: Reg,
+    mode: Mode,
+    cert: Cert,
+    lits: nat,
+    g: Seq<Ty>,
+    ht: HeapTys,
+    env: Env,
+    st: LState,
+)
+    requires
+        arg_code_ok(x, ix, o, base, n, n1, mode),
+        args_code_ok(r, ir, os, base, n1, n2, mode),
+        args_ok(Args::Cons(x, Box::new(r)), cert, lits, g),
+        agree(cert, lits, g, ht, env, st, base, mode.width),
+    ensures
+        args_run(
+            ix + ir,
+            st,
+            seq![o] + os,
+            eval_args(Args::Cons(x, Box::new(r)), env, mode),
+            n,
+            mode.width,
+        ),
+{
+    let w = mode.width;
+    reveal(eval_args);
+    lemma_run_append(ix, ir, st, w);
+    // { arg_ok(x) }: the code for x computes it
+    match x {
+        Arg::Int(e) => {
+            assert(computes(ix, st, o->Int_0, eval(e, env, mode), n, w));
+        },
+        Arg::Ptr(p) => {
+            assert(pcomputes(ix, st, o->Ptr_0, peval(p, env, mode), n, w));
+        },
+    }
+    if let VEv::Val(v) = eval_arg(x, env, mode) {
+        let s1 = run(ix, st, w)->Ok_0;
+        // { o = v, same_below(st, ·, n) }: still agrees with env
+        lemma_same_mono(st, s1, n, base, w);
+        lemma_agree_same(cert, lits, g, ht, env, st, s1, base, w);
+        assert(args_run(ir, s1, os, eval_args(r, env, mode), n1, w));
+        if let Evs::Vals(vs) = eval_args(r, env, mode) {
+            let s2 = run(ir, s1, w)->Ok_0;
+            // { o = v (it is below n1), os = vs, same_below(st, ·, n) }
+            assert(larg_val(o, s2, w) == v) by {
+                match o {
+                    LArg::Int(Opd::Reg(q)) => {
+                        assert(read_reg(s1, q, w) == read_reg(s2, q, w));
+                    },
+                    LArg::Ptr(POpd::Reg(q)) => {
+                        assert(read_preg(s1, q) == read_preg(s2, q));
+                    },
+                    _ => {},
+                }
+            }
+            assert(larg_vals(seq![o] + os, s2, w) =~= seq![v] + vs);
+            lemma_same_mono(s1, s2, n1, n, w);
+            lemma_same_trans(st, s1, s2, n, w);
+        }
+    }
+}
+
+/// The code for `x, r`: the code for `x`, then for the rest.
+proof fn lemma_cons_args_code(
+    x: Arg,
+    r: Args,
+    ix: Seq<Instr>,
+    ir: Seq<Instr>,
+    o: LArg,
+    os: Seq<LArg>,
+    base: Reg,
+    n: Reg,
+    n1: Reg,
+    n2: Reg,
+    mode: Mode,
+)
+    requires
+        arg_code_ok(x, ix, o, base, n, n1, mode),
+        args_code_ok(r, ir, os, base, n1, n2, mode),
+    ensures
+        args_code_ok(
+            Args::Cons(x, Box::new(r)),
+            ix + ir,
+            seq![o] + os,
+            base,
+            n,
+            n2,
+            mode,
+        ),
+{
+    let w = mode.width;
+    let a = Args::Cons(x, Box::new(r));
+    let (is, all) = (ix + ir, seq![o] + os);
+    assert(larg_sorts(all) =~= arg_sorts(a));
+    assert forall|k: int| 0 <= k < all.len() implies #[trigger] larg_below(
+        all[k],
+        n2,
+    ) by {
+        if k > 0 {
+            assert(all[k] == os[k - 1]);
+        }
+    }
+    assert forall|cert: Cert, lits: nat, g: Seq<Ty>, ht: HeapTys, env: Env,
+        st: LState|
+        #![trigger agree(cert, lits, g, ht, env, st, base, w)]
+        args_ok(a, cert, lits, g) && agree(cert, lits, g, ht, env, st, base, w)
+        implies args_run(is, st, all, eval_args(a, env, mode), n, w) by {
+        lemma_cons_args_at(
+            x, r, ix, ir, o, os, base, n, n1, n2, mode, cert, lits, g, ht, env,
+            st,
+        );
+    }
+}
+
+pub struct ArgsCode {
+    pub instrs: Vec<Instr>,
+    /// The operands that hold the arguments' values.
+    pub opds: Vec<LArg>,
+    /// First scratch register not used.
+    pub next: Reg,
+}
+
+/// Compile the arguments `a`, whose temporaries are below `base`, left to
+/// right, with scratch registers from `n` up; `None` if registers run out.
+pub fn compile_args(a: &Args, base: Reg, n: Reg, mode: Mode) -> (r: Option<
+    ArgsCode,
+>)
+    requires
+        args_below(*a, base),
+        base <= n,
+    ensures
+        r matches Some(c) ==> args_code_ok(
+            *a,
+            c.instrs@,
+            c.opds@,
+            base,
+            n,
+            c.next,
+            mode,
+        ),
+    decreases *a,
+{
+    match a {
+        Args::Nil => {
+            proof {
+                lemma_nil_args_code(base, n, mode);
+            }
+            let (instrs, opds) = (Vec::new(), Vec::new());
+            proof {
+                assert(instrs@ =~= Seq::<Instr>::empty());
+                assert(opds@ =~= Seq::<LArg>::empty());
+            }
+            Some(ArgsCode { instrs, opds, next: n })
+        },
+        Args::Cons(x, r) => {
+            let (ix, o, n1) = match x {
+                Arg::Int(e) => {
+                    let ce = compile_exp(e, base, n, mode)?;
+                    (ce.instrs, LArg::Int(ce.opd), ce.next)
+                },
+                Arg::Ptr(p) => {
+                    let cp = compile_pexp(p, base, n, mode)?;
+                    (cp.instrs, LArg::Ptr(cp.opd), cp.next)
+                },
+            };
+            proof {
+                assert(arg_code_ok(*x, ix@, o, base, n, n1, mode));
+            }
+            let cr = compile_args(r, base, n1, mode)?;
+            proof {
+                lemma_cons_args_code(
+                    *x,
+                    **r,
+                    ix@,
+                    cr.instrs@,
+                    o,
+                    cr.opds@,
+                    base,
+                    n,
+                    n1,
+                    cr.next,
+                    mode,
+                );
+                assert(*a == Args::Cons(*x, Box::new(**r)));
+            }
+            let ghost (is_all, os_all) = (ix@ + cr.instrs@, seq![o] + cr.opds@);
+            let mut is = ix;
+            let mut ir = cr.instrs;
+            is.append(&mut ir);
+            let mut os = Vec::new();
+            os.push(o);
+            let mut or = cr.opds;
+            os.append(&mut or);
+            proof {
+                assert(is@ =~= is_all);
+                assert(os@ =~= os_all);
+            }
+            Some(ArgsCode { instrs: is, opds: os, next: cr.next })
+        },
+    }
+}
+
+// ===== runtime calls ====================================================
+
+/// The function code generation calls for runtime function `f`: the same
+/// one, for `Sys` and `Lib`.  (The `Alloc` functions are expanded.)
+pub open spec fn lrt_of(f: Rt) -> Option<LRt> {
+    match f {
+        Rt::Sys(g) => Some(LRt::Sys(g)),
+        Rt::Lib(g) => Some(LRt::Lib(g)),
+        Rt::Alloc(_) => None,
+    }
+}
+
+/// The register a call's result goes to: that of the temporary.
+pub open spec fn ldst_of(d: Option<Dst>) -> Option<LDst> {
+    match d {
+        Some(Dst::Int(t)) => Some(LDst::Int(t)),
+        Some(Dst::Ptr(x)) => Some(LDst::Ptr(x)),
+        None => None,
+    }
+}
+
+/// Arguments of the types `str_tys(ss)`, those of a `Sys` or `Lib`
+/// function, are well-typed, and of the sorts `ss`.
+proof fn lemma_str_args_ok(a: Args, ss: Seq<Sort>, c: Cert, n: nat, g: Seq<Ty>)
+    requires
+        args_have(a, str_tys(ss), c, n, g),
+    ensures
+        args_ok(a, c, n, g),
+        arg_sorts(a) == ss,
+    decreases a,
+{
+    match a {
+        Args::Nil => {
+            assert(arg_sorts(a) =~= ss);
+        },
+        Args::Cons(x, r) => {
+            // { x has type str_ty(ss[0]): an integer, or a string }
+            assert(str_tys(ss)[0] == str_ty(ss[0]));
+            assert(str_tys(ss).drop_first() =~= str_tys(ss.drop_first()));
+            lemma_str_args_ok(*r, ss.drop_first(), c, n, g);
+            assert(arg_sorts(a) =~= ss);
+        },
+    }
+}
+
+/// Argument `k` of values of the types `str_tys(ss)`, read as a pointer,
+/// is `nil` or a string.
+proof fn lemma_ptr_arg_str(ht: HeapTys, vs: Seq<Val>, ss: Seq<Sort>, k: int)
+    requires
+        vals_have(ht, vs, str_tys(ss)),
+    ensures
+        ptr_arg(vs, k) is Null || val_has(
+            ht,
+            Val::Ptr(ptr_arg(vs, k)),
+            Ty::Str,
+        ),
+{
+    if 0 <= k < vs.len() {
+        assert(val_has(ht, vs[k], str_tys(ss)[k]));
+    }
+}
+
+/// `call` of the `Sys` or `Lib` function `f`, on operands that hold the
+/// values `vs` of its parameters' types, from a machine state that agrees
+/// with the IR's: it ends as the IR's call does.
+///
+/// The runtime reads the same strings in the heap, so it returns the same
+/// result, faults or exits the same way, and leaves the same new string,
+/// if any; then the states agree for the heap typing extended with it.  Or
+/// there is no room for the string, and the program ends with the events of
+/// the IR's call.
+proof fn lemma_call_at(
+    d: Option<Dst>,
+    f: Rt,
+    lf: LRt,
+    ov: Vec<LArg>,
+    vs: Seq<Val>,
+    base: Reg,
+    mode: Mode,
+    cert: Cert,
+    lits: nat,
+    g: Seq<Ty>,
+    ht: HeapTys,
+    env: Env,
+    st: LState,
+)
+    requires
+        lrt_of(f) == Some(lf),
+        dst_has(d, rt_res_ty(f), g),
+        vals_have(ht, vs, str_tys(rt_params(f))),
+        larg_sorts(ov@) == rt_params(f),
+        larg_vals(ov@, st, mode.width) == vs,
+        agree(cert, lits, g, ht, env, st, base, mode.width),
+    ensures
+        ends_as(
+            rt_exec(f, d, vs, env, mode.width),
+            step(Instr::Call(ldst_of(d), lf, ov), st, mode.width),
+            cert,
+            lits,
+            g,
+            ht,
+            base,
+            mode.width,
+        ),
+{
+    let w = mode.width;
+    let (m, h) = (env.mem, st.heap);
+    reveal(call_step);
+    // { the strings the runtime reads are the same in the heap }
+    let ss = rt_params(f);
+    lemma_ptr_arg_str(ht, vs, ss, 0);
+    lemma_ptr_arg_str(ht, vs, ss, 1);
+    lemma_str_same(cert, ht, m, h, w, ptr_arg(vs, 0));
+    lemma_str_same(cert, ht, m, h, w, ptr_arg(vs, 1));
+    // so it does on the heap what it does on the IR's memory
+    lemma_lib_same(f, vs, m, h, env.world, w);
+    let ht2 = lemma_lib_has(f, d, vs, env, mode, cert, lits, g, ht);
+    if let RtRes::Ret(r, m2, w2) = rt_call(f, vs, m, env.world, w) {
+        let h2 = heap_after(m, m2, h);
+        let sz = new_bytes(h, h2, w);
+        let env2 = after(env, m2, w2);
+        lemma_give(env2, d, r);
+        if sz <= st.room {
+            // { the heap lays out the IR's memory, the new string too }
+            if m2.next > m.next {
+                lemma_rel_alloc(cert, ht, m, h, w, m2.blocks[m.next], Ty::Str);
+            }
+            let s2 = after_call(st, h2, w2, (st.room - sz) as nat);
+            lemma_agree_after(
+                cert,
+                lits,
+                g,
+                ht,
+                ht2,
+                env,
+                st,
+                m2,
+                h2,
+                w2,
+                (st.room - sz) as nat,
+                base,
+                w,
+            );
+            // { agree(env2, s2) for ht2 };  then the result to d
+            match d {
+                Some(Dst::Int(t)) => {
+                    let v = r->Some_0->Int_0;
+                    lemma_agree_set(
+                        cert,
+                        lits,
+                        g,
+                        ht2,
+                        env2,
+                        s2,
+                        t,
+                        v,
+                        base,
+                        w,
+                    );
+                    let (e3, s3) = (set_temp(env2, t, v), set_reg(s2, t, v));
+                    assert(agree(cert, lits, g, ht2, e3, s3, base, w));
+                },
+                Some(Dst::Ptr(x)) => {
+                    let p = r->Some_0->Ptr_0;
+                    lemma_agree_set_ptr(
+                        cert,
+                        lits,
+                        g,
+                        ht2,
+                        env2,
+                        s2,
+                        x,
+                        p,
+                        base,
+                        w,
+                    );
+                    let (e3, s3) = (set_ptr(env2, x, p), set_preg(s2, x, p));
+                    assert(agree(cert, lits, g, ht2, e3, s3, base, w));
+                },
+                None => {
+                    assert(agree(cert, lits, g, ht2, env2, s2, base, w));
+                },
+            }
+        }
+        // otherwise out of memory, with the world the IR's call leaves
+    }
+}
+
+/// A runtime call, for one start state: the code for the arguments, then
+/// the `call`.
+proof fn lemma_rtcall_code_at(
+    d: Option<Dst>,
+    f: Rt,
+    lf: LRt,
+    a: Args,
+    ia: Seq<Instr>,
+    ov: Vec<LArg>,
+    base: Reg,
+    n2: Reg,
+    mode: Mode,
+    cert: Cert,
+    lits: nat,
+    g: Seq<Ty>,
+    ht: HeapTys,
+    env: Env,
+    st: LState,
+    fuel: nat,
+    fs: Seq<Fun>,
+)
+    requires
+        lrt_of(f) == Some(lf),
+        args_code_ok(a, ia, ov@, base, base, n2, mode),
+        stm_ok(Stm::RtCall(d, f, a), cert, lits, g),
+        agree(cert, lits, g, ht, env, st, base, mode.width),
+    ensures
+        stm_code_ok_at(
+            Stm::RtCall(d, f, a),
+            ia + seq![Instr::Call(ldst_of(d), lf, ov)],
+            base,
+            mode,
+            cert,
+            lits,
+            g,
+            ht,
+            env,
+            st,
+            fuel,
+            fs,
+        ),
+{
+    let w = mode.width;
+    let call = seq![Instr::Call(ldst_of(d), lf, ov)];
+    let ts = str_tys(rt_params(f));
+    lemma_run_append(ia, call, st, w);
+    // { the arguments have the types of f's parameters, and their sorts }
+    lemma_str_args_ok(a, rt_params(f), cert, lits, g);
+    assert(args_run(ia, st, ov@, eval_args(a, env, mode), base, w));
+    // a fault in the arguments: the IR's, in st's world, which is env's
+    if let Evs::Vals(vs) = eval_args(a, env, mode) {
+        let s1 = run(ia, st, w)->Ok_0;
+        // { ov = vs }: still agrees with env
+        lemma_agree_same(cert, lits, g, ht, env, st, s1, base, w);
+        lemma_args_has(a, ts, cert, lits, g, ht, env, mode);
+        lemma_run_one(call[0], s1, w);
+        lemma_call_at(d, f, lf, ov, vs, base, mode, cert, lits, g, ht, env, s1);
+    }
+}
+
+/// `RtCall(d, f, a)` of a `Sys` or `Lib` function: the code for the
+/// arguments, then a `call` with their operands, its result to the
+/// register of `d`.
+proof fn lemma_rtcall_code(
+    d: Option<Dst>,
+    f: Rt,
+    lf: LRt,
+    a: Args,
+    ia: Seq<Instr>,
+    ov: Vec<LArg>,
+    base: Reg,
+    n2: Reg,
+    mode: Mode,
+)
+    requires
+        lrt_of(f) == Some(lf),
+        args_code_ok(a, ia, ov@, base, base, n2, mode),
+    ensures
+        stm_code_ok(
+            Stm::RtCall(d, f, a),
+            ia + seq![Instr::Call(ldst_of(d), lf, ov)],
+            base,
+            mode,
+        ),
+{
+    let w = mode.width;
+    let s = Stm::RtCall(d, f, a);
+    let is = ia + seq![Instr::Call(ldst_of(d), lf, ov)];
+    assert forall|cert: Cert, lits: nat, g: Seq<Ty>, ht: HeapTys, env: Env,
+        st: LState, f2: nat, fs: Seq<Fun>|
+        stm_ok(s, cert, lits, g) && agree(cert, lits, g, ht, env, st, base, w)
+        implies #[trigger] stm_code_ok_at(
+        s, is, base, mode, cert, lits, g, ht, env, st, f2, fs,
+    ) by {
+        lemma_rtcall_code_at(
+            d, f, lf, a, ia, ov, base, n2, mode, cert, lits, g, ht, env, st,
+            f2, fs,
+        );
+    }
+}
+
 // ===== straight-line statements =========================================
 
-/// Statements without control flow: they compile to one basic block.
+/// Statements without control flow: they compile to one basic block.  A
+/// runtime call is one instruction (a `call` is not a terminator).
 pub open spec fn straight(s: Stm) -> bool
     decreases s,
 {
@@ -2447,14 +3114,15 @@ pub open spec fn straight(s: Stm) -> bool
         Stm::Move(_, _) => true,
         Stm::PMove(_, _) => true,
         Stm::Store(_, _) => true,
+        Stm::RtCall(_, f, _) => lrt_of(f) is Some,
         Stm::Seq(a, b) => straight(*a) && straight(*b),
         _ => false,
     }
 }
 
 /// Statements that compile to a control-flow graph (`cfg.rs`):
-/// straight-line code, `If`, `While` and `Break`.  Calls, the runtime
-/// library and memory come later.
+/// straight-line code, `If`, `While` and `Break`.  Calls of Tiger
+/// functions and of the `Alloc` functions come later.
 pub open spec fn cfg_stm(s: Stm) -> bool
     decreases s,
 {
@@ -2463,6 +3131,7 @@ pub open spec fn cfg_stm(s: Stm) -> bool
         Stm::Move(_, _) => true,
         Stm::PMove(_, _) => true,
         Stm::Store(_, _) => true,
+        Stm::RtCall(_, f, _) => lrt_of(f) is Some,
         Stm::Break(_) => true,
         Stm::Seq(a, b) => cfg_stm(*a) && cfg_stm(*b),
         Stm::If(_, a, b) => cfg_stm(*a) && cfg_stm(*b),
@@ -2484,6 +3153,18 @@ pub proof fn lemma_straight_cfg_stm(s: Stm)
     }
 }
 
+/// The function code generation calls for `f`, if it calls one.
+pub fn lrt_of_exec(f: Rt) -> (r: Option<LRt>)
+    ensures
+        r == lrt_of(f),
+{
+    match f {
+        Rt::Sys(g) => Some(LRt::Sys(g)),
+        Rt::Lib(g) => Some(LRt::Lib(g)),
+        Rt::Alloc(_) => None,
+    }
+}
+
 pub fn is_straight(s: &Stm) -> (r: bool)
     ensures
         r == straight(*s),
@@ -2493,6 +3174,7 @@ pub fn is_straight(s: &Stm) -> (r: bool)
         Stm::Nop | Stm::Move(_, _) | Stm::PMove(_, _) | Stm::Store(_, _) => {
             true
         },
+        Stm::RtCall(_, f, _) => lrt_of_exec(*f).is_some(),
         Stm::Seq(a, b) => is_straight(a) && is_straight(b),
         _ => false,
     }
@@ -2507,9 +3189,46 @@ pub fn is_cfg_stm(s: &Stm) -> (r: bool)
         Stm::Nop | Stm::Move(_, _) | Stm::PMove(_, _) | Stm::Store(_, _) => {
             true
         },
+        Stm::RtCall(_, f, _) => lrt_of_exec(*f).is_some(),
         Stm::Break(_) => true,
         Stm::Seq(a, b) | Stm::If(_, a, b) => is_cfg_stm(a) && is_cfg_stm(b),
         Stm::While(_, b) => is_cfg_stm(b),
+        _ => false,
+    }
+}
+
+/// `r` is the end for want of room for an object, with events that are a
+/// prefix of `evs`.
+pub open spec fn oom_within(r: LRes, evs: Seq<Event>) -> bool {
+    r matches LRes::OutOfMemory(wd) && prefix(wd.events, evs)
+}
+
+/// The machine's result `r` ends as the IR's outcome `o` does, for a heap
+/// typing that extends `ht`:
+///
+/// - `o` ends normally in `env2`:  `r` is a state that agrees with `env2`;
+/// - `o` faults or exits:          `r` does the same, in the same world;
+///
+/// or `r` runs out of memory, with a prefix of `o`'s events.  Straight-line
+/// code neither breaks nor times out.
+pub open spec fn ends_as(
+    o: Outcome,
+    r: LRes,
+    cert: Cert,
+    lits: nat,
+    g: Seq<Ty>,
+    ht: HeapTys,
+    base: Reg,
+    w: Width,
+) -> bool {
+    ||| oom_within(r, events_of(o))
+    ||| match o {
+        Outcome::Done(env2) => {
+            &&& r is Ok
+            &&& agree_grown(cert, lits, g, ht, env2, r->Ok_0, base, w)
+        },
+        Outcome::Fault(e, wd) => r == LRes::Fault(e, wd),
+        Outcome::Exit(c, wd) => r == LRes::Exit(c, wd),
         _ => false,
     }
 }
@@ -2518,10 +3237,11 @@ pub fn is_cfg_stm(s: &Stm) -> (r: bool)
 /// which `s` is well-typed, a heap typing `ht`, and a state `env` of the
 /// IR and a machine state `st` that agree below `base`:
 ///
-/// - if `s` ends in `env2`:   `{ st } is { agree_grown(env2, ·) }`
-/// - if `s` faults with `f`:  `{ st } is { fault f }`
+/// - if `s` ends in `env2`:      `{ st } is { agree_grown(env2, ·) }`
+/// - if `s` faults or exits:     `{ st } is { the same, in the same world }`
 ///
-/// Straight-line code neither breaks, exits nor times out.
+/// or `{ st } is { out of memory, with a prefix of the IR's events }`
+/// (`ends_as`).
 pub open spec fn stm_code_ok_at(
     s: Stm,
     is: Seq<Instr>,
@@ -2537,23 +3257,16 @@ pub open spec fn stm_code_ok_at(
     fs: Seq<Fun>,
 ) -> bool {
     let w = mode.width;
-    match exec(s, env, f, mode, fs) {
-        Outcome::Done(env2) => {
-            &&& run(is, st, w) is Ok
-            &&& agree_grown(
-                cert,
-                lits,
-                g,
-                ht,
-                env2,
-                run(is, st, w)->Ok_0,
-                base,
-                w,
-            )
-        },
-        Outcome::Fault(e, _) => run(is, st, w) == LRes::Fault(e),
-        _ => false,
-    }
+    ends_as(
+        exec(s, env, f, mode, fs),
+        run(is, st, w),
+        cert,
+        lits,
+        g,
+        ht,
+        base,
+        w,
+    )
 }
 
 pub open spec fn stm_code_ok(
@@ -2980,7 +3693,17 @@ proof fn lemma_seq_code(
         assert(stm_code_ok_at(
             a, ia, base, mode, cert, lits, g, ht, env, st, f, fs,
         ));
-        if let Outcome::Done(env1) = exec(a, env, f, mode, fs) {
+        let oa = exec(a, env, f, mode, fs);
+        if run(ia, st, w) is OutOfMemory {
+            // { out of memory, with a prefix of a's events }, which lead
+            // to those of `a; b`
+            if let Outcome::Done(env1) = oa {
+                let wd = run(ia, st, w)->OutOfMemory_0;
+                let ob = exec(b, env1, f, mode, fs);
+                lemma_events_grow(b, env1, f, mode, fs);
+                lemma_prefix_trans(wd.events, env1.world.events, events_of(ob));
+            }
+        } else if let Outcome::Done(env1) = oa {
             let s1 = run(ia, st, w)->Ok_0;
             // { agree(env1, ·) for a heap typing ht1 that extends ht }
             let ht1 = choose|ht1: HeapTys|
@@ -2989,13 +3712,16 @@ proof fn lemma_seq_code(
                 b, ib, base, mode, cert, lits, g, ht1, env1, s1, f, fs,
             ));
             if let Outcome::Done(env2) = exec(b, env1, f, mode, fs) {
-                let s2 = run(ib, s1, w)->Ok_0;
-                // { agree(env2, ·) for a heap typing ht2 that extends ht1 }
-                let ht2 = choose|ht2: HeapTys|
-                    grows(ht1, ht2)
-                        && agree(cert, lits, g, ht2, env2, s2, base, w);
-                lemma_grows_trans(ht, ht1, ht2);
-                assert(agree(cert, lits, g, ht2, env2, s2, base, w));
+                if run(ib, s1, w) is Ok {
+                    let s2 = run(ib, s1, w)->Ok_0;
+                    // { agree(env2, ·) for a heap typing ht2 that extends
+                    //   ht1 }
+                    let ht2 = choose|ht2: HeapTys|
+                        grows(ht1, ht2)
+                            && agree(cert, lits, g, ht2, env2, s2, base, w);
+                    lemma_grows_trans(ht, ht1, ht2);
+                    assert(agree(cert, lits, g, ht2, env2, s2, base, w));
+                }
             }
         }
     }
@@ -3115,6 +3841,29 @@ pub fn compile_stm(s: &Stm, base: Reg, mode: Mode) -> (r: Option<Vec<Instr>>)
             }
             Some(is)
         },
+        Stm::RtCall(d, f, a) => {
+            // `straight` leaves out the `Alloc` functions
+            let lf = lrt_of_exec(*f)?;
+            let ca = compile_args(a, base, base, mode)?;
+            let ld = match d {
+                Some(Dst::Int(t)) => Some(LDst::Int(*t)),
+                Some(Dst::Ptr(x)) => Some(LDst::Ptr(*x)),
+                None => None,
+            };
+            let ghost ia = ca.instrs@;
+            let ov = ca.opds;
+            proof {
+                lemma_rtcall_code(*d, *f, lf, *a, ia, ov, base, ca.next, mode);
+                assert(ld == ldst_of(*d));
+            }
+            let ghost all = ia + seq![Instr::Call(ld, lf, ov)];
+            let mut is = ca.instrs;
+            is.push(Instr::Call(ld, lf, ov));
+            proof {
+                assert(is@ =~= all);
+            }
+            Some(is)
+        },
         _ => None,
     }
 }
@@ -3205,6 +3954,37 @@ fn exp_bound(e: &Exp) -> (r: Option<Reg>)
     }
 }
 
+/// A register bound for the temporaries of `x`.
+fn arg_bound(x: &Arg) -> (r: Option<Reg>)
+    ensures
+        r matches Some(n) ==> arg_below(*x, n),
+{
+    match x {
+        Arg::Int(e) => exp_bound(e),
+        Arg::Ptr(p) => pexp_bound(p),
+    }
+}
+
+/// A register bound for the temporaries of `a`.
+fn args_bound(a: &Args) -> (r: Option<Reg>)
+    ensures
+        r matches Some(n) ==> args_below(*a, n),
+    decreases *a,
+{
+    match a {
+        Args::Nil => Some(0),
+        Args::Cons(x, rest) => {
+            let (y, z) = (arg_bound(x)?, args_bound(rest)?);
+            let m = max_reg(y, z);
+            proof {
+                lemma_arg_below_mono(*x, y, m);
+                lemma_args_below_mono(**rest, z, m);
+            }
+            Some(m)
+        },
+    }
+}
+
 /// A register bound for the temporaries of `s`, if `s` compiles to a
 /// control-flow graph.
 pub fn stm_bound(s: &Stm) -> (r: Option<Reg>)
@@ -3282,6 +4062,22 @@ pub fn stm_bound(s: &Stm) -> (r: Option<Reg>)
             }
             Some(m)
         },
+        Stm::RtCall(d, _, a) => {
+            let x = args_bound(a)?;
+            let t = match d {
+                Some(Dst::Int(t)) => *t,
+                Some(Dst::Ptr(t)) => *t,
+                None => 0,
+            };
+            if t == u32::MAX {
+                return None;
+            }
+            let m = max_reg(x, t + 1);
+            proof {
+                lemma_args_below_mono(*a, x, m);
+            }
+            Some(m)
+        },
         _ => Some(0),
     }
 }
@@ -3311,9 +4107,10 @@ pub fn compile_block(s: &Stm, mode: Mode) -> (r: Option<Block>)
 /// **Correctness of the block.**  Let the statement be well-typed under
 /// certificate `cert`, and let the machine start in a state that agrees
 /// with the IR's under heap typing `ht`.  Then the block never has
-/// undefined behaviour; it ends in a state that agrees with the IR's end
-/// state, for a heap typing that extends `ht`, or faults with the same
-/// error.
+/// undefined behaviour.  It ends in a state that agrees with the IR's end
+/// state, for a heap typing that extends `ht`, or faults or exits as the
+/// IR does, in the same world; or the runtime has no room for an object,
+/// and the block ends with a prefix of the IR's events.
 pub proof fn theorem_block_correct(
     s: Stm,
     b: Block,
@@ -3337,9 +4134,25 @@ pub proof fn theorem_block_correct(
             let ir = exec(s, env, f, mode, fs);
             let ll = run(b.instrs@, st, w);
             &&& ll != LRes::UB
-            &&& ir matches Outcome::Done(env2) ==> ll matches LRes::Ok(st2)
-                && agree_grown(cert, lits, g, ht, env2, st2, b.base, w)
-            &&& ir matches Outcome::Fault(x, _) ==> ll == LRes::Fault(x)
+            &&& ll matches LRes::OutOfMemory(wd) ==> prefix(
+                wd.events,
+                events_of(ir),
+            )
+            &&& ir matches Outcome::Done(env2) ==> ll is OutOfMemory || (ll
+                matches LRes::Ok(st2) && agree_grown(
+                cert,
+                lits,
+                g,
+                ht,
+                env2,
+                st2,
+                b.base,
+                w,
+            ))
+            &&& ir matches Outcome::Fault(x, wd) ==> ll is OutOfMemory || ll
+                == LRes::Fault(x, wd)
+            &&& ir matches Outcome::Exit(c, wd) ==> ll is OutOfMemory || ll
+                == LRes::Exit(c, wd)
         }),
 {
     assert(stm_code_ok_at(

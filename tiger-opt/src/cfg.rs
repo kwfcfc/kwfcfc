@@ -26,6 +26,11 @@
 //! IR ends, the graph ends the same way with enough fuel.  So the two also
 //! diverge together.
 //!
+//! The graph may also run out of memory, where the runtime has no room
+//! for an object.  It does so only at a point the IR's run gets to, so its
+//! events then are a prefix of the IR's (`ooms_after`); `lemma_cfg` says
+//! which of the two it proves.
+//!
 //! As in `codegen.rs`, the run starts from a machine state that agrees
 //! with a well-typed state of the IR, under a certificate and a heap
 //! typing; `lemma_cfg` carries the heap typing along and returns the one
@@ -210,18 +215,36 @@ pub open spec fn reaches(
         )
 }
 
-/// From block `e` in state `st`, the code faults with `x` given fuel `k`
-/// or more.
-pub open spec fn faults_after(
+/// From block `e` in state `st`, the code ends with `r` (a fault or an
+/// `exit`) given fuel `k` or more.
+pub open spec fn ends_after(
     bs: Seq<BasicBlock>,
     e: Label,
     st: LState,
     k: nat,
-    x: Fault,
+    r: CRes,
     w: Width,
 ) -> bool {
-    forall|g: nat|
-        g >= k ==> #[trigger] run_cfg(bs, e, st, g, w) == CRes::Fault(x)
+    forall|g: nat| g >= k ==> #[trigger] run_cfg(bs, e, st, g, w) == r
+}
+
+/// `r` is the end for want of room for an object, with events that are a
+/// prefix of `evs`.
+pub open spec fn cres_oom(r: CRes, evs: Seq<Event>) -> bool {
+    r matches CRes::OutOfMemory(wd) && prefix(wd.events, evs)
+}
+
+/// From block `e` in state `st`, the code runs out of memory given fuel
+/// `k` or more, with events that are a prefix of `evs`.
+pub open spec fn ooms_after(
+    bs: Seq<BasicBlock>,
+    e: Label,
+    st: LState,
+    k: nat,
+    evs: Seq<Event>,
+    w: Width,
+) -> bool {
+    forall|g: nat| g >= k ==> cres_oom(#[trigger] run_cfg(bs, e, st, g, w), evs)
 }
 
 /// From block `e` in state `st`, the code runs out of fuel `f` or less.
@@ -238,7 +261,8 @@ pub open spec fn times_out(
 
 /// The code from block `e`, started in `st`, goes where the IR outcome `o`
 /// with fuel `f` says: it reaches `next` (or `brk[n]`) after `k` jumps in
-/// state `st2`, faults the same way, or runs out of fuel `f` or less.
+/// state `st2`, faults or exits the same way, in the same world, or runs
+/// out of fuel `f` or less.
 pub open spec fn follows(
     o: Outcome,
     bs: Seq<BasicBlock>,
@@ -257,10 +281,13 @@ pub open spec fn follows(
             &&& n < brk.len()
             &&& reaches(bs, e, st, k, brk[n as int], st2, w)
         },
-        Outcome::Fault(x, _) => faults_after(bs, e, st, k, x, w),
+        Outcome::Fault(x, wd) => {
+            ends_after(bs, e, st, k, CRes::Fault(x, wd), w)
+        },
+        Outcome::Exit(c, wd) => {
+            ends_after(bs, e, st, k, CRes::Exit(c, wd), w)
+        },
         Outcome::Timeout(_) => times_out(bs, e, st, f, w),
-        // no runtime call is compiled yet
-        Outcome::Exit(_, _) => false,
     }
 }
 
@@ -371,6 +398,94 @@ proof fn lemma_reaches_timeout(
     }
 }
 
+/// After `k1` jumps from `e` to `m`, the code from `m` ends with `r`; then
+/// so does the code from `e`, `k1` jumps later.
+proof fn lemma_ends_after(
+    bs: Seq<BasicBlock>,
+    e: Label,
+    st: LState,
+    k1: nat,
+    m: Label,
+    st1: LState,
+    k: nat,
+    r: CRes,
+    w: Width,
+)
+    requires
+        reaches(bs, e, st, k1, m, st1, w),
+        ends_after(bs, m, st1, k, r, w),
+    ensures
+        ends_after(bs, e, st, k1 + k, r, w),
+{
+    assert forall|g: nat| g >= k1 + k implies #[trigger] run_cfg(
+        bs,
+        e,
+        st,
+        g,
+        w,
+    ) == r by {
+        let g1 = (g - k1) as nat;
+        assert(run_cfg(bs, e, st, g, w) == run_cfg(bs, m, st1, g1, w));
+        assert(run_cfg(bs, m, st1, g1, w) == r);
+    }
+}
+
+/// After `k1` jumps from `e` to `m`, the code from `m` runs out of memory;
+/// then so does the code from `e`, `k1` jumps later.
+proof fn lemma_ooms_after(
+    bs: Seq<BasicBlock>,
+    e: Label,
+    st: LState,
+    k1: nat,
+    m: Label,
+    st1: LState,
+    k: nat,
+    evs: Seq<Event>,
+    w: Width,
+)
+    requires
+        reaches(bs, e, st, k1, m, st1, w),
+        ooms_after(bs, m, st1, k, evs, w),
+    ensures
+        ooms_after(bs, e, st, k1 + k, evs, w),
+{
+    assert forall|g: nat| g >= k1 + k implies cres_oom(
+        #[trigger] run_cfg(bs, e, st, g, w),
+        evs,
+    ) by {
+        let g1 = (g - k1) as nat;
+        assert(run_cfg(bs, e, st, g, w) == run_cfg(bs, m, st1, g1, w));
+        assert(cres_oom(run_cfg(bs, m, st1, g1, w), evs));
+    }
+}
+
+/// Running out of memory with a prefix of `evs` is running out of memory
+/// with a prefix of `evs2`, which `evs` is a prefix of.
+proof fn lemma_ooms_grow(
+    bs: Seq<BasicBlock>,
+    e: Label,
+    st: LState,
+    k: nat,
+    evs: Seq<Event>,
+    evs2: Seq<Event>,
+    w: Width,
+)
+    requires
+        ooms_after(bs, e, st, k, evs, w),
+        prefix(evs, evs2),
+    ensures
+        ooms_after(bs, e, st, k, evs2, w),
+{
+    assert forall|g: nat| g >= k implies cres_oom(
+        #[trigger] run_cfg(bs, e, st, g, w),
+        evs2,
+    ) by {
+        assert(cres_oom(run_cfg(bs, e, st, g, w), evs));
+        let wd = run_cfg(bs, e, st, g, w)->OutOfMemory_0;
+        lemma_prefix_trans(wd.events, evs, evs2);
+    }
+}
+
 /// After `k1` jumps from `e` to `m`, the code from `m` follows `o`; then
 /// the code from `e` follows `o` too, `k1` jumps later, with fuel up to
 /// `f <= f2 + k1`.
@@ -405,32 +520,29 @@ proof fn lemma_follows_after(
             let l = brk[n as int];
             lemma_reaches_trans(bs, e, st, k1, m, st1, k, l, st2, w);
         },
-        Outcome::Fault(x, _) => {
-            assert forall|g: nat| g >= k1 + k implies #[trigger] run_cfg(
-                bs,
-                e,
-                st,
-                g,
-                w,
-            ) == CRes::Fault(x) by {
-                let g1 = (g - k1) as nat;
-                assert(run_cfg(bs, e, st, g, w) == run_cfg(bs, m, st1, g1, w));
-                assert(run_cfg(bs, m, st1, g1, w) == CRes::Fault(x));
-            }
+        Outcome::Fault(x, wd) => {
+            let r = CRes::Fault(x, wd);
+            lemma_ends_after(bs, e, st, k1, m, st1, k, r, w);
+        },
+        Outcome::Exit(c, wd) => {
+            let r = CRes::Exit(c, wd);
+            lemma_ends_after(bs, e, st, k1, m, st1, k, r, w);
         },
         Outcome::Timeout(_) => {
             lemma_reaches_timeout(bs, e, st, k1, m, st1, f2, f, w);
         },
-        Outcome::Exit(_, _) => {},
     }
 }
 
 /// **Blocks that hold code for `s` run as `s` does**: from a machine state
 /// that agrees with the IR's, the run from `e` follows the IR's outcome
 /// with fuel `f` (`follows`), and ends, if the IR's run ends normally or by
-/// a `break`, in a state that agrees with the IR's (`ends_agree`).  The
-/// result is the number of jumps, the state in which the code reaches
-/// `next` or `brk[n]`, and the heap typing it agrees for.
+/// a `break`, in a state that agrees with the IR's (`ends_agree`).  Or, if
+/// the result's last part is `true`, it runs out of memory after a number
+/// of jumps, with a prefix of the IR's events (`ooms_after`).  The result
+/// is the number of jumps, the state in which the code reaches `next` or
+/// `brk[n]`, the heap typing it agrees for, and whether it ran out of
+/// memory.
 pub proof fn lemma_cfg(
     s: Stm,
     bs: Seq<BasicBlock>,
@@ -447,13 +559,21 @@ pub proof fn lemma_cfg(
     st: LState,
     f: nat,
     fs: Seq<Fun>,
-) -> (r: (nat, LState, HeapTys))
+) -> (r: (nat, LState, HeapTys, bool))
     requires
         stm_cfg_ok(s, bs, e, next, brk, base, mode),
         stm_ok(s, cert, lits, g),
         agree(cert, lits, g, ht, env, st, base, mode.width),
     ensures
-        follows(
+        r.3 ==> ooms_after(
+            bs,
+            e,
+            st,
+            r.0,
+            events_of(exec(s, env, f, mode, fs)),
+            mode.width,
+        ),
+        !r.3 ==> follows(
             exec(s, env, f, mode, fs),
             bs,
             e,
@@ -465,7 +585,7 @@ pub proof fn lemma_cfg(
             r.1,
             mode.width,
         ),
-        ends_agree(
+        !r.3 ==> ends_agree(
             exec(s, env, f, mode, fs),
             r.1,
             cert,
@@ -485,19 +605,23 @@ pub proof fn lemma_cfg(
         assert(stm_code_ok_at(
             s, blk.instrs@, base, mode, cert, lits, g, ht, env, st, f, fs,
         ));
+        if run(blk.instrs@, st, w) is OutOfMemory {
+            // out of memory in the block, whatever the fuel
+            return (0, st, ht, true);
+        }
         if let Outcome::Done(env2) = exec(s, env, f, mode, fs) {
             let st2 = run(blk.instrs@, st, w)->Ok_0;
             let ht2 = choose|ht2: HeapTys|
                 grows(ht, ht2) && agree(cert, lits, g, ht2, env2, st2, base, w);
             lemma_jump(bs, e, st, st2, w);
-            return (1, st2, ht2);
+            return (1, st2, ht2, false);
         }
-        return (0, st, ht);
+        return (0, st, ht, false);
     }
     match s {
         Stm::Seq(a, b) => {
             let m = (e as nat + nblocks(*a)) as Label;
-            let (ka, sa, hta) = lemma_cfg(
+            let (ka, sa, hta, oa) = lemma_cfg(
                 *a,
                 bs,
                 e,
@@ -514,9 +638,21 @@ pub proof fn lemma_cfg(
                 f,
                 fs,
             );
-            if let Outcome::Done(env1) = exec(*a, env, f, mode, fs) {
+            let o1 = exec(*a, env, f, mode, fs);
+            if oa {
+                // out of memory in `a`, with a prefix of a's events, which
+                // lead to those of `a; b`
+                if let Outcome::Done(env1) = o1 {
+                    let o2 = exec(*b, env1, f, mode, fs);
+                    lemma_events_grow(*b, env1, f, mode, fs);
+                    let (ev1, ev2) = (events_of(o1), events_of(o2));
+                    lemma_ooms_grow(bs, e, st, ka, ev1, ev2, w);
+                }
+                return (ka, sa, hta, true);
+            }
+            if let Outcome::Done(env1) = o1 {
                 // { at `m` in sa, which agrees with env1 }; then `b`
-                let (kb, sb, htb) = lemma_cfg(
+                let (kb, sb, htb, ob) = lemma_cfg(
                     *b,
                     bs,
                     m,
@@ -534,6 +670,12 @@ pub proof fn lemma_cfg(
                     fs,
                 );
                 let o = exec(*b, env1, f, mode, fs);
+                if ob {
+                    // out of memory in `b`
+                    let ev = events_of(o);
+                    lemma_ooms_after(bs, e, st, ka, m, sa, kb, ev, w);
+                    return (ka + kb, sb, htb, true);
+                }
                 lemma_follows_after(
                     o,
                     bs,
@@ -553,10 +695,11 @@ pub proof fn lemma_cfg(
                 if end_env(o) is Some {
                     lemma_grows_trans(ht, hta, htb);
                 }
-                (ka + kb, sb, htb)
+                (ka + kb, sb, htb, false)
             } else {
-                // a `break`, a fault or a timeout in `a` ends the sequence
-                (ka, sa, hta)
+                // a `break`, a fault, an `exit` or a timeout in `a` ends the
+                // sequence
+                (ka, sa, hta, false)
             }
         },
         Stm::If(cond, a, b) => {
@@ -572,7 +715,7 @@ pub proof fn lemma_cfg(
                 } else {
                     (*b, (e as nat + 1 + nblocks(*a)) as Label)
                 };
-                let (k, st2, ht2) = lemma_cfg(
+                let (k, st2, ht2, osub) = lemma_cfg(
                     sub,
                     bs,
                     l,
@@ -590,6 +733,12 @@ pub proof fn lemma_cfg(
                     fs,
                 );
                 let ob = exec(sub, env, f, mode, fs);
+                if osub {
+                    // out of memory in the branch
+                    let ev = events_of(ob);
+                    lemma_ooms_after(bs, e, st, 1, l, st1, k, ev, w);
+                    return (1 + k, st2, ht2, true);
+                }
                 lemma_follows_after(
                     ob,
                     bs,
@@ -606,10 +755,10 @@ pub proof fn lemma_cfg(
                     st2,
                     w,
                 );
-                (1 + k, st2, ht2)
+                (1 + k, st2, ht2, false)
             } else {
                 // the condition faults
-                (0, st, ht)
+                (0, st, ht, false)
             }
         },
         Stm::While(cond, b) => {
@@ -624,11 +773,11 @@ pub proof fn lemma_cfg(
                 if v == 0 || f == 0 {
                     // the loop ends in st1, or runs out of fuel
                     assert(grows(ht, ht));
-                    return (1, st1, ht);
+                    return (1, st1, ht, false);
                 }
                 // { at the body, in st1 }
                 let f1 = (f - 1) as nat;
-                let (kb, sb, htb) = lemma_cfg(
+                let (kb, sb, htb, oom) = lemma_cfg(
                     *b,
                     bs,
                     lb,
@@ -645,7 +794,21 @@ pub proof fn lemma_cfg(
                     f1,
                     fs,
                 );
-                match exec(*b, env, f1, mode, fs) {
+                let ob = exec(*b, env, f1, mode, fs);
+                if oom {
+                    // out of memory in the body, with a prefix of its
+                    // events, which lead to the loop's
+                    let ev = events_of(ob);
+                    lemma_ooms_after(bs, e, st, 1, lb, st1, kb, ev, w);
+                    if let Outcome::Done(env1) = ob {
+                        let or = exec(s, env1, f1, mode, fs);
+                        lemma_events_grow(s, env1, f1, mode, fs);
+                        let ev2 = events_of(or);
+                        lemma_ooms_grow(bs, e, st, 1 + kb, ev, ev2, w);
+                    }
+                    return (1 + kb, sb, htb, true);
+                }
+                match ob {
                     Outcome::Done(env1) => {
                         // { back at `e`, in sb }; then the rest of the loop
                         lemma_reaches_trans(
@@ -660,7 +823,7 @@ pub proof fn lemma_cfg(
                             sb,
                             w,
                         );
-                        let (kr, sr, htr) = lemma_cfg(
+                        let (kr, sr, htr, orest) = lemma_cfg(
                             s,
                             bs,
                             e,
@@ -678,6 +841,13 @@ pub proof fn lemma_cfg(
                             fs,
                         );
                         let or = exec(s, env1, f1, mode, fs);
+                        if orest {
+                            // out of memory in the rest of the loop
+                            let ev = events_of(or);
+                            let k1 = 1 + kb;
+                            lemma_ooms_after(bs, e, st, k1, e, sb, kr, ev, w);
+                            return (1 + kb + kr, sr, htr, true);
+                        }
                         lemma_follows_after(
                             or,
                             bs,
@@ -697,7 +867,7 @@ pub proof fn lemma_cfg(
                         if end_env(or) is Some {
                             lemma_grows_trans(ht, htb, htr);
                         }
-                        (1 + kb + kr, sr, htr)
+                        (1 + kb + kr, sr, htr, false)
                     },
                     Outcome::Break(n, _) => {
                         // `Break(0)` jumps to `next`, `Break(n + 1)` to
@@ -715,9 +885,9 @@ pub proof fn lemma_cfg(
                             sb,
                             w,
                         );
-                        (1 + kb, sb, htb)
+                        (1 + kb, sb, htb, false)
                     },
-                    ob => {
+                    _ => {
                         lemma_follows_after(
                             ob,
                             bs,
@@ -734,11 +904,11 @@ pub proof fn lemma_cfg(
                             sb,
                             w,
                         );
-                        (1 + kb, sb, htb)
+                        (1 + kb, sb, htb, false)
                     },
                 }
             } else {
-                (0, st, ht)
+                (0, st, ht, false)
             }
         },
         Stm::Break(_) => {
@@ -746,9 +916,9 @@ pub proof fn lemma_cfg(
             assert(run(blk.instrs@, st, w) == LRes::Ok(st));
             assert(grows(ht, ht));
             lemma_jump(bs, e, st, st, w);
-            (1, st, ht)
+            (1, st, ht, false)
         },
-        _ => (0, st, ht),
+        _ => (0, st, ht, false),
     }
 }
 
@@ -1111,9 +1281,11 @@ pub fn compile_body(s: &Stm, mode: Mode) -> (r: Option<Cfg>)
 /// the graph never has undefined behaviour.  When it ends with fuel
 /// `fuel`, the IR ends the same way with that fuel: it returns in a state
 /// that agrees with the IR's end state, for a heap typing that extends
-/// `ht`, or faults with the same error.  When the IR ends, the graph ends
-/// the same way with enough fuel, and when the IR runs out of fuel, so
-/// does the graph.
+/// `ht`, or faults or exits as the IR does, in the same world.  When the
+/// IR ends, the graph ends the same way with enough fuel, and when the IR
+/// runs out of fuel, so does the graph.  Either may instead stop because
+/// the runtime has no room for an object; its events are then a prefix of
+/// the IR's.
 pub proof fn theorem_cfg_correct(
     s: Stm,
     c: Cfg,
@@ -1140,15 +1312,48 @@ pub proof fn theorem_cfg_correct(
             // what the graph does with this fuel, the IR does with it
             &&& ll matches CRes::Ret(st2) ==> ir matches Outcome::Done(env2)
                 && agree_grown(cert, lits, g, ht, env2, st2, base, w)
-            &&& ll matches CRes::Fault(x) ==> ir matches Outcome::Fault(y, _)
-                && x == y
-            // what the IR does, the graph does with enough fuel
+            &&& ll matches CRes::Fault(x, wd) ==> ir == Outcome::Fault(x, wd)
+            &&& ll matches CRes::Exit(x, wd) ==> ir == Outcome::Exit(x, wd)
+            &&& ll matches CRes::OutOfMemory(wd) ==> prefix(
+                wd.events,
+                events_of(ir),
+            )
+            // what the IR does, the graph does with enough fuel, unless it
+            // runs out of memory
             &&& ir matches Outcome::Done(env2) ==> exists|f2: nat|
-                #[trigger] run_cfg(bs, 0, st, f2, w) matches CRes::Ret(st2)
-                    && agree_grown(cert, lits, g, ht, env2, st2, base, w)
-            &&& ir matches Outcome::Fault(x, _) ==> exists|f2: nat|
-                #[trigger] run_cfg(bs, 0, st, f2, w) == CRes::Fault(x)
-            &&& ir is Timeout ==> ll is Timeout
+                #[trigger] run_cfg(bs, 0, st, f2, w) is OutOfMemory || (run_cfg(
+                    bs,
+                    0,
+                    st,
+                    f2,
+                    w,
+                ) matches CRes::Ret(st2) && agree_grown(
+                    cert,
+                    lits,
+                    g,
+                    ht,
+                    env2,
+                    st2,
+                    base,
+                    w,
+                ))
+            &&& ir matches Outcome::Fault(x, wd) ==> exists|f2: nat|
+                #[trigger] run_cfg(bs, 0, st, f2, w) is OutOfMemory || run_cfg(
+                    bs,
+                    0,
+                    st,
+                    f2,
+                    w,
+                ) == CRes::Fault(x, wd)
+            &&& ir matches Outcome::Exit(x, wd) ==> exists|f2: nat|
+                #[trigger] run_cfg(bs, 0, st, f2, w) is OutOfMemory || run_cfg(
+                    bs,
+                    0,
+                    st,
+                    f2,
+                    w,
+                ) == CRes::Exit(x, wd)
+            &&& ir is Timeout ==> ll is Timeout || ll is OutOfMemory
         }),
 {
     let w = mode.width;
@@ -1156,7 +1361,7 @@ pub proof fn theorem_cfg_correct(
     let end = nblocks(s) as Label;
     let none = Seq::empty();
     let base = c.base;
-    let (k, st2, ht2) = lemma_cfg(
+    let (k, st2, ht2, oom) = lemma_cfg(
         s,
         bs,
         0,
@@ -1174,7 +1379,18 @@ pub proof fn theorem_cfg_correct(
         fs,
     );
     let r = run_cfg(bs, 0, st, fuel, w);
-    match exec(s, env, fuel, mode, fs) {
+    let ir = exec(s, env, fuel, mode, fs);
+    if oom {
+        // out of memory given fuel k or more, and so with this fuel unless
+        // it runs out of fuel first
+        assert(cres_oom(run_cfg(bs, 0, st, fuel + k, w), events_of(ir)));
+        assert(cres_oom(run_cfg(bs, 0, st, k, w), events_of(ir)));
+        if !(r is Timeout) {
+            lemma_run_cfg_mono(bs, 0, st, fuel, fuel + k, w);
+        }
+        return ;
+    }
+    match ir {
         Outcome::Done(env2) => {
             // { at `end` after k jumps, in st2 }: it returns
             assert(agree(cert, lits, g, ht2, env2, st2, base, w));
@@ -1187,17 +1403,25 @@ pub proof fn theorem_cfg_correct(
                 lemma_run_cfg_mono(bs, 0, st, fuel, fuel + k, w);
             }
         },
-        Outcome::Fault(x, _) => {
-            assert(run_cfg(bs, 0, st, fuel + k, w) == CRes::Fault(x));
-            assert(run_cfg(bs, 0, st, k, w) == CRes::Fault(x));
+        Outcome::Fault(x, wd) => {
+            let e = CRes::Fault(x, wd);
+            assert(run_cfg(bs, 0, st, fuel + k, w) == e);
+            assert(run_cfg(bs, 0, st, k, w) == e);
+            if !(r is Timeout) {
+                lemma_run_cfg_mono(bs, 0, st, fuel, fuel + k, w);
+            }
+        },
+        Outcome::Exit(x, wd) => {
+            let e = CRes::Exit(x, wd);
+            assert(run_cfg(bs, 0, st, fuel + k, w) == e);
+            assert(run_cfg(bs, 0, st, k, w) == e);
             if !(r is Timeout) {
                 lemma_run_cfg_mono(bs, 0, st, fuel, fuel + k, w);
             }
         },
         _ => {
-            // no `break` leaves the statement (`brk` is empty), and no
-            // runtime call is compiled; so it ran out of fuel, and so
-            // does the graph
+            // no `break` leaves the statement (`brk` is empty); so it ran
+            // out of fuel, and so does the graph
             assert(r == CRes::Timeout);
         },
     }

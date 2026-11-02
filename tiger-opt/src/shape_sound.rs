@@ -731,9 +731,21 @@ proof fn lemma_lib_ret(f: Rt, vs: Seq<Val>, m: Mem, w: World, width: Width)
     reveal(rt_call);
 }
 
+/// The heap typing after a `Sys` or `Lib` call that took memory from `m`
+/// to `m2`: its new block, if any, is a string.
+pub open spec fn str_tys_after(ht: HeapTys, m: Mem, m2: Mem) -> HeapTys {
+    if m2.next > m.next {
+        ht.insert(m.next, Ty::Str)
+    } else {
+        ht
+    }
+}
+
 /// A `Sys` or `Lib` call keeps the state typed; a new string has type
-/// `Str`.
-proof fn lemma_lib_has(
+/// `Str`.  When it returns, the state before its result is assigned is
+/// typed too, for the heap typing `str_tys_after` gives, and the result has
+/// the function's result type.
+pub proof fn lemma_lib_has(
     f: Rt,
     d: Option<Dst>,
     vs: Seq<Val>,
@@ -752,6 +764,19 @@ proof fn lemma_lib_has(
         grows(ht, ht2),
         rt_exec(f, d, vs, env, mode.width) matches Outcome::Done(env2)
             ==> state_has(c, n, ht2, env2, g),
+        rt_call(f, vs, env.mem, env.world, mode.width) matches RtRes::Ret(
+            r,
+            m2,
+            w2,
+        ) ==> {
+            &&& ht2 == str_tys_after(ht, env.mem, m2)
+            &&& state_has(c, n, ht2, after(env, m2, w2), g)
+            &&& rt_res_ty(f) matches Some(t) ==> r matches Some(v) && val_has(
+                ht2,
+                v,
+                t,
+            )
+        },
 {
     let m = env.mem;
     lemma_lib_ret(f, vs, m, env.world, mode.width);

@@ -20,9 +20,10 @@ The optimiser is optional. It is proved to produce an IR program
 *equivalent* to its input, so a correct codegen gives LLVM IR with the same
 behaviour whether or not the optimiser runs. Codegen is verified against
 a model of the LLVM subset it emits (`src/lir.rs`). So far it covers
-integer and pointer code, loads and stores of records and arrays, and
-structured control flow, without calls; lowering from the AST does not
-exist yet.
+integer and pointer code, loads and stores of records and arrays,
+structured control flow, and calls of the runtime's `Sys` and `Lib`
+functions, without calls of Tiger functions or of the `Alloc` functions;
+lowering from the AST does not exist yet.
 
 ## The IR
 
@@ -390,7 +391,8 @@ holds for its optimised form too.
 
 `src/lir.rs` models the subset of LLVM IR that codegen emits, following
 the LLVM Language Reference. Its machine state (`LState`) is a type of
-its own: integer and pointer slots, the heap, and the outside world.
+its own: integer and pointer slots, the heap, the outside world, and the
+room the runtime's allocator has left (`room`, in bytes).
 Every register stands for an `alloca` slot of type `iW` or `ptr`, as in
 clang's `-O0` output, and `mem2reg` later turns the slots into SSA
 values. An instruction reads its operands from slots and writes its
@@ -420,8 +422,22 @@ does it. Arithmetic carries no `nsw`, so it wraps.
 | `PtrEq`           | `icmp eq ptr` + `zext`                               |
 | `Load`, `PLoad`   | `getelementptr inbounds i8` + `load iW` / `ptr`      |
 | `Store`, `PStore` | `getelementptr inbounds i8` + `store iW` / `ptr`     |
+| `Call`            | `call` of a runtime function, its result stored to a |
+|                   | slot                                                 |
 | `Br`, `CondBr`    | `br`, and `icmp ne 0` + `br i1` (block terminators)  |
 | `Ret`             | `ret` (block terminator)                             |
+
+A `Call` of a runtime function follows the library's specification,
+which is trusted. Strings are laid out the same way in the heap and in the
+IR's memory, as bytes, so for the `Sys` and `Lib` functions it is the
+IR's `rt_call` on the heap (`lrt_call`). A call that makes a string
+takes its bytes (a length word and the characters) from `room`; if there
+are not enough, the program ends with `OutOfMemory`, as the runtime's
+allocator ends it when its cap is reached. The operands must have the
+sorts of the function's parameters, and the slot for the result the sort
+of its result; otherwise the call would not match the declaration, and
+the model makes it undefined. A fault, an `exit` and `OutOfMemory` keep
+the outside world, so the events before them are observable.
 
 A function is a control-flow graph: basic blocks of instructions, each
 ended by a terminator. `run_cfg` runs it, with a unit of fuel per jump so
@@ -440,7 +456,8 @@ heap lays out the IR's memory, and the outside world is the same. A
 program starts in agreeing states (`lemma_init_agree`).
 
 `src/codegen.rs` translates expressions, and straight-line statements
-(`Nop`, `Move`, `PMove`, `Store`, `Seq`), to one basic block. A pointer
+(`Nop`, `Move`, `PMove`, `Store`, `Seq`, and `RtCall` of the `Sys` and
+`Lib` functions), to one basic block. A pointer
 expression that does not read memory is an operand without code: `nil`
 is `null`, pointer temporary `x` is pointer register `x`, and string
 literal `k` is its global constant. A comparison of pointers is
@@ -466,6 +483,18 @@ then replaces a divisor of `-1` by `1` with `select` before the `sdiv`,
 and selects `0 - x` for `x / -1`. That negation wraps or traps like any
 other overflow, so `sdiv` never meets its undefined cases.
 
+A runtime call is the code for its arguments, left to right, each into
+an operand of its sort (`args_code_ok`), then a `call` with those
+operands, whose result goes straight to the register of the IR's
+temporary. A string the runtime reads has the same characters in the
+heap, as it is laid out as itself (`lemma_str_same`), so the runtime does
+on the heap what it does on the IR's memory: the same result, fault or
+`exit`, the same events, and the same new string, at the same block
+number, since both sides allocate next at the same block
+(`lemma_lib_same`). The states then agree for the heap typing extended
+with the new string, of type `Str` (`lemma_rel_alloc`,
+`lemma_agree_after`, and `lemma_lib_has` for the IR's state).
+
 The proofs are Hoare-style. The correctness of a piece of code is a
 triple (`computes` for operators, `exp_code_ok` for expressions,
 `stm_code_ok` for statements). The triples for IR code hold under every
@@ -473,7 +502,9 @@ certificate under which the code is well-typed, and every heap typing:
 from a machine state that agrees with the IR's, expression code computes
 the IR's value, and statement code ends in a state that agrees with the
 IR's end state, for a heap typing that extends the first (`agree_grown`;
-only allocation will make it grow). Three rules cover single
+a call that makes a string makes it grow), or faults or exits as the IR
+does, in the same world, or runs out of memory with a prefix of the IR's
+events (`ends_as`). Three rules cover single
 instructions: `rule_write` (`{ } i { d = v }`, with every other register,
 the heap and the world unchanged), `rule_write2` (two results) and
 `rule_guard`. Each operator's proof is a proof outline: one rule
@@ -486,7 +517,10 @@ start in a machine state that agrees with the IR's under a heap typing.
 
 - **never has undefined behaviour**;
 - ends in a state that agrees with the IR's end state, for a heap typing
-  that extends the first, or faults with the same error.
+  that extends the first, or faults or exits as the IR does, in the same
+  world;
+- or the runtime has no room for an object, and the block ends with a
+  prefix of the IR's events.
 
 `src/cfg.rs` translates structured statements (`If`, `While`, `Break`
 around straight-line code) to a control-flow graph. The code for a
@@ -499,7 +533,9 @@ hold for a statement, and `compile_cfg` is proved to build blocks of
 which it holds. `lemma_cfg` proves that such blocks run as the statement
 does: from the block where its code starts, they reach the block where
 the next code starts (or the exit of a loop) in a state that agrees with
-the IR's, or fault in the same way, or run out of fuel when the IR does.
+the IR's, or fault or exit in the same way, or run out of fuel when the
+IR does. Or they run out of memory, at a point the IR's run gets to, so
+with a prefix of its events (`ooms_after`); `lemma_cfg` says which.
 
 The IR and the graph need different fuel. A `While` uses fuel per
 iteration and passes the rest to its body, so fuel bounds the iterations
@@ -509,9 +545,12 @@ as above, in a machine state that agrees with the IR's, the graph:
 
 - **never has undefined behaviour**;
 - when it ends with some fuel, the IR ends the same way with that fuel:
-  returns in an agreeing state, or faults with the same error;
+  returns in an agreeing state, or faults or exits as the IR does, in
+  the same world;
 - when the IR ends, ends the same way with enough fuel, and when the IR
   runs out of fuel, runs out of the same fuel;
+- or, instead of any of these, runs out of memory, with a prefix of the
+  IR's events;
 
 so the two also diverge together.
 
@@ -568,6 +607,26 @@ tests, and a hand-written one, fail if a string literal is compiled as
 `null`, or if a comparison of pointers compares its left operand with
 itself.
 
+Three more tests call the runtime. Both interpreters call one runtime,
+written from `RUNTIME_SPEC.md`, on the characters of strings and the
+outside world; each side reads strings from its own memory, and LLVM's
+from the bytes the ABI lays out (a length word, then the characters).
+LLVM's allocator takes each string's bytes from a cap and runs out of
+memory when it is reached, and its interpreter checks each call against
+the function's declaration. The random test runs well-typed programs of
+calls, moves of integers and of strings, with input to read and often a
+small cap; it compares the end (including `exit` and the library's
+faults), the events, the input left, the temporaries and the heap, and
+checks that LLVM runs out of memory only under a cap and with a prefix
+of the IR's events. Hand-written tests check the output before a fault
+and before an `exit`, the arguments before the runtime's checks,
+`getchar` at the end of the input, `nil` read as `""`, and running out of
+memory after some output. The tests fail if a call drops its result,
+passes its operands in another order, computes an argument into a
+register an earlier one is in, puts a string into an integer register, or
+passes `null` for a string. The random control-flow graphs call the
+runtime in loops too, and their events must match.
+
 Two more tests read and write memory. Both start the IR and LLVM from
 the same blocks, which the test lays out itself by the ABI. The random
 one runs well-typed straight-line programs, checked with `check_stm`
@@ -597,13 +656,23 @@ against its certificate.
   structured control flow, calls of Tiger functions and the runtime
   library. Variables of enclosing functions and escaping variables are
   not in it yet. There is no lowering from the checked AST yet.
-- Codegen covers integer and pointer code, loads and stores, and
-  structured control flow, without calls or the runtime library (so
-  nothing allocates yet). It compiles a statement, not yet a function
-  with parameters. The emitter from the
+- Codegen covers integer and pointer code, loads and stores, structured
+  control flow, and calls of the runtime's `Sys` and `Lib` functions,
+  not yet calls of Tiger functions or the `Alloc` functions (records and
+  arrays). It compiles a statement, not yet a function with
+  parameters. The emitter from the
   model to inkwell is not written yet: it waits for LLVM in the dev shell
   (nixos-26.11).
-- The model's memory is unbounded; the runtime's heap cap and the stack
-  are resource assumptions (`RUNTIME_SPEC.md` §6).
-- The trusted base is Verus/Z3, the `vstd` axioms, and the claim that
-  `src/sem.rs` describes the intended semantics.
+- The IR's memory is unbounded; the LLVM model has the runtime's cap,
+  and the theorems allow its run to end for want of memory, with a prefix
+  of the IR's events. They do not say that a large enough cap avoids it:
+  the model's allocator decides that. The stack is a resource assumption
+  (`RUNTIME_SPEC.md` §6).
+- When the control-flow graph runs out of fuel, `theorem_cfg_correct`
+  says nothing about the events it has produced so far: `CRes::Timeout`
+  carries no world yet. So it does not yet tell an output that never
+  ends from a loop that prints nothing.
+- The trusted base is Verus/Z3, the `vstd` axioms, the claim that
+  `src/sem.rs` describes the intended semantics, the model of LLVM in
+  `src/lir.rs`, and the claim that the runtime implements its
+  specification there (`lrt_call` and the allocator's room).

@@ -17,6 +17,7 @@
 //!   object and a byte offset into it.
 //! - `world` is the program's dealings with the outside world, as in the
 //!   IR.
+//! - `room` is how many more bytes the runtime's allocator gives.
 //!
 //! Every Tiger value takes one word of `W` bits: integers are `iW`, and
 //! pointers are `W` bits wide on every target planned.  (A target with
@@ -34,11 +35,23 @@
 //! word that holds a pointer, or a pointer from one that holds an integer,
 //! is undefined here.
 //!
+//! A call of the runtime library (`Instr::Call`) follows the library's
+//! specification, which is trusted (`RUNTIME_SPEC.md`).  Strings are laid
+//! out the same way in the heap and in the IR's memory, as bytes, so for
+//! the `Sys` and `Lib` functions it is the IR's `rt_call` on the heap.  A
+//! call that allocates takes the new object's bytes (`obj_bytes`) from
+//! `room`; if there are not enough, the program ends with `OutOfMemory`, as
+//! the runtime's allocator ends it when its cap is reached.  The operands
+//! must have the sorts of the function's parameters, and the register for
+//! the result the sort of the result: otherwise the call would not match
+//! the function's declaration, and the model makes it undefined.
+//!
 //! A function is a control-flow graph of basic blocks (`BasicBlock`):
 //! straight-line instructions, then a terminator (`br`, a conditional
 //! `br`, or `ret`).  `run_cfg` runs it.  LLVM has no fuel; the model uses a
 //! unit of fuel per jump, so that a run that never ends runs out of fuel
 //! for every fuel, as in the IR.
+use crate::ir::*;
 #[allow(unused_imports)] // used only in specifications and proofs
 use crate::prog::*;
 use crate::sem::*;
@@ -58,15 +71,19 @@ pub type Reg = u32;
 /// (`layout.rs`), an array with its length first.
 pub type Heap = Mem;
 
-/// Machine state: integer and pointer slots, the heap and the outside
-/// world.  A slot that was never set reads as `0` or `null` (code
-/// generation clears every slot on entry).  Integers in slots are stored
-/// as `i64`, and truncated to the target width when read.
+/// Machine state: integer and pointer slots, the heap, the outside world,
+/// and the room left for the runtime to allocate.  A slot that was never
+/// set reads as `0` or `null` (code generation clears every slot on
+/// entry).  Integers in slots are stored as `i64`, and truncated to the
+/// target width when read.
 pub struct LState {
     pub ints: Map<Reg, i64>,
     pub ptrs: Map<Reg, Ptr>,
     pub heap: Heap,
     pub world: World,
+    /// How many more bytes the runtime can allocate: its cap less what it
+    /// has allocated (`RUNTIME_SPEC.md` §6).
+    pub room: nat,
 }
 
 pub open spec fn read_reg(st: LState, r: Reg, w: Width) -> int {
@@ -94,6 +111,7 @@ pub open spec fn set_reg(st: LState, r: Reg, v: int) -> LState {
         ptrs: st.ptrs,
         heap: st.heap,
         world: st.world,
+        room: st.room,
     }
 }
 
@@ -105,11 +123,18 @@ pub open spec fn set_preg(st: LState, r: Reg, p: Ptr) -> LState {
         ptrs: st.ptrs.insert(r, p),
         heap: st.heap,
         world: st.world,
+        room: st.room,
     }
 }
 
 pub open spec fn with_heap(st: LState, h: Heap) -> LState {
-    LState { ints: st.ints, ptrs: st.ptrs, heap: h, world: st.world }
+    LState {
+        ints: st.ints,
+        ptrs: st.ptrs,
+        heap: h,
+        world: st.world,
+        room: st.room,
+    }
 }
 
 /// Reading after a write: the written register reads `v` truncated to `W`
@@ -144,14 +169,20 @@ pub proof fn lemma_set_preg(st: LState, r: Reg, p: Ptr)
     reveal(set_preg);
 }
 
-/// The state a compiled program starts in, reading `input`: string
-/// literal `k` is block `k` (a global constant), and no slot is set.
-pub open spec fn init_state(strs: Seq<Vec<u8>>, input: Seq<u8>) -> LState {
+/// The state a compiled program starts in, reading `input`, with a cap of
+/// `cap` bytes for the runtime to allocate: string literal `k` is block
+/// `k` (a global constant), and no slot is set.
+pub open spec fn init_state(
+    strs: Seq<Vec<u8>>,
+    input: Seq<u8>,
+    cap: nat,
+) -> LState {
     LState {
         ints: Map::empty(),
         ptrs: Map::empty(),
         heap: init_mem(strs),
         world: World { events: Seq::empty(), input },
+        room: cap,
     }
 }
 
@@ -253,7 +284,29 @@ pub enum Pred {
     Ne,
 }
 
+/// An operand of a call: an integer or a pointer.
 #[derive(Clone, Copy, Debug)]
+pub enum LArg {
+    Int(Opd),
+    Ptr(POpd),
+}
+
+/// The register a call's result goes to: an integer or a pointer one.
+#[derive(Clone, Copy, Debug)]
+pub enum LDst {
+    Int(Reg),
+    Ptr(Reg),
+}
+
+/// A function of the runtime library that compiled code calls: the IR's
+/// `Sys` and `Lib` functions.
+#[derive(Clone, Copy, Debug)]
+pub enum LRt {
+    Sys(Sys),
+    Lib(Lib),
+}
+
+#[derive(Debug)]
 pub enum Instr {
     /// Copy (a load and a store).
     Mov(Reg, Opd),
@@ -291,12 +344,24 @@ pub enum Instr {
     Store(POpd, Opd, Opd),
     /// The same with `store ptr`.
     PStore(POpd, Opd, POpd),
+    /// `call` of a runtime function on the operands, its result, if it has
+    /// one, stored to the register given, if any.  Undefined if the
+    /// operands or the register do not have the sorts of the function's
+    /// parameters and result.  The function may end the program: `exit`,
+    /// a fault of its own (the runtime's error handler is `noreturn`), or
+    /// no room for the object it allocates.
+    Call(Option<LDst>, LRt, Vec<LArg>),
 }
 
-/// Result of running instructions.
+/// Result of running instructions.  The ends of the program keep the
+/// outside world, so the events before them are observable.
 pub enum LRes {
     Ok(LState),
-    Fault(Fault),
+    Fault(Fault, World),
+    /// `exit(code)`.
+    Exit(int, World),
+    /// The runtime had no room for an object.
+    OutOfMemory(World),
     /// Undefined behaviour: code generation must never get here.
     UB,
 }
@@ -359,6 +424,133 @@ pub open spec fn store_word(
     }
 }
 
+// ----- calls --------------------------------------------------------------
+
+pub open spec fn larg_val(a: LArg, st: LState, w: Width) -> Val {
+    match a {
+        LArg::Int(o) => Val::Int(opd_val(o, st, w)),
+        LArg::Ptr(p) => Val::Ptr(popd_val(p, st)),
+    }
+}
+
+pub open spec fn larg_sort(a: LArg) -> Sort {
+    match a {
+        LArg::Int(_) => Sort::Int,
+        LArg::Ptr(_) => Sort::Ptr,
+    }
+}
+
+/// The values of the operands `os`.
+pub open spec fn larg_vals(os: Seq<LArg>, st: LState, w: Width) -> Seq<Val> {
+    os.map_values(|a: LArg| larg_val(a, st, w))
+}
+
+pub open spec fn larg_sorts(os: Seq<LArg>) -> Seq<Sort> {
+    os.map_values(|a: LArg| larg_sort(a))
+}
+
+/// The sorts of `f`'s parameters, as its declaration gives them.
+pub open spec fn lrt_params(f: LRt) -> Seq<Sort> {
+    match f {
+        LRt::Sys(g) => rt_params(Rt::Sys(g)),
+        LRt::Lib(g) => rt_params(Rt::Lib(g)),
+    }
+}
+
+/// What runtime function `f` does on the values `vs`, the heap `h` and the
+/// outside world `wd`: the IR's specification (`rt_call`).  This is part of
+/// the trusted base: the runtime implements it.
+pub open spec fn lrt_call(
+    f: LRt,
+    vs: Seq<Val>,
+    h: Heap,
+    wd: World,
+    w: Width,
+) -> RtRes {
+    match f {
+        LRt::Sys(g) => rt_call(Rt::Sys(g), vs, h, wd, w),
+        LRt::Lib(g) => rt_call(Rt::Lib(g), vs, h, wd, w),
+    }
+}
+
+/// The bytes an object takes in the heap: a string its length word and
+/// its characters, an object of words a word each.
+pub open spec fn obj_bytes(o: Obj, w: Width) -> int {
+    match o {
+        Obj::Bytes(s) => word_bytes(w) + s.len(),
+        Obj::Words(ws) => ws.len() * word_bytes(w),
+    }
+}
+
+/// The bytes a call allocated, which took the heap from `h` to `h2`: those
+/// of the block it made, if any.
+pub open spec fn new_bytes(h: Heap, h2: Heap, w: Width) -> int {
+    if h2.next > h.next {
+        obj_bytes(h2.blocks[h.next], w)
+    } else {
+        0
+    }
+}
+
+/// A call's result `r` to the register `d` names, if any: undefined if it
+/// is not of the register's sort.
+pub open spec fn put(st: LState, d: Option<LDst>, r: Option<Val>) -> LRes {
+    match d {
+        None => LRes::Ok(st),
+        Some(LDst::Int(x)) => match r {
+            Some(Val::Int(v)) => LRes::Ok(set_reg(st, x, v)),
+            _ => LRes::UB,
+        },
+        Some(LDst::Ptr(x)) => match r {
+            Some(Val::Ptr(p)) => LRes::Ok(set_preg(st, x, p)),
+            _ => LRes::UB,
+        },
+    }
+}
+
+/// `st` with the heap, the world and the room a call leaves.
+pub open spec fn after_call(
+    st: LState,
+    h: Heap,
+    wd: World,
+    room: nat,
+) -> LState {
+    LState { ints: st.ints, ptrs: st.ptrs, heap: h, world: wd, room }
+}
+
+/// `call` of `f` on the operands `args`, its result to `d`.  The new
+/// object, if any, takes its bytes from `room`.
+///
+/// Opaque, as `word_at` is, so that proofs about other instructions do not
+/// reason about the runtime: `step` mentions it.
+#[verifier::opaque]
+pub open spec fn call_step(
+    d: Option<LDst>,
+    f: LRt,
+    args: Seq<LArg>,
+    st: LState,
+    w: Width,
+) -> LRes {
+    if larg_sorts(args) != lrt_params(f) {
+        LRes::UB
+    } else {
+        match lrt_call(f, larg_vals(args, st, w), st.heap, st.world, w) {
+            RtRes::Ret(r, h2, wd) => {
+                let sz = new_bytes(st.heap, h2, w);
+                if sz > st.room {
+                    LRes::OutOfMemory(wd)
+                } else {
+                    put(after_call(st, h2, wd, (st.room - sz) as nat), d, r)
+                }
+            },
+            RtRes::Fault(e, wd) => LRes::Fault(e, wd),
+            RtRes::Exit(c, wd) => LRes::Exit(c, wd),
+        }
+    }
+}
+
+// ----- one instruction ------------------------------------------------------
+
 pub open spec fn step(i: Instr, st: LState, w: Width) -> LRes {
     match i {
         Instr::Mov(d, a) => LRes::Ok(set_reg(st, d, opd_val(a, st, w))),
@@ -392,7 +584,7 @@ pub open spec fn step(i: Instr, st: LState, w: Width) -> LRes {
             LRes::Ok(set_reg(st, d, v))
         },
         Instr::Guard(c, f) => if opd_val(c, st, w) != 0 {
-            LRes::Fault(f)
+            LRes::Fault(f, st.world)
         } else {
             LRes::Ok(st)
         },
@@ -415,6 +607,7 @@ pub open spec fn step(i: Instr, st: LState, w: Width) -> LRes {
         Instr::PStore(p, off, v) => {
             store_word(st, p, off, Val::Ptr(popd_val(v, st)), w)
         },
+        Instr::Call(d, f, args) => call_step(d, f, args@, st, w),
     }
 }
 
@@ -572,7 +765,11 @@ pub struct BasicBlock {
 /// How a run of a control-flow graph ends.
 pub enum CRes {
     Ret(LState),
-    Fault(Fault),
+    Fault(Fault, World),
+    /// `exit(code)`.
+    Exit(int, World),
+    /// The runtime had no room for an object.
+    OutOfMemory(World),
     /// Undefined behaviour: code generation must never get here.
     UB,
     /// Out of fuel.
@@ -617,7 +814,9 @@ pub open spec fn run_cfg(
                     run_cfg(bs, l2, st1, (fuel - 1) as nat, w)
                 },
             },
-            LRes::Fault(f) => CRes::Fault(f),
+            LRes::Fault(f, wd) => CRes::Fault(f, wd),
+            LRes::Exit(c, wd) => CRes::Exit(c, wd),
+            LRes::OutOfMemory(wd) => CRes::OutOfMemory(wd),
             LRes::UB => CRes::UB,
         }
     }

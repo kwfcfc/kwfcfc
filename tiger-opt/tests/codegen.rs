@@ -1,7 +1,7 @@
 //! Executable checks of code generation: straight-line blocks, and
 //! control-flow graphs of structured statements, with integer and pointer
-//! temporaries, `nil`, string literals, and loads and stores of records
-//! and arrays.
+//! temporaries, `nil`, string literals, loads and stores of records and
+//! arrays, and calls of the runtime's `Sys` and `Lib` functions.
 //!
 //! The proofs cover `codegen` and `cfg` against the LLVM model in
 //! `src/lir.rs`.  This test runs generated code on an independent
@@ -9,15 +9,26 @@
 //! `add`/`sub`/`mul`, the `*.with.overflow` intrinsics, `sdiv` and its
 //! undefined cases, `icmp` on integers and on pointers, `select`,
 //! `getelementptr inbounds` with `load` and `store` on a memory of bytes,
-//! `br`, `ret`), and compares the result with a direct interpreter of the
-//! IR.  The heap of both starts from the same blocks, which this file lays
-//! out by the ABI itself: a record's fields in order, an array's length
-//! and then its elements, one word of `W` bits each.
+//! `call`, `br`, `ret`), and compares the result with a direct interpreter
+//! of the IR.  The heap of both starts from the same blocks, which this
+//! file lays out by the ABI itself: a record's fields in order, an array's
+//! length and then its elements, one word of `W` bits each, and a string's
+//! length and then its characters.
+//!
+//! Both interpreters call one runtime, written from `RUNTIME_SPEC.md`
+//! (`runtime`), which works on the characters of strings and on the
+//! outside world.  Each side reads the strings from its own memory and
+//! stores the new one there; on the LLVM side the allocator takes its
+//! bytes from a cap, and runs out of memory when it is reached.
 use std::collections::HashMap;
 use tiger_opt::cfg::compile_body;
 use tiger_opt::codegen::compile_block;
-use tiger_opt::ir::{Addr, Arg, BinOp, Exp, PExp, Stm};
-use tiger_opt::lir::{Arith, BasicBlock, Instr, Opd, POpd, Pred, Term};
+use tiger_opt::ir::{
+    Addr, Arg, Args, BinOp, Dst, Exp, Lib, PExp, Rt, Stm, Sys,
+};
+use tiger_opt::lir::{
+    Arith, BasicBlock, Instr, LArg, LDst, LRt, Opd, POpd, Pred, Term,
+};
 use tiger_opt::sem::{Fault, Mode, Overflow, Width};
 use tiger_opt::shape::{check_stm, Cert, Shape, Ty};
 
@@ -49,17 +60,50 @@ struct Obj {
     words: Vec<V>,
 }
 
-#[derive(Clone, Debug, PartialEq, Default)]
+/// An event of the outside world (`RUNTIME_SPEC.md` §1).
+#[derive(Clone, Debug, PartialEq)]
+enum Event {
+    Out(Vec<u8>),
+    Flush,
+    In(Option<u8>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 struct State {
     regs: HashMap<u32, i64>,
     /// Pointer temporaries (the IR) or `ptr` slots (LLVM), as addresses:
     /// `0` is `nil` or `null`, `literal(k)` is string literal `k`, and
     /// `block_addr(j)` is block `j`.
     ptrs: HashMap<u32, u64>,
-    /// The IR's memory, by block.
+    /// The IR's memory, by block: records and arrays ...
     mem: HashMap<u64, Obj>,
+    /// ... and strings.
+    strs: HashMap<u64, Vec<u8>>,
     /// LLVM's memory: the bytes of each object, by its address.
     bytes: HashMap<u64, Vec<u8>>,
+    /// The block the runtime allocates next, on either side.
+    next: u64,
+    /// The events so far, and the input not read yet.
+    events: Vec<Event>,
+    input: Vec<u8>,
+    /// LLVM: the bytes the runtime can still allocate.
+    room: u64,
+}
+
+impl Default for State {
+    fn default() -> State {
+        State {
+            regs: HashMap::new(),
+            ptrs: HashMap::new(),
+            mem: HashMap::new(),
+            strs: HashMap::new(),
+            bytes: HashMap::new(),
+            next: 16,
+            events: Vec::new(),
+            input: Vec::new(),
+            room: u64::MAX,
+        }
+    }
 }
 
 fn read(st: &State, r: u32, m: Mode) -> i128 {
@@ -72,8 +116,11 @@ fn read_ptr(st: &State, r: u32) -> u64 {
 
 /// The address of string literal `k`: in LLVM, of its global constant.
 fn literal(k: u32) -> u64 {
-    0x1000 + 0x10 * k as u64
+    0x1000 + 0x100 * k as u64
 }
+
+/// The string literals of the programs here.
+const LITS: [&[u8]; 3] = [b"ab", b"abc", b""];
 
 /// Where block `j` is, aligned for every word.
 fn block_addr(j: u64) -> u64 {
@@ -107,7 +154,145 @@ fn layout(o: &Obj, m: Mode) -> Vec<u8> {
     bytes
 }
 
+/// The bytes of a string as the ABI lays it out: its length in a word,
+/// then its characters.
+fn layout_str(s: &[u8], m: Mode) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for j in 0..word_size(m) {
+        bytes.push(((s.len() as u64) >> (8 * j)) as u8);
+    }
+    bytes.extend_from_slice(s);
+    bytes
+}
+
+/// Put the string literals in both memories.
+fn put_literals(st: &mut State, m: Mode) {
+    for (k, s) in LITS.iter().enumerate() {
+        st.strs.insert(literal(k as u32), s.to_vec());
+        st.bytes.insert(literal(k as u32), layout_str(s, m));
+    }
+}
+
+// ----- the runtime -----------------------------------------------------------
+
+/// How a run ends early: a fault, or `exit`.
+#[derive(Debug, PartialEq)]
+enum Stop {
+    Fault(Fault),
+    Exit(i128),
+}
+
+impl From<Fault> for Stop {
+    fn from(f: Fault) -> Stop {
+        Stop::Fault(f)
+    }
+}
+
+/// An argument or a result of the runtime: an integer, or the characters
+/// of a string.
+enum RtVal {
+    I(i128),
+    S(Vec<u8>),
+}
+
+/// A function of the runtime (`RUNTIME_SPEC.md` §3, §4) on its arguments
+/// and the outside world of `st`: its result, if any.  A string that `nil`
+/// points to is empty.
+fn runtime(f: LRt, a: &[RtVal], st: &mut State) -> Result<Option<RtVal>, Stop> {
+    let int = |k: usize| match &a[k] {
+        RtVal::I(v) => *v,
+        RtVal::S(_) => panic!("a string for an integer"),
+    };
+    let s = |k: usize| match &a[k] {
+        RtVal::S(v) => v.clone(),
+        RtVal::I(_) => panic!("an integer for a string"),
+    };
+    Ok(match f {
+        LRt::Sys(Sys::Print) => {
+            st.events.push(Event::Out(s(0)));
+            None
+        }
+        LRt::Sys(Sys::Flush) => {
+            st.events.push(Event::Flush);
+            None
+        }
+        LRt::Sys(Sys::Getchar) => {
+            if st.input.is_empty() {
+                st.events.push(Event::In(None));
+                Some(RtVal::S(vec![]))
+            } else {
+                let c = st.input.remove(0);
+                st.events.push(Event::In(Some(c)));
+                Some(RtVal::S(vec![c]))
+            }
+        }
+        LRt::Sys(Sys::Exit) => return Err(Stop::Exit(int(0))),
+        LRt::Lib(Lib::Ord) => {
+            Some(RtVal::I(s(0).first().map_or(-1, |&c| c as i128)))
+        }
+        LRt::Lib(Lib::Chr) => {
+            let i = int(0);
+            if !(0..=255).contains(&i) {
+                return Err(Stop::Fault(Fault::ChrRange));
+            }
+            Some(RtVal::S(vec![i as u8]))
+        }
+        LRt::Lib(Lib::Size) => Some(RtVal::I(s(0).len() as i128)),
+        LRt::Lib(Lib::Substring) => {
+            let (x, i, n) = (s(0), int(1), int(2));
+            if i < 0 || n < 0 || i + n > x.len() as i128 {
+                return Err(Stop::Fault(Fault::SubstringRange));
+            }
+            Some(RtVal::S(x[i as usize..(i + n) as usize].to_vec()))
+        }
+        LRt::Lib(Lib::Concat) => Some(RtVal::S([s(0), s(1)].concat())),
+        LRt::Lib(Lib::Not) => Some(RtVal::I((int(0) == 0) as i128)),
+        LRt::Lib(Lib::StringEq) => Some(RtVal::I((s(0) == s(1)) as i128)),
+        LRt::Lib(Lib::StringCmp) => Some(RtVal::I(match s(0).cmp(&s(1)) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        })),
+    })
+}
+
+/// A parameter's or a result's type in a runtime function's declaration.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum K {
+    I,
+    P,
+}
+
+/// The declaration of a runtime function: `iW` or `ptr` parameters and
+/// result.
+fn decl(f: LRt) -> (Vec<K>, Option<K>) {
+    use K::*;
+    match f {
+        LRt::Sys(Sys::Print) => (vec![P], None),
+        LRt::Sys(Sys::Flush) => (vec![], None),
+        LRt::Sys(Sys::Getchar) => (vec![], Some(P)),
+        LRt::Sys(Sys::Exit) => (vec![I], None),
+        LRt::Lib(Lib::Ord) => (vec![P], Some(I)),
+        LRt::Lib(Lib::Chr) => (vec![I], Some(P)),
+        LRt::Lib(Lib::Size) => (vec![P], Some(I)),
+        LRt::Lib(Lib::Substring) => (vec![P, I, I], Some(P)),
+        LRt::Lib(Lib::Concat) => (vec![P, P], Some(P)),
+        LRt::Lib(Lib::Not) => (vec![I], Some(I)),
+        LRt::Lib(Lib::StringEq) => (vec![P, P], Some(I)),
+        LRt::Lib(Lib::StringCmp) => (vec![P, P], Some(I)),
+    }
+}
+
 // ----- the IR, directly ------------------------------------------------------
+
+/// The characters of the IR's string at `p`.
+fn ir_str(st: &State, p: u64) -> Vec<u8> {
+    if p == 0 {
+        vec![]
+    } else {
+        st.strs[&p].clone()
+    }
+}
 
 /// The block and the word an address finds: the pointer, then the index,
 /// then the `nil` and bounds checks.
@@ -184,7 +369,7 @@ fn eval(e: &Exp, st: &State, m: Mode) -> Result<i128, Fault> {
     })
 }
 
-fn exec(s: &Stm, st: &mut State, m: Mode) -> Result<(), Fault> {
+fn exec(s: &Stm, st: &mut State, m: Mode) -> Result<(), Stop> {
     match s {
         Stm::Nop => {}
         Stm::Move(t, e) => {
@@ -208,6 +393,44 @@ fn exec(s: &Stm, st: &mut State, m: Mode) -> Result<(), Fault> {
             exec(a, st, m)?;
             exec(b, st, m)?;
         }
+        Stm::RtCall(d, f, a) => {
+            let f = match f {
+                Rt::Sys(g) => LRt::Sys(*g),
+                Rt::Lib(g) => LRt::Lib(*g),
+                Rt::Alloc(_) => unreachable!("not compiled yet"),
+            };
+            // the arguments, left to right
+            let mut vs = Vec::new();
+            let mut rest = a;
+            while let Args::Cons(x, r) = rest {
+                vs.push(match x {
+                    Arg::Int(e) => RtVal::I(eval(e, st, m)?),
+                    Arg::Ptr(p) => RtVal::S(ir_str(st, peval(p, st, m)?)),
+                });
+                rest = r;
+            }
+            // a new string is a new block
+            let v = match runtime(f, &vs, st)? {
+                Some(RtVal::S(x)) => {
+                    let b = block_addr(st.next);
+                    st.next += 1;
+                    st.strs.insert(b, x);
+                    Some(V::P(b))
+                }
+                Some(RtVal::I(i)) => Some(V::I(i as i64)),
+                None => None,
+            };
+            match (d, v) {
+                (Some(Dst::Int(t)), Some(V::I(i))) => {
+                    st.regs.insert(*t, i);
+                }
+                (Some(Dst::Ptr(x)), Some(V::P(p))) => {
+                    st.ptrs.insert(*x, p);
+                }
+                (None, _) => {}
+                _ => unreachable!("an ill-typed call"),
+            }
+        }
         _ => unreachable!("not straight-line"),
     }
     Ok(())
@@ -218,7 +441,35 @@ fn exec(s: &Stm, st: &mut State, m: Mode) -> Result<(), Fault> {
 #[derive(Debug, PartialEq)]
 enum LlvmEnd {
     Fault(Fault),
+    Exit(i128),
+    OutOfMemory,
     Undefined(&'static str),
+}
+
+impl From<Stop> for LlvmEnd {
+    fn from(s: Stop) -> LlvmEnd {
+        match s {
+            Stop::Fault(f) => LlvmEnd::Fault(f),
+            Stop::Exit(c) => LlvmEnd::Exit(c),
+        }
+    }
+}
+
+/// The characters of the string at `p`: an object of the runtime's, its
+/// length first.  The runtime reads `null` as the empty string.
+fn llvm_str(st: &State, p: u64, m: Mode) -> Result<Vec<u8>, LlvmEnd> {
+    if p == 0 {
+        return Ok(vec![]);
+    }
+    let Some(o) = st.bytes.get(&p) else {
+        return Err(LlvmEnd::Undefined("not a string"));
+    };
+    let s = word_size(m);
+    let len = read_bytes(st, p, 0, m) as usize;
+    if s + len != o.len() {
+        return Err(LlvmEnd::Undefined("not a string"));
+    }
+    Ok(o[s..].to_vec())
 }
 
 /// The word that `getelementptr inbounds i8, ptr p, iW off` points to: in
@@ -363,6 +614,57 @@ fn run_llvm(is: &[Instr], st: &mut State, m: Mode) -> Result<(), LlvmEnd> {
                 let x = pval(st, v);
                 write_bytes(st, b, at, x, m);
             }
+            Instr::Call(d, f, ref args) => {
+                // the call must match the function's declaration
+                let (ps, res) = decl(f);
+                let kinds: Vec<K> = args
+                    .iter()
+                    .map(|a| match a {
+                        LArg::Int(_) => K::I,
+                        LArg::Ptr(_) => K::P,
+                    })
+                    .collect();
+                let into = match d {
+                    Some(LDst::Int(_)) => Some(K::I),
+                    Some(LDst::Ptr(_)) => Some(K::P),
+                    None => None,
+                };
+                if kinds != ps || (into.is_some() && into != res) {
+                    return Err(LlvmEnd::Undefined("not as declared"));
+                }
+                let mut vs = Vec::new();
+                for a in args {
+                    vs.push(match *a {
+                        LArg::Int(o) => RtVal::I(val(st, o)),
+                        LArg::Ptr(p) => RtVal::S(llvm_str(st, pval(st, p), m)?),
+                    });
+                }
+                let v = match runtime(f, &vs, st)? {
+                    // the allocator: the string's length and characters
+                    Some(RtVal::S(x)) => {
+                        let size = (word_size(m) + x.len()) as u64;
+                        if size > st.room {
+                            return Err(LlvmEnd::OutOfMemory);
+                        }
+                        st.room -= size;
+                        let b = block_addr(st.next);
+                        st.next += 1;
+                        st.bytes.insert(b, layout_str(&x, m));
+                        b as i128
+                    }
+                    Some(RtVal::I(i)) => i,
+                    None => 0,
+                };
+                match d {
+                    Some(LDst::Int(r)) => {
+                        st.regs.insert(r, v as i64);
+                    }
+                    Some(LDst::Ptr(r)) => {
+                        st.ptrs.insert(r, v as u64);
+                    }
+                    None => {}
+                }
+            }
         }
     }
     Ok(())
@@ -446,8 +748,9 @@ fn gen_stm(r: &mut Rng, depth: u32) -> Stm {
 
 /// A start state: integer temporaries 0 to 3 hold random values, pointer
 /// temporaries 0 to 3 `nil` or a string literal.
-fn gen_init(r: &mut Rng) -> State {
+fn gen_init(r: &mut Rng, m: Mode) -> State {
     let mut init = State::default();
+    put_literals(&mut init, m);
     for t in 0..4 {
         init.regs.insert(t, VALUES[r.below(9) as usize]);
         let p = [0, literal(0), literal(1)][r.below(3) as usize];
@@ -516,7 +819,7 @@ fn random_blocks_match_the_ir() {
         let s = gen_stm(&mut r, 3);
         let block = compile_block(&s, m).expect("registers");
         for _ in 0..3 {
-            let init = gen_init(&mut r);
+            let init = gen_init(&mut r, m);
             let mut ir = init.clone();
             let mut ll = init.clone();
             let want = exec(&s, &mut ir, m);
@@ -539,9 +842,9 @@ fn random_blocks_match_the_ir() {
                         );
                     }
                 }
-                Err(f) => {
+                Err(e) => {
                     faults += 1;
-                    assert_eq!(got, Err(LlvmEnd::Fault(f)), "{m:?} {s:?}");
+                    assert_eq!(got, Err(LlvmEnd::from(e)), "{m:?} {s:?}");
                 }
             }
         }
@@ -610,7 +913,7 @@ fn put_blocks(st: &mut State, objs: Vec<Obj>, m: Mode) {
 /// block 4, of random lengths and contents.  The pointer temporaries point
 /// to blocks of their types, or are `nil`.
 fn gen_heap_init(r: &mut Rng, m: Mode) -> State {
-    let mut st = gen_init(r);
+    let mut st = gen_init(r, m);
     let rec = |r: &mut Rng| {
         if r.below(3) == 0 {
             0
@@ -721,9 +1024,12 @@ fn gen_mstm(r: &mut Rng, depth: u32) -> Stm {
     }
 }
 
-/// The IR's memory, laid out, is LLVM's.
+/// The IR's memory, laid out, is LLVM's, and the runtime allocates next
+/// at the same block.
 fn same_heap(ir: &State, ll: &State, m: Mode) -> bool {
-    ir.mem.iter().all(|(b, o)| ll.bytes[b] == layout(o, m))
+    ir.next == ll.next
+        && ir.mem.iter().all(|(b, o)| ll.bytes[b] == layout(o, m))
+        && ir.strs.iter().all(|(b, s)| ll.bytes[b] == layout_str(s, m))
 }
 
 #[test]
@@ -753,8 +1059,11 @@ fn random_memory_blocks_match_the_ir() {
                     }
                     assert!(same_heap(&ir, &ll, m), "{m:?} {s:?}");
                 }
-                Err(f) => {
+                Err(e) => {
                     faults += 1;
+                    let Stop::Fault(f) = e else {
+                        unreachable!("no exit here")
+                    };
                     seen.insert(format!("{f:?}"));
                     assert_eq!(got, Err(LlvmEnd::Fault(f)), "{m:?} {s:?}");
                 }
@@ -837,7 +1146,8 @@ fn memory_faults_come_in_the_ir_order() {
             let mut ir = st.clone();
             let block = compile_block(&s, m).expect("compiles");
             let got = run_llvm(&block.instrs, &mut st, m);
-            assert_eq!(exec(&s, &mut ir, m), want.map(|_| ()), "{s:?}");
+            let want_ir = want.map(|_| ()).map_err(Stop::Fault);
+            assert_eq!(exec(&s, &mut ir, m), want_ir, "{s:?}");
             match want {
                 Ok(v) => {
                     assert_eq!(got, Ok(()), "{m:?} {s:?}");
@@ -850,6 +1160,314 @@ fn memory_faults_come_in_the_ir_order() {
     }
 }
 
+// ----- calls of the runtime --------------------------------------------------
+
+/// The types of the programs that call the runtime: pointer temporaries 0
+/// to 3 are strings.
+fn str_cert() -> Cert {
+    Cert {
+        shapes: vec![],
+        funs: vec![],
+        main: vec![Ty::Str; 4],
+    }
+}
+
+fn args(xs: Vec<Arg>) -> Args {
+    xs.into_iter()
+        .rev()
+        .fold(Args::Nil, |r, x| Args::Cons(x, Box::new(r)))
+}
+
+/// A string: a string temporary or a literal.
+fn gen_str(r: &mut Rng) -> PExp {
+    if r.below(2) == 0 {
+        PExp::Temp(r.below(4) as u32)
+    } else {
+        PExp::Str(r.below(3) as u32)
+    }
+}
+
+/// A small integer, near the ranges the runtime checks, one computed in a
+/// scratch register, or a division by zero.
+fn gen_small(r: &mut Rng) -> Exp {
+    let c = Exp::Const;
+    match r.below(7) {
+        0 => Exp::Temp(r.below(4) as u32),
+        1 => bin(BinOp::Div, c(1), c(0)),
+        2 => c([65, 255, 256, -1][r.below(4) as usize]),
+        3 => bin(BinOp::Add, Exp::Temp(r.below(4) as u32), c(1)),
+        _ => c(r.below(4) as i64),
+    }
+}
+
+/// A call of a `Sys` or `Lib` function; its result, if any, goes to a
+/// temporary or is dropped.
+fn gen_call(r: &mut Rng) -> Stm {
+    let s = |r: &mut Rng| Arg::Ptr(gen_str(r));
+    let i = |r: &mut Rng| Arg::Int(gen_small(r));
+    let t = |r: &mut Rng| {
+        let k = r.below(5) as u32;
+        (k < 4).then_some(Dst::Int(k))
+    };
+    let x = |r: &mut Rng| {
+        let k = r.below(5) as u32;
+        (k < 4).then_some(Dst::Ptr(k))
+    };
+    let (d, f, a) = match r.below(23) {
+        0..=3 => (None, Rt::Sys(Sys::Print), vec![s(r)]),
+        4 => (None, Rt::Sys(Sys::Flush), vec![]),
+        5 | 6 => (x(r), Rt::Sys(Sys::Getchar), vec![]),
+        7 => (None, Rt::Sys(Sys::Exit), vec![i(r)]),
+        8 | 9 => (t(r), Rt::Lib(Lib::Ord), vec![s(r)]),
+        10 | 11 => (x(r), Rt::Lib(Lib::Chr), vec![i(r)]),
+        12 => (t(r), Rt::Lib(Lib::Size), vec![s(r)]),
+        13 | 14 => (x(r), Rt::Lib(Lib::Substring), vec![s(r), i(r), i(r)]),
+        15 | 16 => (x(r), Rt::Lib(Lib::Concat), vec![s(r), s(r)]),
+        17 => (t(r), Rt::Lib(Lib::Not), vec![i(r)]),
+        18 | 19 => (t(r), Rt::Lib(Lib::StringEq), vec![s(r), s(r)]),
+        _ => (t(r), Rt::Lib(Lib::StringCmp), vec![s(r), s(r)]),
+    };
+    Stm::RtCall(d, f, args(a))
+}
+
+/// Straight-line code with calls of the runtime.
+fn gen_cstm(r: &mut Rng, depth: u32) -> Stm {
+    match if depth == 0 { r.below(4) } else { r.below(6) } {
+        0 | 1 => gen_call(r),
+        2 => Stm::Move(r.below(4) as u32, gen_small(r)),
+        3 => Stm::PMove(r.below(4) as u32, gen_str(r)),
+        _ => seq(gen_cstm(r, depth - 1), gen_cstm(r, depth - 1)),
+    }
+}
+
+/// A start state for calls: small integers, strings that are literals or
+/// `nil`, a short input, and often a cap on the runtime's memory.
+fn gen_str_init(r: &mut Rng, m: Mode) -> State {
+    let mut st = State::default();
+    put_literals(&mut st, m);
+    for t in 0..4 {
+        st.regs.insert(t, r.below(4) as i64);
+        let p = [0, literal(0), literal(1), literal(2)][r.below(4) as usize];
+        st.ptrs.insert(t, p);
+    }
+    st.input = (0..r.below(3))
+        .map(|_| b"xy"[r.below(2) as usize])
+        .collect();
+    if r.below(2) == 0 {
+        st.room = r.below(40);
+    }
+    st
+}
+
+/// The LLVM run ends as the IR's does.
+fn same_stop(ir: &Result<(), Stop>, ll: &Result<(), LlvmEnd>) -> bool {
+    match (ir, ll) {
+        (Ok(()), Ok(())) => true,
+        (Err(Stop::Fault(a)), Err(LlvmEnd::Fault(b))) => a == b,
+        (Err(Stop::Exit(a)), Err(LlvmEnd::Exit(b))) => a == b,
+        _ => false,
+    }
+}
+
+#[test]
+fn random_calls_match_the_ir() {
+    let mut r = Rng(0xca1_1ed_5eed_0001);
+    let cert = str_cert();
+    let mut seen: HashMap<String, u32> = HashMap::new();
+    for _ in 0..3000 {
+        let m = MODES[r.below(4) as usize];
+        let s = gen_cstm(&mut r, 3);
+        // the theorem is about well-typed programs
+        assert!(check_stm(&s, &cert, 3, &cert.main), "{s:?}");
+        let block = compile_block(&s, m).expect("compiles");
+        for _ in 0..3 {
+            let init = gen_str_init(&mut r, m);
+            let (mut ir, mut ll) = (init.clone(), init.clone());
+            let want = exec(&s, &mut ir, m);
+            let got = run_llvm(&block.instrs, &mut ll, m);
+            let what = match (&want, &got) {
+                // only under a cap, and with a prefix of the IR's events
+                (_, Err(LlvmEnd::OutOfMemory)) => {
+                    assert!(init.room < u64::MAX, "{m:?} {s:?}");
+                    assert!(ir.events.starts_with(&ll.events), "{s:?}");
+                    "OutOfMemory".to_string()
+                }
+                (Ok(()), _) => "Ok".to_string(),
+                (Err(Stop::Fault(f)), _) => format!("{f:?}"),
+                (Err(Stop::Exit(_)), _) => "Exit".to_string(),
+            };
+            *seen.entry(what.clone()).or_default() += 1;
+            if what == "OutOfMemory" {
+                continue;
+            }
+            // the same end, in the same world
+            assert!(same_stop(&want, &got), "{m:?} {s:?} {want:?} {got:?}");
+            assert_eq!(ir.events, ll.events, "{m:?} {s:?}");
+            assert_eq!(ir.input, ll.input, "{m:?} {s:?}");
+            if want.is_ok() {
+                for t in 0..block.base {
+                    assert_eq!(read(&ir, t, m), read(&ll, t, m), "{s:?}");
+                    assert_eq!(read_ptr(&ir, t), read_ptr(&ll, t), "{s:?}");
+                }
+                assert!(same_heap(&ir, &ll, m), "{m:?} {s:?}");
+            }
+        }
+    }
+    let want = [
+        "Ok",
+        "Exit",
+        "OutOfMemory",
+        "ChrRange",
+        "SubstringRange",
+        "DivByZero",
+    ];
+    for k in want {
+        assert!(seen.get(k).is_some_and(|&n| n > 20), "{k}: {seen:?}");
+    }
+}
+
+#[test]
+fn runtime_calls_in_order() {
+    use BinOp::*;
+    let (c, x, lit) = (Exp::Const, PExp::Temp, PExp::Str);
+    let call = |d: Option<Dst>, f: Rt, a: Vec<Arg>| Stm::RtCall(d, f, args(a));
+    let (s, i) = (Arg::Ptr, Arg::Int);
+    let (pt, it) = (|k| Some(Dst::Ptr(k)), |k| Some(Dst::Int(k)));
+    let print = |p: PExp| call(None, Rt::Sys(Sys::Print), vec![s(p)]);
+    let out = |b: &[u8]| Event::Out(b.to_vec());
+    let cases = [
+        // print "ab"; x0 := "ab" ^ "abc"; print x0; t0 := size(x0)
+        (
+            [
+                print(lit(0)),
+                call(pt(0), Rt::Lib(Lib::Concat), vec![s(lit(0)), s(lit(1))]),
+                print(x(0)),
+                call(it(0), Rt::Lib(Lib::Size), vec![s(x(0))]),
+            ]
+            .into_iter()
+            .reduce(seq)
+            .unwrap(),
+            Ok(5),
+            vec![out(b"ab"), out(b"ababc")],
+        ),
+        // the output before a fault and before an exit stays
+        (
+            seq(
+                print(lit(0)),
+                call(pt(0), Rt::Lib(Lib::Chr), vec![i(c(256))]),
+            ),
+            Err(Stop::Fault(Fault::ChrRange)),
+            vec![out(b"ab")],
+        ),
+        (
+            [
+                print(lit(1)),
+                call(None, Rt::Sys(Sys::Exit), vec![i(c(3))]),
+                print(lit(0)),
+            ]
+            .into_iter()
+            .reduce(seq)
+            .unwrap(),
+            Err(Stop::Exit(3)),
+            vec![out(b"abc")],
+        ),
+        // the arguments first, left to right, then the runtime's check
+        (
+            call(
+                pt(0),
+                Rt::Lib(Lib::Substring),
+                vec![s(lit(1)), i(bin(Div, c(1), c(0))), i(c(9))],
+            ),
+            Err(Stop::Fault(Fault::DivByZero)),
+            vec![],
+        ),
+        (
+            call(
+                pt(0),
+                Rt::Lib(Lib::Substring),
+                vec![s(lit(1)), i(c(1)), i(c(9))],
+            ),
+            Err(Stop::Fault(Fault::SubstringRange)),
+            vec![],
+        ),
+        // input "q": x0 := getchar(); x1 := getchar();
+        // t1 := string_cmp(x0, x1); t0 := ord(x1)
+        (
+            [
+                call(pt(0), Rt::Sys(Sys::Getchar), vec![]),
+                call(pt(1), Rt::Sys(Sys::Getchar), vec![]),
+                call(it(1), Rt::Lib(Lib::StringCmp), vec![s(x(0)), s(x(1))]),
+                call(it(0), Rt::Lib(Lib::Ord), vec![s(x(1))]),
+            ]
+            .into_iter()
+            .reduce(seq)
+            .unwrap(),
+            Ok(-1),
+            vec![Event::In(Some(b'q')), Event::In(None)],
+        ),
+        // x3 is nil, which the runtime reads as ""
+        (
+            call(it(0), Rt::Lib(Lib::StringEq), vec![s(x(3)), s(lit(2))]),
+            Ok(1),
+            vec![],
+        ),
+    ];
+    let cert = str_cert();
+    for (prog, want, events) in cases {
+        assert!(check_stm(&prog, &cert, 3, &cert.main), "{prog:?}");
+        for m in MODES {
+            let block = compile_block(&prog, m).expect("compiles");
+            let mut st = State::default();
+            put_literals(&mut st, m);
+            st.input = b"q".to_vec();
+            let mut ir = st.clone();
+            let got = run_llvm(&block.instrs, &mut st, m);
+            let want_ir = want.as_ref().map(|_| ()).map_err(|e| match e {
+                Stop::Fault(f) => Stop::Fault(*f),
+                Stop::Exit(c) => Stop::Exit(*c),
+            });
+            assert_eq!(exec(&prog, &mut ir, m), want_ir, "{prog:?}");
+            assert!(same_stop(&want_ir, &got), "{m:?} {prog:?} {got:?}");
+            assert_eq!(st.events, events, "{m:?} {prog:?}");
+            assert_eq!(ir.events, events, "{m:?} {prog:?}");
+            if let Ok(v) = want {
+                assert_eq!(read(&st, 0, m), v, "{m:?} {prog:?}");
+                assert!(same_heap(&ir, &st, m), "{m:?} {prog:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_runtime_runs_out_of_memory_after_the_output() {
+    // x0 := "ab" ^ ""; print x0; x1 := x0 ^ x0, with room for x0 only
+    let (x, lit) = (PExp::Temp, PExp::Str);
+    let concat = |d: u32, a: PExp, b: PExp| {
+        let a = args(vec![Arg::Ptr(a), Arg::Ptr(b)]);
+        Stm::RtCall(Some(Dst::Ptr(d)), Rt::Lib(Lib::Concat), a)
+    };
+    let print = Stm::RtCall(
+        None,
+        Rt::Sys(Sys::Print),
+        args(vec![Arg::Ptr(PExp::Temp(0))]),
+    );
+    let prog =
+        seq(concat(0, lit(0), lit(2)), seq(print, concat(1, x(0), x(0))));
+    for m in MODES {
+        let block = compile_block(&prog, m).expect("compiles");
+        let mut st = State::default();
+        put_literals(&mut st, m);
+        let mut ir = st.clone();
+        st.room = (word_size(m) + 2) as u64;
+        let got = run_llvm(&block.instrs, &mut st, m);
+        assert_eq!(got, Err(LlvmEnd::OutOfMemory), "{m:?}");
+        assert_eq!(st.events, vec![Event::Out(b"ab".to_vec())], "{m:?}");
+        // the IR goes on, with these events first
+        assert_eq!(exec(&prog, &mut ir, m), Ok(()));
+        assert!(ir.events.starts_with(&st.events));
+    }
+}
+
 // ----- control flow ----------------------------------------------------------
 
 /// How a run of the IR ends.
@@ -858,6 +1476,7 @@ enum IrEnd {
     Done,
     Break(u32),
     Fault(Fault),
+    Exit(i128),
     Timeout,
 }
 
@@ -888,7 +1507,8 @@ fn run_ir(s: &Stm, st: &mut State, fuel: u64, m: Mode) -> IrEnd {
         Stm::Break(n) => IrEnd::Break(*n),
         _ => match exec(s, st, m) {
             Ok(()) => IrEnd::Done,
-            Err(f) => IrEnd::Fault(f),
+            Err(Stop::Fault(f)) => IrEnd::Fault(f),
+            Err(Stop::Exit(c)) => IrEnd::Exit(c),
         },
     }
 }
@@ -898,6 +1518,8 @@ fn run_ir(s: &Stm, st: &mut State, fuel: u64, m: Mode) -> IrEnd {
 enum GraphEnd {
     Ret,
     Fault(Fault),
+    Exit(i128),
+    OutOfMemory,
     Undefined(&'static str),
     Timeout,
 }
@@ -920,6 +1542,8 @@ fn run_graph(
         match run_llvm(&b.instrs, st, m) {
             Ok(()) => {}
             Err(LlvmEnd::Fault(f)) => return GraphEnd::Fault(f),
+            Err(LlvmEnd::Exit(c)) => return GraphEnd::Exit(c),
+            Err(LlvmEnd::OutOfMemory) => return GraphEnd::OutOfMemory,
             Err(LlvmEnd::Undefined(why)) => return GraphEnd::Undefined(why),
         }
         l = match b.term {
@@ -948,6 +1572,7 @@ fn same_end(ir: &IrEnd, g: &GraphEnd) -> bool {
     match (ir, g) {
         (IrEnd::Done, GraphEnd::Ret) => true,
         (IrEnd::Fault(a), GraphEnd::Fault(b)) => a == b,
+        (IrEnd::Exit(a), GraphEnd::Exit(b)) => a == b,
         _ => false,
     }
 }
@@ -960,12 +1585,32 @@ fn bin(op: BinOp, a: Exp, b: Exp) -> Exp {
     Exp::BinOp(op, Box::new(a), Box::new(b))
 }
 
+/// A call in a loop: output, a string that grows, its size, or input.
+fn gen_flow_call(r: &mut Rng) -> Stm {
+    let x = r.below(4) as u32;
+    let s = |p: PExp| Arg::Ptr(p);
+    let (d, f, a) = match r.below(4) {
+        0 => (None, Rt::Sys(Sys::Print), vec![s(PExp::Temp(x))]),
+        1 => {
+            let a = vec![s(PExp::Temp(x)), s(PExp::Str(1))];
+            (Some(Dst::Ptr(x)), Rt::Lib(Lib::Concat), a)
+        }
+        2 => {
+            let t = Some(Dst::Int(r.below(4) as u32));
+            (t, Rt::Lib(Lib::Size), vec![s(PExp::Temp(x))])
+        }
+        _ => (Some(Dst::Ptr(x)), Rt::Sys(Sys::Getchar), vec![]),
+    };
+    Stm::RtCall(d, f, args(a))
+}
+
 /// A structured statement inside `loops` loops.  Loops count down a
 /// temporary of their own (4 and up), so most of them end; a `break`
 /// leaves at most the loops around it.
 fn gen_flow(r: &mut Rng, depth: u32, loops: u32) -> Stm {
     let pick = if depth == 0 { r.below(2) } else { r.below(7) };
     match pick {
+        0 if r.below(5) == 0 => gen_flow_call(r),
         0 if r.below(4) == 0 => Stm::PMove(r.below(4) as u32, gen_pexp(r)),
         0 => Stm::Move(r.below(4) as u32, gen_exp(r, 2)),
         1 if loops > 0 => {
@@ -1039,7 +1684,8 @@ fn random_graphs_match_the_ir() {
         let s = gen_flow(&mut r, 4, 0);
         let g = compile_body(&s, m).expect("compiles");
         for _ in 0..3 {
-            let init = gen_init(&mut r);
+            let mut init = gen_init(&mut r, m);
+            init.input = (0..r.below(4)).map(|_| r.below(256) as u8).collect();
             let agree = |a: &State, b: &State| {
                 (0..g.base).all(|t| {
                     read(a, t, m) == read(b, t, m)
@@ -1057,6 +1703,7 @@ fn random_graphs_match_the_ir() {
                 if got != GraphEnd::Timeout {
                     let ok = same_end(&want, &got);
                     assert!(ok, "{m:?} {s:?} {want:?} {got:?}");
+                    assert_eq!(ir.events, ll.events, "{m:?} {s:?}");
                     if got == GraphEnd::Ret {
                         assert!(agree(&ir, &ll), "{m:?} {s:?}");
                     }
@@ -1073,6 +1720,7 @@ fn random_graphs_match_the_ir() {
                 faults += matches!(want, IrEnd::Fault(_)) as u32;
                 let got = run_graph(&g.blocks, &mut ll, 1 << 20, m);
                 assert!(same_end(&want, &got), "{m:?} {s:?} {want:?} {got:?}");
+                assert_eq!(ir.events, ll.events, "{m:?} {s:?}");
                 if got == GraphEnd::Ret {
                     assert!(agree(&ir, &ll), "{m:?} {s:?}");
                 }

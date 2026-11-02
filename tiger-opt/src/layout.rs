@@ -25,6 +25,12 @@
 //! word holds what the place holds (`lemma_lay_read`), an array has its
 //! length in word `0` (`lemma_lay_len`), and writing a value of the
 //! place's type to both keeps them agreeing (`lemma_agree_write`).
+//!
+//! A string is laid out as itself, so in agreeing states a string has the
+//! same characters on both sides (`lemma_str_same`), and a `Sys` or `Lib`
+//! function does the same on the heap as on the IR's memory
+//! (`lemma_lib_same`).  A new block of either side, laid out, keeps them
+//! agreeing (`lemma_rel_alloc`, `lemma_agree_after`).
 #[allow(unused_imports)] // used only in specifications and proofs
 use crate::ir::*;
 #[allow(unused_imports)] // used only in specifications and proofs
@@ -194,6 +200,118 @@ pub proof fn lemma_lay_write(
     }
 }
 
+/// A new block of type `t` holding `o` in the IR's memory, and the same
+/// block laid out in the heap, keep `mem_rel` for `ht` extended with it.
+pub proof fn lemma_rel_alloc(
+    c: Cert,
+    ht: HeapTys,
+    m: Mem,
+    h: Heap,
+    w: Width,
+    o: Obj,
+    t: Ty,
+)
+    requires
+        mem_rel(c, ht, m, h, w),
+        !ht.dom().contains(m.next),
+        words_len(alloc(h, lay_out(c, t, o)), m.next) * word_bytes(w)
+            <= max_int(w),
+    ensures
+        mem_rel(
+            c,
+            ht.insert(m.next, t),
+            alloc(m, o),
+            alloc(h, lay_out(c, t, o)),
+            w,
+        ),
+{
+    let (ht2, m2) = (ht.insert(m.next, t), alloc(m, o));
+    let h2 = alloc(h, lay_out(c, t, o));
+    // { the new block is block m.next of both; the others are as they were }
+    assert forall|b: Block| #[trigger] ht2.dom().contains(b) implies {
+        &&& h2.blocks.dom().contains(b)
+        &&& h2.blocks[b] == lay_out(c, ht2[b], m2.blocks[b])
+        &&& words_len(h2, b) * word_bytes(w) <= max_int(w)
+    } by {
+        if b != m.next {
+            assert(ht.dom().contains(b));
+            assert(block(h2, b) == block(h, b));
+        }
+    }
+}
+
+// ===== the runtime ======================================================
+
+/// A string, or `nil`, has the same characters in the heap as in the IR's
+/// memory: its block is laid out as itself.
+pub proof fn lemma_str_same(
+    c: Cert,
+    ht: HeapTys,
+    m: Mem,
+    h: Heap,
+    w: Width,
+    p: Ptr,
+)
+    requires
+        mem_rel(c, ht, m, h, w),
+        mem_has(c, ht, m),
+        p is Null || val_has(ht, Val::Ptr(p), Ty::Str),
+    ensures
+        str_of(m, p) == str_of(h, p),
+{
+    if let Ptr::Ref(b) = p {
+        // { b has type Str: it holds bytes, which the heap holds as they are }
+        assert(ht.dom().contains(b));
+        assert(m.blocks[b] is Bytes);
+        assert(block(h, b) == block(m, b));
+    }
+}
+
+/// The memory a call leaves in the heap `h`, where the IR's memory went
+/// from `m` to `m2`: the same new block, if there is one.
+pub open spec fn heap_after(m: Mem, m2: Mem, h: Heap) -> Heap {
+    if m2.next > m.next {
+        alloc(h, m2.blocks[m.next])
+    } else {
+        h
+    }
+}
+
+/// A `Sys` or `Lib` function reads only the characters of the strings it
+/// is given, and makes at most one new block, a string, at `next`.  So on a
+/// heap `h` with the same strings and the same `next` as the IR's memory
+/// `m`, it does what it does on `m`, and leaves the same new block.
+pub proof fn lemma_lib_same(
+    f: Rt,
+    vs: Seq<Val>,
+    m: Mem,
+    h: Heap,
+    wd: World,
+    w: Width,
+)
+    requires
+        !(f is Alloc),
+        m.next == h.next,
+        str_of(m, ptr_arg(vs, 0)) == str_of(h, ptr_arg(vs, 0)),
+        str_of(m, ptr_arg(vs, 1)) == str_of(h, ptr_arg(vs, 1)),
+    ensures
+        rt_call(f, vs, m, wd, w) matches RtRes::Ret(r, m2, w2) ==> {
+            &&& rt_call(f, vs, h, wd, w) == RtRes::Ret(
+                r,
+                heap_after(m, m2, h),
+                w2,
+            )
+            &&& m2 == m || {
+                &&& m2.blocks[m.next] is Bytes
+                &&& m2 == alloc(m, m2.blocks[m.next])
+            }
+        },
+        !(rt_call(f, vs, m, wd, w) is Ret) ==> rt_call(f, vs, h, wd, w)
+            == rt_call(f, vs, m, wd, w),
+{
+    reveal(rt_call);
+}
+
 // ===== agreement ========================================================
 
 /// Machine state `st` agrees with state `env` of the IR, for a function
@@ -355,6 +473,52 @@ pub proof fn lemma_agree_set_ptr(
     }
 }
 
+/// A call that leaves the IR's memory `m2` and the heap `h2`, laid out
+/// for `ht2`, and the world `wd` on both sides, keeps agreement, if the
+/// IR's state is still well-typed: the temporaries and registers are as
+/// they were.
+pub proof fn lemma_agree_after(
+    c: Cert,
+    lits: nat,
+    g: Seq<Ty>,
+    ht: HeapTys,
+    ht2: HeapTys,
+    env: Env,
+    st: LState,
+    m2: Mem,
+    h2: Heap,
+    wd: World,
+    room: nat,
+    base: Reg,
+    w: Width,
+)
+    requires
+        agree(c, lits, g, ht, env, st, base, w),
+        state_has(c, lits, ht2, after(env, m2, wd), g),
+        mem_rel(c, ht2, m2, h2, w),
+    ensures
+        agree(
+            c,
+            lits,
+            g,
+            ht2,
+            after(env, m2, wd),
+            after_call(st, h2, wd, room),
+            base,
+            w,
+        ),
+{
+    let (env2, st2) = (after(env, m2, wd), after_call(st, h2, wd, room));
+    assert forall|r: Reg| r < base implies #[trigger] read_reg(st2, r, w)
+        == read_temp(env2, r, w) by {
+        assert(read_reg(st, r, w) == read_temp(env, r, w));
+    }
+    assert forall|r: Reg| r < base implies #[trigger] read_preg(st2, r)
+        == read_ptr(env2, r) by {
+        assert(read_preg(st, r) == read_ptr(env, r));
+    }
+}
+
 /// Writing a value of type `t` to a place of type `t` and to its word in
 /// the heap keeps agreement.
 pub proof fn lemma_agree_write(
@@ -407,13 +571,14 @@ pub proof fn lemma_agree_write(
 
 // ===== where a program starts ===========================================
 
-/// A program starts in states that agree, whatever the scratch base: no
-/// temporary or register is set, and the string literals are the same
-/// blocks of bytes.
+/// A program starts in states that agree, whatever the scratch base and
+/// the runtime's cap: no temporary or register is set, and the string
+/// literals are the same blocks of bytes.
 pub proof fn lemma_init_agree(
     p: Prog,
     c: Cert,
     input: Seq<u8>,
+    cap: nat,
     base: Reg,
     w: Width,
 )
@@ -424,7 +589,7 @@ pub proof fn lemma_init_agree(
             c.main@,
             init_tys(p.strs@.len()),
             init_env(p, input),
-            init_state(p.strs@, input),
+            init_state(p.strs@, input, cap),
             base,
             w,
         ),
@@ -432,7 +597,7 @@ pub proof fn lemma_init_agree(
     let n = p.strs@.len();
     let ht = init_tys(n);
     let env = init_env(p, input);
-    let h = init_state(p.strs@, input).heap;
+    let h = init_state(p.strs@, input, cap).heap;
     lemma_init_has(p, c, input);
     vstd::set_lib::range_set_properties(0, n);
     // { literal b is block b of bytes, of type Str: laid out as it is }
