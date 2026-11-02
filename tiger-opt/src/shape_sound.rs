@@ -254,7 +254,7 @@ proof fn lemma_lits_grows(ht: HeapTys, ht2: HeapTys, n: nat)
 }
 
 /// The same pointer temporaries, the same types.
-proof fn lemma_temps_same(ht: HeapTys, env: Env, env2: Env, g: Seq<Ty>)
+pub proof fn lemma_temps_same(ht: HeapTys, env: Env, env2: Env, g: Seq<Ty>)
     requires
         temps_have(ht, env, g),
         env2.ptrs == env.ptrs,
@@ -1199,6 +1199,8 @@ proof fn lemma_call_has(
                 let vs = evs->Vals_0;
                 let (fun, ft) = (fs[k as int], c.funs@[k as int]);
                 let f1 = (fuel - 1) as nat;
+                // { the callee has the types ft }
+                assert(fun_ok(fun, ft, c, n));
                 // { the callee starts in a state of its own types }
                 lemma_args_has(a, ft.params@, c, n, g, ht, env, mode);
                 lemma_entry_has(fun, ft, vs, env, c, n, ht);

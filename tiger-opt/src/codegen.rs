@@ -12,10 +12,17 @@
 //! every statement reuses.
 //!
 //! The proofs are Hoare-style.  Correctness of a piece of code is a triple
-//! (`computes`, `stm_code_ok`); instructions are reasoned about with three
-//! rules (`rule_write`, `rule_write2`, `rule_guard`); and the operator
-//! proofs are proof outlines: one rule per instruction, with the
-//! assertion that holds after it in a comment.
+//! (`computes`, `exp_code_ok`, `stm_code_ok`); instructions are reasoned
+//! about with three rules (`rule_write`, `rule_write2`, `rule_guard`); and
+//! the operator proofs are proof outlines: one rule per instruction, with
+//! the assertion that holds after it in a comment.
+//!
+//! The triples for IR code start from a machine state that agrees with a
+//! well-typed state of the IR (`agree`, `layout.rs`), for every
+//! certificate `cert` under which the code is well-typed and every heap
+//! typing `ht`.  Expression code then computes the IR's value; statement
+//! code ends in a state that agrees with the IR's, for a heap typing that
+//! extends `ht` (`agree_grown`).
 //!
 //! The operator proofs keep `wrap` folded (`hide(wrap)`): its definition
 //! is a `%` by a modulus that depends on `W`, and unfolding it at every
@@ -23,15 +30,21 @@
 //! in the query.  What they need to know about `wrap` comes from lemmas
 //! such as `lemma_wrap_id` and `lemma_wrap_in_range`.
 use crate::ir::*;
+#[allow(unused_imports)] // used only in specifications and proofs
+use crate::layout::*;
 use crate::lir::*;
 use crate::sem::*;
+#[allow(unused_imports)] // used only in specifications and proofs
+use crate::shape::*;
+#[allow(unused_imports)] // used only in specifications and proofs
+use crate::shape_sound::*;
 #[allow(unused_imports)] // used only in specifications and proofs
 use vstd::arithmetic::div_mod::*;
 use vstd::prelude::*;
 
 verus! {
 
-// ===== registers ================================================================
+// ===== registers ========================================================
 
 /// All temporaries of `e` are below `n`, and `e` neither reads memory nor
 /// compares pointers (which code generation does not handle yet).
@@ -82,7 +95,9 @@ pub open spec fn stm_below(s: Stm, n: Reg) -> bool
         Stm::PMove(_, _) => false,
         Stm::Store(_, _) => false,
         Stm::Seq(a, b) => stm_below(*a, n) && stm_below(*b, n),
-        Stm::If(c, a, b) => exp_below(c, n) && stm_below(*a, n) && stm_below(*b, n),
+        Stm::If(c, a, b) => {
+            exp_below(c, n) && stm_below(*a, n) && stm_below(*b, n)
+        },
         Stm::While(c, b) => exp_below(c, n) && stm_below(*b, n),
         Stm::Break(_) => true,
         Stm::Call(d, _, a) => dst_below(d, n) && args_below(a, n),
@@ -156,78 +171,14 @@ pub proof fn lemma_stm_below_mono(s: Stm, n: Reg, m: Reg)
     }
 }
 
-// ===== agreement =================================================================
-
-/// `a` and `b` read the same `W`-bit values from every register below `n`,
-/// and have the same memory.
-pub open spec fn agree(a: Env, b: Env, n: Reg, w: Width) -> bool {
-    &&& forall|r: Reg| r < n ==> #[trigger] read_temp(a, r, w) == read_temp(b, r, w)
-    &&& a.mem == b.mem
-}
-
-pub proof fn lemma_agree_trans(a: Env, b: Env, c: Env, n: Reg, w: Width)
-    requires
-        agree(a, b, n, w),
-        agree(b, c, n, w),
-    ensures
-        agree(a, c, n, w),
-{
-    assert forall|r: Reg| r < n implies #[trigger] read_temp(a, r, w) == read_temp(c, r, w) by {
-        assert(read_temp(a, r, w) == read_temp(b, r, w));
-    }
-}
-
-proof fn lemma_agree_mono(a: Env, b: Env, n: Reg, m: Reg, w: Width)
-    requires
-        agree(a, b, n, w),
-        m <= n,
-    ensures
-        agree(a, b, m, w),
-{
-}
-
-/// Agreeing states evaluate expressions alike.
-pub proof fn lemma_eval_agree(e: Exp, a: Env, b: Env, n: Reg, mode: Mode)
-    requires
-        exp_below(e, n),
-        agree(a, b, n, mode.width),
-    ensures
-        eval(e, a, mode) == eval(e, b, mode),
-    decreases e,
-{
-    if let Exp::BinOp(_, x, y) = e {
-        lemma_eval_agree(*x, a, b, n, mode);
-        lemma_eval_agree(*y, a, b, n, mode);
-    }
-}
-
-/// The same write on both sides keeps agreement.
-proof fn lemma_agree_set_both(a: Env, b: Env, t: Reg, v: int, n: Reg, w: Width)
-    requires
-        agree(a, b, n, w),
-    ensures
-        agree(set_temp(a, t, v), set_temp(b, t, v), n, w),
-{
-    reveal(set_temp);
-    assert forall|r: Reg| r < n implies #[trigger] read_temp(set_temp(a, t, v), r, w) == read_temp(
-        set_temp(b, t, v),
-        r,
-        w,
-    ) by {
-        if r != t {
-            assert(read_temp(a, r, w) == read_temp(b, r, w));
-        }
-    }
-}
-
-proof fn lemma_opd_in_range(o: Opd, st: Env, w: Width)
+proof fn lemma_opd_in_range(o: Opd, st: LState, w: Width)
     ensures
         in_range(opd_val(o, st, w), w),
 {
     match o {
         Opd::Reg(r) => {
-            if st.temps.dom().contains(r) {
-                lemma_wrap_in_range(st.temps[r] as int, w);
+            if st.ints.dom().contains(r) {
+                lemma_wrap_in_range(st.ints[r] as int, w);
             }
         },
         Opd::Imm(c) => lemma_wrap_in_range(c as int, w),
@@ -235,7 +186,7 @@ proof fn lemma_opd_in_range(o: Opd, st: Env, w: Width)
 }
 
 /// The immediates code generation uses read as themselves.
-proof fn lemma_small_imms(st: Env, w: Width)
+proof fn lemma_small_imms(st: LState, w: Width)
     ensures
         opd_val(Opd::Imm(0), st, w) == 0,
         opd_val(Opd::Imm(1), st, w) == 1,
@@ -246,38 +197,57 @@ proof fn lemma_small_imms(st: Env, w: Width)
     lemma_wrap_id(-1, w);
 }
 
-// ===== Hoare rules for instructions ==============================================
+// ===== Hoare rules for instructions =====================================
 
-/// `{ agree(st0, ·, n) }  is[k] writes v to d  { d = v, agree(st0, ·, n) }`
+/// `{ same_below(st0, ·, n) }  is[k] writes v to d
+///  { d = v, same_below(st0, ·, n) }`
 ///
 /// For any instruction whose effect is to write `v` to a scratch register
 /// `d >= n`: afterwards `d` reads `v`, every other register reads as
-/// before, memory is unchanged, and so are operands below `n`.
-proof fn rule_write(is: Seq<Instr>, k: int, d: Reg, v: int, st0: Env, st: Env, n: Reg, w: Width) -> (st2: Env)
+/// before, the heap and the world are unchanged, and so are operands below
+/// `n`.
+proof fn rule_write(
+    is: Seq<Instr>,
+    k: int,
+    d: Reg,
+    v: int,
+    st0: LState,
+    st: LState,
+    n: Reg,
+    w: Width,
+) -> (st2: LState)
     requires
         0 <= k < is.len(),
-        step(is[k], st, w) == LRes::Ok(set_temp(st, d, v)),
+        step(is[k], st, w) == LRes::Ok(set_reg(st, d, v)),
         in_range(v, w),
         d >= n,
-        agree(st0, st, n, w),
+        same_below(st0, st, n, w),
     ensures
         run(from(is, k), st, w) == run(from(is, k + 1), st2, w),
-        read_temp(st2, d, w) == v,
-        forall|r: Reg| r != d ==> #[trigger] read_temp(st2, r, w) == read_temp(st, r, w),
-        forall|o: Opd| opd_below(o, n) ==> #[trigger] opd_val(o, st2, w) == opd_val(o, st, w),
-        agree(st0, st2, n, w),
+        read_reg(st2, d, w) == v,
+        forall|r: Reg|
+            r != d ==> #[trigger] read_reg(st2, r, w) == read_reg(st, r, w),
+        forall|o: Opd| opd_below(o, n) ==> #[trigger] opd_val(o, st2, w)
+            == opd_val(o, st, w),
+        same_below(st0, st2, n, w),
 {
     lemma_run_from(is, k, st, w);
     lemma_wrap_id(v, w);
-    lemma_set_temp(st, d, v, w);
-    let st2 = set_temp(st, d, v);
-    assert forall|r: Reg| r < n implies #[trigger] read_temp(st0, r, w) == read_temp(st2, r, w) by {
-        assert(read_temp(st0, r, w) == read_temp(st, r, w));
+    lemma_set_reg(st, d, v, w);
+    let st2 = set_reg(st, d, v);
+    assert forall|r: Reg| r < n implies #[trigger] read_reg(st0, r, w)
+        == read_reg(st2, r, w) by {
+        assert(read_reg(st0, r, w) == read_reg(st, r, w));
+    }
+    assert forall|r: Reg| r < n implies #[trigger] read_preg(st0, r)
+        == read_preg(st2, r) by {
+        assert(read_preg(st0, r) == read_preg(st, r));
     }
     st2
 }
 
-/// `{ agree(st0, ·, n) }  is[k] writes v to d, v2 to d2  { d = v, d2 = v2, agree(st0, ·, n) }`
+/// `{ same_below(st0, ·, n) }  is[k] writes v to d, v2 to d2
+///  { d = v, d2 = v2, same_below(st0, ·, n) }`
 proof fn rule_write2(
     is: Seq<Instr>,
     k: int,
@@ -285,42 +255,60 @@ proof fn rule_write2(
     v: int,
     d2: Reg,
     v2: int,
-    st0: Env,
-    st: Env,
+    st0: LState,
+    st: LState,
     n: Reg,
     w: Width,
-) -> (st2: Env)
+) -> (st2: LState)
     requires
         0 <= k < is.len(),
-        step(is[k], st, w) == LRes::Ok(set_temp(set_temp(st, d, v), d2, v2)),
+        step(is[k], st, w) == LRes::Ok(set_reg(set_reg(st, d, v), d2, v2)),
         in_range(v, w),
         in_range(v2, w),
         d >= n,
         d2 >= n,
         d != d2,
-        agree(st0, st, n, w),
+        same_below(st0, st, n, w),
     ensures
         run(from(is, k), st, w) == run(from(is, k + 1), st2, w),
-        read_temp(st2, d, w) == v,
-        read_temp(st2, d2, w) == v2,
-        forall|r: Reg| r != d && r != d2 ==> #[trigger] read_temp(st2, r, w) == read_temp(st, r, w),
-        forall|o: Opd| opd_below(o, n) ==> #[trigger] opd_val(o, st2, w) == opd_val(o, st, w),
-        agree(st0, st2, n, w),
+        read_reg(st2, d, w) == v,
+        read_reg(st2, d2, w) == v2,
+        forall|r: Reg|
+            r != d && r != d2 ==> #[trigger] read_reg(st2, r, w) == read_reg(
+                st,
+                r,
+                w,
+            ),
+        forall|o: Opd| opd_below(o, n) ==> #[trigger] opd_val(o, st2, w)
+            == opd_val(o, st, w),
+        same_below(st0, st2, n, w),
 {
     lemma_run_from(is, k, st, w);
     lemma_wrap_id(v, w);
     lemma_wrap_id(v2, w);
-    lemma_set_temp(st, d, v, w);
-    lemma_set_temp(set_temp(st, d, v), d2, v2, w);
-    let st2 = set_temp(set_temp(st, d, v), d2, v2);
-    assert forall|r: Reg| r < n implies #[trigger] read_temp(st0, r, w) == read_temp(st2, r, w) by {
-        assert(read_temp(st0, r, w) == read_temp(st, r, w));
+    lemma_set_reg(st, d, v, w);
+    lemma_set_reg(set_reg(st, d, v), d2, v2, w);
+    let st2 = set_reg(set_reg(st, d, v), d2, v2);
+    assert forall|r: Reg| r < n implies #[trigger] read_reg(st0, r, w)
+        == read_reg(st2, r, w) by {
+        assert(read_reg(st0, r, w) == read_reg(st, r, w));
+    }
+    assert forall|r: Reg| r < n implies #[trigger] read_preg(st0, r)
+        == read_preg(st2, r) by {
+        assert(read_preg(st0, r) == read_preg(st, r));
     }
     st2
 }
 
 /// `{ c = 0 } guard c, f { }`  and  `{ c != 0 } guard c, f { fault f }`
-proof fn rule_guard(is: Seq<Instr>, k: int, c: Opd, f: Fault, st: Env, w: Width)
+proof fn rule_guard(
+    is: Seq<Instr>,
+    k: int,
+    c: Opd,
+    f: Fault,
+    st: LState,
+    w: Width,
+)
     requires
         0 <= k < is.len(),
         is[k] == Instr::Guard(c, f),
@@ -334,49 +322,105 @@ proof fn rule_guard(is: Seq<Instr>, k: int, c: Opd, f: Fault, st: Env, w: Width)
     lemma_run_from(is, k, st, w);
 }
 
-// ===== triples for code ===========================================================
+// ===== triples for code =================================================
 
-/// The Hoare triple of expression code, for one start state `st`:
+/// The Hoare triple of code that computes a value, for one start state
+/// `st`:
 ///
-/// - if `r` is a value `v`:  `{ st } is { o = v, agree(st, ·, n) }`
+/// - if `r` is a value `v`:  `{ st } is { o = v, same_below(st, ·, n) }`
 /// - if `r` is a fault `f`:  `{ st } is { fault f }`
 ///
 /// Either way the code has no undefined behaviour.
-pub open spec fn computes(is: Seq<Instr>, st: Env, o: Opd, r: Ev, n: Reg, w: Width) -> bool {
+pub open spec fn computes(
+    is: Seq<Instr>,
+    st: LState,
+    o: Opd,
+    r: Ev,
+    n: Reg,
+    w: Width,
+) -> bool {
     match r {
-        Ev::Val(v) => run(is, st, w) is Ok && opd_val(o, run(is, st, w)->Ok_0, w) == v && agree(
-            st,
-            run(is, st, w)->Ok_0,
-            n,
-            w,
-        ),
+        Ev::Val(v) => {
+            &&& run(is, st, w) is Ok
+            &&& opd_val(o, run(is, st, w)->Ok_0, w) == v
+            &&& same_below(st, run(is, st, w)->Ok_0, n, w)
+        },
         Ev::Err(f) => run(is, st, w) == LRes::Fault(f),
     }
 }
 
-/// `is` computes `e` into `o`, from every state, using scratch registers
-/// from `n` up to `n2`.
-pub open spec fn exp_code_ok(e: Exp, is: Seq<Instr>, o: Opd, n: Reg, n2: Reg, mode: Mode) -> bool {
-    &&& n <= n2
+/// From every machine state that agrees below `base` with a state of the
+/// IR in which `e` is well-typed, `is` computes `e` into `o` and keeps the
+/// registers below `n`.
+pub open spec fn exp_computes(
+    e: Exp,
+    is: Seq<Instr>,
+    o: Opd,
+    base: Reg,
+    n: Reg,
+    mode: Mode,
+) -> bool {
+    let w = mode.width;
+    forall|cert: Cert, lits: nat, g: Seq<Ty>, ht: HeapTys, env: Env,
+        st: LState|
+        #![trigger agree(cert, lits, g, ht, env, st, base, w)]
+        exp_ok(e, cert, lits, g) && agree(cert, lits, g, ht, env, st, base, w)
+            ==> computes(is, st, o, eval(e, env, mode), n, w)
+}
+
+/// `is` computes `e` into `o` (`exp_computes`); the temporaries of `e` are
+/// below `base`, and the scratch registers from `n` up to `n2`.
+pub open spec fn exp_code_ok(
+    e: Exp,
+    is: Seq<Instr>,
+    o: Opd,
+    base: Reg,
+    n: Reg,
+    n2: Reg,
+    mode: Mode,
+) -> bool {
+    &&& base <= n <= n2
     &&& opd_below(o, n2)
-    &&& forall|st: Env| #[trigger] computes(is, st, o, eval(e, st, mode), n, mode.width)
+    &&& exp_computes(e, is, o, base, n, mode)
 }
 
 /// `is` computes `oa op ob` into `o` (operands below `n`), from every
 /// state, using scratch registers from `n` up to `n2`.
-pub open spec fn op_code_ok(op: BinOp, is: Seq<Instr>, oa: Opd, ob: Opd, o: Opd, n: Reg, n2: Reg, mode: Mode) -> bool {
+pub open spec fn op_code_ok(
+    op: BinOp,
+    is: Seq<Instr>,
+    oa: Opd,
+    ob: Opd,
+    o: Opd,
+    n: Reg,
+    n2: Reg,
+    mode: Mode,
+) -> bool {
     let w = mode.width;
     &&& n <= n2
     &&& opd_below(o, n2)
-    &&& forall|st: Env| #[trigger]
-        computes(is, st, o, eval_binop(op, opd_val(oa, st, w), opd_val(ob, st, w), mode), n, w)
+    &&& forall|st: LState| #[trigger]
+        computes(
+            is,
+            st,
+            o,
+            eval_binop(op, opd_val(oa, st, w), opd_val(ob, st, w), mode),
+            n,
+            w,
+        )
 }
 
-// ===== operator code =================================================================
+// ===== operator code ====================================================
 
 /// Code for `+ - *`: an instruction without `nsw` when overflow wraps; the
 /// overflow intrinsic and a guard when it traps.
-pub open spec fn arith_seq(aop: Arith, oa: Opd, ob: Opd, d: Reg, mode: Mode) -> Seq<Instr> {
+pub open spec fn arith_seq(
+    aop: Arith,
+    oa: Opd,
+    ob: Opd,
+    d: Reg,
+    mode: Mode,
+) -> Seq<Instr> {
     match mode.overflow {
         Overflow::Wrap => seq![Instr::Bin(aop, d, oa, ob)],
         Overflow::Trap => seq![
@@ -392,7 +436,15 @@ pub open spec fn arith_of(op: BinOp, aop: Arith) -> bool {
     ||| op == BinOp::Mul && aop == Arith::Mul
 }
 
-proof fn lemma_arith_code(op: BinOp, aop: Arith, oa: Opd, ob: Opd, d: Reg, n: Reg, mode: Mode)
+proof fn lemma_arith_code(
+    op: BinOp,
+    aop: Arith,
+    oa: Opd,
+    ob: Opd,
+    d: Reg,
+    n: Reg,
+    mode: Mode,
+)
     requires
         arith_of(op, aop),
         opd_below(oa, n),
@@ -400,17 +452,34 @@ proof fn lemma_arith_code(op: BinOp, aop: Arith, oa: Opd, ob: Opd, d: Reg, n: Re
         d >= n,
         d + 2 <= u32::MAX,
     ensures
-        op_code_ok(op, arith_seq(aop, oa, ob, d, mode), oa, ob, Opd::Reg(d), n, (d + 2) as Reg, mode),
+        op_code_ok(
+            op,
+            arith_seq(aop, oa, ob, d, mode),
+            oa,
+            ob,
+            Opd::Reg(d),
+            n,
+            (d + 2) as Reg,
+            mode,
+        ),
 {
     hide(wrap);
     let w = mode.width;
     let c = arith_seq(aop, oa, ob, d, mode);
-    assert forall|st: Env| #[trigger]
-        computes(c, st, Opd::Reg(d), eval_binop(op, opd_val(oa, st, w), opd_val(ob, st, w), mode), n, w) by {
+    assert forall|st: LState| #[trigger]
+        computes(
+            c,
+            st,
+            Opd::Reg(d),
+            eval_binop(op, opd_val(oa, st, w), opd_val(ob, st, w), mode),
+            n,
+            w,
+        ) by {
         let (x, y) = (opd_val(oa, st, w), opd_val(ob, st, w));
         let r = arith(aop, x, y);
         lemma_from_ends(c, st, w);
         lemma_wrap_in_range(r, w);
+        lemma_same_refl(st, n, w);
         match mode.overflow {
             Overflow::Wrap => {
                 // { oa = x, ob = y }
@@ -422,10 +491,12 @@ proof fn lemma_arith_code(op: BinOp, aop: Arith, oa: Opd, ob: Opd, d: Reg, n: Re
             Overflow::Trap => {
                 // { oa = x, ob = y }
                 let ov = (d + 1) as Reg;
-                let s1 = rule_write2(c, 0, d, wrap(r, w), ov, bool_val(!in_range(r, w)), st, st, n, w);
+                let b = bool_val(!in_range(r, w));
+                let s1 = rule_write2(c, 0, d, wrap(r, w), ov, b, st, st, n, w);
                 // { d = wrap(x op y), ov = [x op y overflows] }
                 rule_guard(c, 1, Opd::Reg(ov), Fault::Overflow, s1, w);
-                // overflow: fault Overflow, as the IR does;  otherwise { d = x op y }
+                // overflow: fault Overflow, as the IR does;
+                // otherwise { d = x op y }
                 lemma_from_ends(c, s1, w);
                 if in_range(r, w) {
                     lemma_wrap_id(r, w);
@@ -442,7 +513,15 @@ pub open spec fn pred_of(op: BinOp, p: Pred) -> bool {
     ||| op == BinOp::Ne && p == Pred::Ne
 }
 
-proof fn lemma_cmp_code(op: BinOp, p: Pred, oa: Opd, ob: Opd, d: Reg, n: Reg, mode: Mode)
+proof fn lemma_cmp_code(
+    op: BinOp,
+    p: Pred,
+    oa: Opd,
+    ob: Opd,
+    d: Reg,
+    n: Reg,
+    mode: Mode,
+)
     requires
         pred_of(op, p),
         opd_below(oa, n),
@@ -450,15 +529,32 @@ proof fn lemma_cmp_code(op: BinOp, p: Pred, oa: Opd, ob: Opd, d: Reg, n: Reg, mo
         d >= n,
         d < u32::MAX,
     ensures
-        op_code_ok(op, seq![Instr::Cmp(p, d, oa, ob)], oa, ob, Opd::Reg(d), n, (d + 1) as Reg, mode),
+        op_code_ok(
+            op,
+            seq![Instr::Cmp(p, d, oa, ob)],
+            oa,
+            ob,
+            Opd::Reg(d),
+            n,
+            (d + 1) as Reg,
+            mode,
+        ),
 {
     hide(wrap);
     let w = mode.width;
     let c = seq![Instr::Cmp(p, d, oa, ob)];
-    assert forall|st: Env| #[trigger]
-        computes(c, st, Opd::Reg(d), eval_binop(op, opd_val(oa, st, w), opd_val(ob, st, w), mode), n, w) by {
+    assert forall|st: LState| #[trigger]
+        computes(
+            c,
+            st,
+            Opd::Reg(d),
+            eval_binop(op, opd_val(oa, st, w), opd_val(ob, st, w), mode),
+            n,
+            w,
+        ) by {
         let (x, y) = (opd_val(oa, st, w), opd_val(ob, st, w));
         lemma_from_ends(c, st, w);
+        lemma_same_refl(st, n, w);
         // { oa = x, ob = y }
         let s1 = rule_write(c, 0, d, bool_val(pred(p, x, y)), st, st, n, w);
         // { d = [x p y] }
@@ -503,7 +599,8 @@ proof fn lemma_sdiv_safe(x: int, y: int, w: Width)
 ///   b1  = select m, 1, b        neither 0 nor -1
 ///   q   = sdiv a, b1            defined
 ///   ng  = sub 0, a              (Trap: ssub.with.overflow 0, a -> ng, ov;
-///                                      bad = select m, ov, 0;  guard bad: Overflow)
+///                                      bad = select m, ov, 0;
+///                                      guard bad: Overflow)
 ///   res = select m, ng, q
 /// ```
 ///
@@ -551,13 +648,34 @@ proof fn lemma_div_code(oa: Opd, ob: Opd, d: Reg, n: Reg, mode: Mode)
         d >= n,
         d + 8 <= u32::MAX,
     ensures
-        op_code_ok(BinOp::Div, div_seq(oa, ob, d, mode), oa, ob, Opd::Reg((d + 7) as Reg), n, (d + 8) as Reg, mode),
+        op_code_ok(
+            BinOp::Div,
+            div_seq(oa, ob, d, mode),
+            oa,
+            ob,
+            Opd::Reg((d + 7) as Reg),
+            n,
+            (d + 8) as Reg,
+            mode,
+        ),
 {
     let w = mode.width;
     let c = div_seq(oa, ob, d, mode);
     let o = Opd::Reg((d + 7) as Reg);
-    assert forall|st: Env| #[trigger]
-        computes(c, st, o, eval_binop(BinOp::Div, opd_val(oa, st, w), opd_val(ob, st, w), mode), n, w) by {
+    assert forall|st: LState| #[trigger]
+        computes(
+            c,
+            st,
+            o,
+            eval_binop(
+                BinOp::Div,
+                opd_val(oa, st, w),
+                opd_val(ob, st, w),
+                mode,
+            ),
+            n,
+            w,
+        ) by {
         lemma_div_code_at(oa, ob, d, n, mode, st);
     }
 }
@@ -565,7 +683,14 @@ proof fn lemma_div_code(oa: Opd, ob: Opd, d: Reg, n: Reg, mode: Mode)
 /// Instructions 0-4 of the division code, for a divisor `y != 0`: the
 /// zero check passes, and `q` gets `x / y1`, which is in range, where `y1`
 /// is `y` with `-1` replaced by `1`.
-proof fn lemma_div_head(oa: Opd, ob: Opd, d: Reg, n: Reg, mode: Mode, st: Env) -> (s4: Env)
+proof fn lemma_div_head(
+    oa: Opd,
+    ob: Opd,
+    d: Reg,
+    n: Reg,
+    mode: Mode,
+    st: LState,
+) -> (s4: LState)
     requires
         opd_below(oa, n),
         opd_below(ob, n),
@@ -577,13 +702,17 @@ proof fn lemma_div_head(oa: Opd, ob: Opd, d: Reg, n: Reg, mode: Mode, st: Env) -
             let w = mode.width;
             let c = div_seq(oa, ob, d, mode);
             let (x, y) = (opd_val(oa, st, w), opd_val(ob, st, w));
-            let y1 = if y == -1 { 1 } else { y };
+            let y1 = if y == -1 {
+                1
+            } else {
+                y
+            };
             &&& run(c, st, w) == run(from(c, 5), s4, w)
-            &&& read_temp(s4, (d + 1) as Reg, w) == bool_val(y == -1)
-            &&& read_temp(s4, (d + 3) as Reg, w) == trunc_div(x, y1)
+            &&& read_reg(s4, (d + 1) as Reg, w) == bool_val(y == -1)
+            &&& read_reg(s4, (d + 3) as Reg, w) == trunc_div(x, y1)
             &&& in_range(trunc_div(x, y1), w)
             &&& opd_val(oa, s4, w) == x
-            &&& agree(st, s4, n, w)
+            &&& same_below(st, s4, n, w)
         }),
 {
     hide(wrap);
@@ -594,6 +723,7 @@ proof fn lemma_div_head(oa: Opd, ob: Opd, d: Reg, n: Reg, mode: Mode, st: Env) -
     lemma_opd_in_range(oa, st, w);
     lemma_opd_in_range(ob, st, w);
     lemma_from_ends(c, st, w);
+    lemma_same_refl(st, n, w);
     // { oa = x, ob = y, y != 0 }
     lemma_small_imms(st, w);
     let s1 = rule_write(c, 0, z, bool_val(y == 0), st, st, n, w);
@@ -603,7 +733,11 @@ proof fn lemma_div_head(oa: Opd, ob: Opd, d: Reg, n: Reg, mode: Mode, st: Env) -
     lemma_small_imms(s1, w);
     let s2 = rule_write(c, 2, m, bool_val(y == -1), st, s1, n, w);
     // { m = [y = -1] }
-    let y1 = if y == -1 { 1 } else { y };
+    let y1 = if y == -1 {
+        1
+    } else {
+        y
+    };
     lemma_small_imms(s2, w);
     let s3 = rule_write(c, 3, b1, y1, st, s2, n, w);
     // { b1 = y1 },  which is neither 0 nor -1
@@ -615,7 +749,14 @@ proof fn lemma_div_head(oa: Opd, ob: Opd, d: Reg, n: Reg, mode: Mode, st: Env) -
 
 /// The division code computes `x / y`, faulting on `y = 0` and, when
 /// overflow traps, on `MIN / -1`.
-proof fn lemma_div_code_at(oa: Opd, ob: Opd, d: Reg, n: Reg, mode: Mode, st: Env)
+proof fn lemma_div_code_at(
+    oa: Opd,
+    ob: Opd,
+    d: Reg,
+    n: Reg,
+    mode: Mode,
+    st: LState,
+)
     requires
         opd_below(oa, n),
         opd_below(ob, n),
@@ -628,7 +769,12 @@ proof fn lemma_div_code_at(oa: Opd, ob: Opd, d: Reg, n: Reg, mode: Mode, st: Env
                 div_seq(oa, ob, d, mode),
                 st,
                 Opd::Reg((d + 7) as Reg),
-                eval_binop(BinOp::Div, opd_val(oa, st, w), opd_val(ob, st, w), mode),
+                eval_binop(
+                    BinOp::Div,
+                    opd_val(oa, st, w),
+                    opd_val(ob, st, w),
+                    mode,
+                ),
                 n,
                 w,
             )
@@ -651,11 +797,12 @@ proof fn lemma_div_code_at(oa: Opd, ob: Opd, d: Reg, n: Reg, mode: Mode, st: Env
         // { ob = 0 }
         lemma_from_ends(c, st, w);
         lemma_small_imms(st, w);
+        lemma_same_refl(st, n, w);
         let s1 = rule_write(c, 0, z, 1, st, st, n, w);
         // { z = 1 }
         rule_guard(c, 1, Opd::Reg(z), Fault::DivByZero, s1, w);
         // fault DivByZero, as the IR does
-        return;
+        return ;
     }
     let s4 = lemma_div_head(oa, ob, d, n, mode, st);
     // { oa = x, m = [y = -1], q = x / y1 },  x / y1 in range
@@ -670,23 +817,37 @@ proof fn lemma_div_code_at(oa: Opd, ob: Opd, d: Reg, n: Reg, mode: Mode, st: Env
         Overflow::Wrap => {
             let s5 = rule_write(c, 5, ng, wrap(-x, w), st, s4, n, w);
             // { ng = wrap(-x) }
-            let v = if y == -1 { wrap(-x, w) } else { trunc_div(x, y) };
+            let v = if y == -1 {
+                wrap(-x, w)
+            } else {
+                trunc_div(x, y)
+            };
             let s6 = rule_write(c, 6, res, v, st, s5, n, w);
-            // { res = (y = -1 ? wrap(-x) : x / y) }  = x / y wrapped, as in the IR
+            // { res = (y = -1 ? wrap(-x) : x / y) }
+            //   = x / y wrapped, as in the IR
             lemma_from_ends(c, s6, w);
             lemma_finish_wrap(trunc_div(x, y), mode);
         },
         Overflow::Trap => {
-            let s5 = rule_write2(c, 5, ng, wrap(-x, w), ov, bool_val(!in_range(-x, w)), st, s4, n, w);
+            let b = bool_val(!in_range(-x, w));
+            let s5 = rule_write2(c, 5, ng, wrap(-x, w), ov, b, st, s4, n, w);
             // { ng = wrap(-x), ov = [-x overflows] }
-            let bv = if y == -1 { bool_val(!in_range(-x, w)) } else { 0 };
+            let bv = if y == -1 {
+                b
+            } else {
+                0
+            };
             lemma_small_imms(s5, w);
             let s6 = rule_write(c, 6, bad, bv, st, s5, n, w);
             // { bad = [y = -1 and -x overflows] }
             rule_guard(c, 7, Opd::Reg(bad), Fault::Overflow, s6, w);
             // bad: fault Overflow, as the IR does for MIN / -1
             if bv == 0 {
-                let v = if y == -1 { -x } else { trunc_div(x, y) };
+                let v = if y == -1 {
+                    -x
+                } else {
+                    trunc_div(x, y)
+                };
                 let s7 = rule_write(c, 8, res, v, st, s6, n, w);
                 // { res = x / y }, as in the IR
                 lemma_from_ends(c, s7, w);
@@ -695,8 +856,68 @@ proof fn lemma_div_code_at(oa: Opd, ob: Opd, d: Reg, n: Reg, mode: Mode, st: Env
     }
 }
 
+// ===== expression code ==================================================
+
+/// A constant needs no code: it is an immediate.
+proof fn lemma_const_code(k: i64, base: Reg, n: Reg, mode: Mode)
+    requires
+        base <= n,
+    ensures
+        exp_code_ok(
+            Exp::Const(k),
+            Seq::empty(),
+            Opd::Imm(k),
+            base,
+            n,
+            n,
+            mode,
+        ),
+{
+    let w = mode.width;
+    let (e, none) = (Exp::Const(k), Seq::<Instr>::empty());
+    assert forall|cert: Cert, lits: nat, g: Seq<Ty>, ht: HeapTys, env: Env,
+        st: LState|
+        #![trigger agree(cert, lits, g, ht, env, st, base, w)]
+        exp_ok(e, cert, lits, g) && agree(cert, lits, g, ht, env, st, base, w)
+        implies computes(none, st, Opd::Imm(k), eval(e, env, mode), n, w) by {
+        lemma_same_refl(st, n, w);
+    }
+}
+
+/// A temporary below `base` needs no code: it is the register of the same
+/// number.
+proof fn lemma_temp_code(t: Temp, base: Reg, n: Reg, mode: Mode)
+    requires
+        t < base,
+        base <= n,
+    ensures
+        exp_code_ok(
+            Exp::Temp(t),
+            Seq::empty(),
+            Opd::Reg(t),
+            base,
+            n,
+            n,
+            mode,
+        ),
+{
+    let w = mode.width;
+    let (e, none) = (Exp::Temp(t), Seq::<Instr>::empty());
+    assert forall|cert: Cert, lits: nat, g: Seq<Ty>, ht: HeapTys, env: Env,
+        st: LState|
+        #![trigger agree(cert, lits, g, ht, env, st, base, w)]
+        exp_ok(e, cert, lits, g) && agree(cert, lits, g, ht, env, st, base, w)
+        implies computes(none, st, Opd::Reg(t), eval(e, env, mode), n, w) by {
+        // { register t holds temporary t }
+        assert(read_reg(st, t, w) == read_temp(env, t, w));
+        lemma_same_refl(st, n, w);
+    }
+}
+
 /// Code for `a op b`: the code for `a`, then for `b`, then for `op`.  The
-/// code for `b` uses scratch registers above `a`'s result, so it keeps it.
+/// code for `b` uses scratch registers above `a`'s result, so it keeps it,
+/// and it keeps the registers below `base`, so the state still agrees with
+/// the IR's when it starts.
 proof fn lemma_bin_code(
     op: BinOp,
     a: Exp,
@@ -707,6 +928,7 @@ proof fn lemma_bin_code(
     oa: Opd,
     ob: Opd,
     o: Opd,
+    base: Reg,
     n: Reg,
     n1: Reg,
     n2: Reg,
@@ -714,47 +936,53 @@ proof fn lemma_bin_code(
     mode: Mode,
 )
     requires
-        exp_below(b, n),
-        exp_code_ok(a, ia, oa, n, n1, mode),
-        exp_code_ok(b, ib, ob, n1, n2, mode),
+        exp_code_ok(a, ia, oa, base, n, n1, mode),
+        exp_code_ok(b, ib, ob, base, n1, n2, mode),
         op_code_ok(op, iop, oa, ob, o, n2, n3, mode),
     ensures
-        exp_code_ok(mk_bin(op, a, b), ia + ib + iop, o, n, n3, mode),
+        exp_code_ok(mk_bin(op, a, b), ia + ib + iop, o, base, n, n3, mode),
 {
     let w = mode.width;
     let is = ia + ib + iop;
-    assert forall|st: Env| #[trigger] computes(is, st, o, eval(mk_bin(op, a, b), st, mode), n, w) by {
+    let e = mk_bin(op, a, b);
+    assert forall|cert: Cert, lits: nat, g: Seq<Ty>, ht: HeapTys, env: Env,
+        st: LState|
+        #![trigger agree(cert, lits, g, ht, env, st, base, w)]
+        exp_ok(e, cert, lits, g) && agree(cert, lits, g, ht, env, st, base, w)
+        implies computes(is, st, o, eval(e, env, mode), n, w) by {
         lemma_run_append(ia + ib, iop, st, w);
         lemma_run_append(ia, ib, st, w);
-        assert(computes(ia, st, oa, eval(a, st, mode), n, w));
-        if let Ev::Val(x) = eval(a, st, mode) {
+        // { exp_ok(a), exp_ok(b) }
+        assert(computes(ia, st, oa, eval(a, env, mode), n, w));
+        if let Ev::Val(x) = eval(a, env, mode) {
             let s1 = run(ia, st, w)->Ok_0;
-            // { oa = x, agree(st, ·, n) }
-            lemma_eval_agree(b, st, s1, n, mode);
-            assert(computes(ib, s1, ob, eval(b, s1, mode), n1, w));
-            if let Ev::Val(y) = eval(b, st, mode) {
+            // { oa = x, same_below(st, ·, n) }: still agrees with env
+            lemma_same_mono(st, s1, n, base, w);
+            lemma_agree_same(cert, lits, g, ht, env, st, s1, base, w);
+            assert(computes(ib, s1, ob, eval(b, env, mode), n1, w));
+            if let Ev::Val(y) = eval(b, env, mode) {
                 let s2 = run(ib, s1, w)->Ok_0;
-                // { oa = x (it is below n1), ob = y, agree(st, ·, n) }
+                // { oa = x (it is below n1), ob = y, same_below(st, ·, n) }
                 assert(opd_val(oa, s2, w) == x) by {
                     if let Opd::Reg(r) = oa {
-                        assert(read_temp(s1, r, w) == read_temp(s2, r, w));
+                        assert(read_reg(s1, r, w) == read_reg(s2, r, w));
                     }
                 }
-                lemma_agree_mono(s1, s2, n1, n, w);
-                lemma_agree_trans(st, s1, s2, n, w);
+                lemma_same_mono(s1, s2, n1, n, w);
+                lemma_same_trans(st, s1, s2, n, w);
                 assert(computes(iop, s2, o, eval_binop(op, x, y, mode), n2, w));
                 if let Ev::Val(v) = eval_binop(op, x, y, mode) {
                     // { o = x op y }
                     let s3 = run(iop, s2, w)->Ok_0;
-                    lemma_agree_mono(s2, s3, n2, n, w);
-                    lemma_agree_trans(st, s2, s3, n, w);
+                    lemma_same_mono(s2, s3, n2, n, w);
+                    lemma_same_trans(st, s2, s3, n, w);
                 }
             }
         }
     }
 }
 
-// ===== the expression compiler =========================================================
+// ===== the expression compiler ==========================================
 
 pub struct ExpCode {
     pub instrs: Vec<Instr>,
@@ -765,14 +993,24 @@ pub struct ExpCode {
 
 /// Code for an operator on operands below `n`, with scratch registers
 /// from `d >= n` up.
-#[allow(unused_variables)] // `n` appears only in the contract
-fn op_code(op: BinOp, oa: Opd, ob: Opd, d: Reg, n: Reg, mode: Mode) -> (r: Option<(Vec<Instr>, Opd, Reg)>)
+#[allow(unused_variables)]  // `n` appears only in the contract
+fn op_code(op: BinOp, oa: Opd, ob: Opd, d: Reg, n: Reg, mode: Mode) -> (r:
+    Option<(Vec<Instr>, Opd, Reg)>)
     requires
         opd_below(oa, n),
         opd_below(ob, n),
         d >= n,
     ensures
-        r matches Some((is, o, n2)) ==> op_code_ok(op, is@, oa, ob, o, n, n2, mode),
+        r matches Some((is, o, n2)) ==> op_code_ok(
+            op,
+            is@,
+            oa,
+            ob,
+            o,
+            n,
+            n2,
+            mode,
+        ),
 {
     if d > u32::MAX - 8 {
         return None;
@@ -798,20 +1036,25 @@ fn op_code(op: BinOp, oa: Opd, ob: Opd, d: Reg, n: Reg, mode: Mode) -> (r: Optio
         }
         Some((is, Opd::Reg(d), d + 2))
     } else if matches!(op, BinOp::Div) {
+        let (m, b1, q, ng) = (d + 1, d + 2, d + 3, d + 4);
         is.push(Instr::Cmp(Pred::Eq, d, ob, Opd::Imm(0)));
         is.push(Instr::Guard(Opd::Reg(d), Fault::DivByZero));
-        is.push(Instr::Cmp(Pred::Eq, d + 1, ob, Opd::Imm(-1)));
-        is.push(Instr::Select(d + 2, Opd::Reg(d + 1), Opd::Imm(1), ob));
-        is.push(Instr::SDiv(d + 3, oa, Opd::Reg(d + 2)));
+        is.push(Instr::Cmp(Pred::Eq, m, ob, Opd::Imm(-1)));
+        is.push(Instr::Select(b1, Opd::Reg(m), Opd::Imm(1), ob));
+        is.push(Instr::SDiv(q, oa, Opd::Reg(b1)));
         match mode.overflow {
-            Overflow::Wrap => is.push(Instr::Bin(Arith::Sub, d + 4, Opd::Imm(0), oa)),
+            Overflow::Wrap => {
+                is.push(Instr::Bin(Arith::Sub, ng, Opd::Imm(0), oa))
+            },
             Overflow::Trap => {
-                is.push(Instr::BinOvf(Arith::Sub, d + 4, d + 5, Opd::Imm(0), oa));
-                is.push(Instr::Select(d + 6, Opd::Reg(d + 1), Opd::Reg(d + 5), Opd::Imm(0)));
-                is.push(Instr::Guard(Opd::Reg(d + 6), Fault::Overflow));
+                let (ov, bad) = (d + 5, d + 6);
+                is.push(Instr::BinOvf(Arith::Sub, ng, ov, Opd::Imm(0), oa));
+                let (rm, rov) = (Opd::Reg(m), Opd::Reg(ov));
+                is.push(Instr::Select(bad, rm, rov, Opd::Imm(0)));
+                is.push(Instr::Guard(Opd::Reg(bad), Fault::Overflow));
             },
         }
-        is.push(Instr::Select(d + 7, Opd::Reg(d + 1), Opd::Reg(d + 4), Opd::Reg(d + 3)));
+        is.push(Instr::Select(d + 7, Opd::Reg(m), Opd::Reg(ng), Opd::Reg(q)));
         proof {
             assert(is@ =~= div_seq(oa, ob, d, mode));
             lemma_div_code(oa, ob, d, n, mode);
@@ -833,27 +1076,68 @@ fn op_code(op: BinOp, oa: Opd, ob: Opd, d: Reg, n: Reg, mode: Mode) -> (r: Optio
     }
 }
 
-/// Compile `e` with scratch registers from `n` up; `None` if registers run
-/// out.
-pub fn compile_exp(e: &Exp, n: Reg, mode: Mode) -> (r: Option<ExpCode>)
+/// Compile `e`, whose temporaries are below `base`, with scratch registers
+/// from `n` up; `None` if registers run out.
+pub fn compile_exp(e: &Exp, base: Reg, n: Reg, mode: Mode) -> (r: Option<
+    ExpCode,
+>)
     requires
-        exp_below(*e, n),
+        exp_below(*e, base),
+        base <= n,
     ensures
-        r matches Some(c) ==> exp_code_ok(*e, c.instrs@, c.opd, n, c.next, mode),
+        r matches Some(c) ==> exp_code_ok(
+            *e,
+            c.instrs@,
+            c.opd,
+            base,
+            n,
+            c.next,
+            mode,
+        ),
     decreases *e,
 {
     match e {
-        Exp::Const(c) => Some(ExpCode { instrs: Vec::new(), opd: Opd::Imm(*c), next: n }),
-        Exp::Temp(t) => Some(ExpCode { instrs: Vec::new(), opd: Opd::Reg(*t), next: n }),
-        Exp::BinOp(op, a, b) => {
-            let ca = compile_exp(a, n, mode)?;
+        Exp::Const(k) => {
             proof {
-                lemma_exp_below_mono(**b, n, ca.next);
+                lemma_const_code(*k, base, n, mode);
             }
-            let cb = compile_exp(b, ca.next, mode)?;
-            let (iop, o, n3) = op_code(*op, ca.opd, cb.opd, cb.next, cb.next, mode)?;
+            Some(ExpCode { instrs: Vec::new(), opd: Opd::Imm(*k), next: n })
+        },
+        Exp::Temp(t) => {
             proof {
-                lemma_bin_code(*op, **a, **b, ca.instrs@, cb.instrs@, iop@, ca.opd, cb.opd, o, n, ca.next, cb.next, n3, mode);
+                lemma_temp_code(*t, base, n, mode);
+            }
+            Some(ExpCode { instrs: Vec::new(), opd: Opd::Reg(*t), next: n })
+        },
+        Exp::BinOp(op, a, b) => {
+            let ca = compile_exp(a, base, n, mode)?;
+            let cb = compile_exp(b, base, ca.next, mode)?;
+            let (iop, o, n3) = op_code(
+                *op,
+                ca.opd,
+                cb.opd,
+                cb.next,
+                cb.next,
+                mode,
+            )?;
+            proof {
+                lemma_bin_code(
+                    *op,
+                    **a,
+                    **b,
+                    ca.instrs@,
+                    cb.instrs@,
+                    iop@,
+                    ca.opd,
+                    cb.opd,
+                    o,
+                    base,
+                    n,
+                    ca.next,
+                    cb.next,
+                    n3,
+                    mode,
+                );
                 assert(*e == mk_bin(*op, **a, **b));
             }
             let ghost all = ca.instrs@ + cb.instrs@ + iop@;
@@ -872,7 +1156,7 @@ pub fn compile_exp(e: &Exp, n: Reg, mode: Mode) -> (r: Option<ExpCode>)
     }
 }
 
-// ===== straight-line statements ==========================================================
+// ===== straight-line statements =========================================
 
 /// Statements without control flow: they compile to one basic block.
 pub open spec fn straight(s: Stm) -> bool
@@ -941,10 +1225,11 @@ pub fn is_cfg_stm(s: &Stm) -> (r: bool)
     }
 }
 
-/// The Hoare triple of statement code, for an IR state `env` and a machine
-/// state `st` that agree below `base`:
+/// The Hoare triple of statement code, for a certificate `cert` under
+/// which `s` is well-typed, a heap typing `ht`, and a state `env` of the
+/// IR and a machine state `st` that agree below `base`:
 ///
-/// - if `s` ends in `env2`:   `{ st } is { agree(env2, ·, base) }`
+/// - if `s` ends in `env2`:   `{ st } is { agree_grown(env2, ·) }`
 /// - if `s` faults with `f`:  `{ st } is { fault f }`
 ///
 /// Straight-line code neither breaks, exits nor times out.
@@ -953,64 +1238,100 @@ pub open spec fn stm_code_ok_at(
     is: Seq<Instr>,
     base: Reg,
     mode: Mode,
+    cert: Cert,
+    lits: nat,
+    g: Seq<Ty>,
+    ht: HeapTys,
     env: Env,
-    st: Env,
+    st: LState,
     f: nat,
     fs: Seq<Fun>,
 ) -> bool {
     let w = mode.width;
     match exec(s, env, f, mode, fs) {
-        Outcome::Done(env2) => run(is, st, w) is Ok && agree(env2, run(is, st, w)->Ok_0, base, w),
+        Outcome::Done(env2) => {
+            &&& run(is, st, w) is Ok
+            &&& agree_grown(
+                cert,
+                lits,
+                g,
+                ht,
+                env2,
+                run(is, st, w)->Ok_0,
+                base,
+                w,
+            )
+        },
         Outcome::Fault(e, _) => run(is, st, w) == LRes::Fault(e),
-        Outcome::Break(_, _) => false,
-        Outcome::Exit(_, _) => false,
-        Outcome::Timeout(_) => false,
+        _ => false,
     }
 }
 
-pub open spec fn stm_code_ok(s: Stm, is: Seq<Instr>, base: Reg, mode: Mode) -> bool {
-    forall|env: Env, st: Env, f: nat, fs: Seq<Fun>|
-        agree(env, st, base, mode.width) ==> #[trigger] stm_code_ok_at(s, is, base, mode, env, st, f, fs)
+pub open spec fn stm_code_ok(
+    s: Stm,
+    is: Seq<Instr>,
+    base: Reg,
+    mode: Mode,
+) -> bool {
+    let w = mode.width;
+    forall|cert: Cert, lits: nat, g: Seq<Ty>, ht: HeapTys, env: Env,
+        st: LState, f: nat, fs: Seq<Fun>|
+        stm_ok(s, cert, lits, g) && agree(cert, lits, g, ht, env, st, base, w)
+            ==> #[trigger] stm_code_ok_at(
+            s, is, base, mode, cert, lits, g, ht, env, st, f, fs,
+        )
 }
 
 /// `t := e`: the code for `e`, then a copy into `t`.
-proof fn lemma_move_code(t: Temp, e: Exp, ie: Seq<Instr>, o: Opd, base: Reg, n2: Reg, mode: Mode)
+proof fn lemma_move_code(
+    t: Temp,
+    e: Exp,
+    ie: Seq<Instr>,
+    o: Opd,
+    base: Reg,
+    n2: Reg,
+    mode: Mode,
+)
     requires
-        t < base,
-        exp_below(e, base),
-        exp_code_ok(e, ie, o, base, n2, mode),
+        exp_code_ok(e, ie, o, base, base, n2, mode),
     ensures
         stm_code_ok(Stm::Move(t, e), ie + seq![Instr::Mov(t, o)], base, mode),
 {
     let w = mode.width;
-    let c = seq![Instr::Mov(t, o)];
-    let is = ie + c;
-    assert forall|env: Env, st: Env, f: nat, fs: Seq<Fun>| agree(env, st, base, w) implies #[trigger] stm_code_ok_at(
-        Stm::Move(t, e),
-        is,
-        base,
-        mode,
-        env,
-        st,
-        f,
-        fs,
+    let s = Stm::Move(t, e);
+    let mv = seq![Instr::Mov(t, o)];
+    let is = ie + mv;
+    assert forall|cert: Cert, lits: nat, g: Seq<Ty>, ht: HeapTys, env: Env,
+        st: LState, f: nat, fs: Seq<Fun>|
+        stm_ok(s, cert, lits, g) && agree(cert, lits, g, ht, env, st, base, w)
+        implies #[trigger] stm_code_ok_at(
+        s, is, base, mode, cert, lits, g, ht, env, st, f, fs,
     ) by {
-        lemma_run_append(ie, c, st, w);
-        lemma_eval_agree(e, env, st, base, mode);
-        assert(computes(ie, st, o, eval(e, st, mode), base, w));
+        lemma_run_append(ie, mv, st, w);
+        // { exp_ok(e) }
+        assert(computes(ie, st, o, eval(e, env, mode), base, w));
         if let Ev::Val(v) = eval(e, env, mode) {
             let s1 = run(ie, st, w)->Ok_0;
-            // { o = v, agree(env, ·, base) }
-            lemma_agree_trans(env, st, s1, base, w);
-            lemma_run_one(c[0], s1, w);
+            // { o = v, agree(env, ·) }
+            lemma_agree_same(cert, lits, g, ht, env, st, s1, base, w);
+            lemma_run_one(mv[0], s1, w);
             // { t = v }: agrees with the IR's  env[t := v]
-            lemma_agree_set_both(env, s1, t, v, base, w);
+            lemma_agree_set(cert, lits, g, ht, env, s1, t, v, base, w);
+            let (env2, s2) = (set_temp(env, t, v), set_reg(s1, t, v));
+            lemma_agree_grown(cert, lits, g, ht, env2, s2, base, w);
         }
     }
 }
 
 /// `a; b`: the code for `a`, then for `b`.
-proof fn lemma_seq_code(a: Stm, b: Stm, ia: Seq<Instr>, ib: Seq<Instr>, base: Reg, mode: Mode)
+proof fn lemma_seq_code(
+    a: Stm,
+    b: Stm,
+    ia: Seq<Instr>,
+    ib: Seq<Instr>,
+    base: Reg,
+    mode: Mode,
+)
     requires
         stm_code_ok(a, ia, base, mode),
         stm_code_ok(b, ib, base, mode),
@@ -1020,22 +1341,33 @@ proof fn lemma_seq_code(a: Stm, b: Stm, ia: Seq<Instr>, ib: Seq<Instr>, base: Re
     let w = mode.width;
     let s = Stm::Seq(Box::new(a), Box::new(b));
     let is = ia + ib;
-    assert forall|env: Env, st: Env, f: nat, fs: Seq<Fun>| agree(env, st, base, w) implies #[trigger] stm_code_ok_at(
-        s,
-        is,
-        base,
-        mode,
-        env,
-        st,
-        f,
-        fs,
+    assert forall|cert: Cert, lits: nat, g: Seq<Ty>, ht: HeapTys, env: Env,
+        st: LState, f: nat, fs: Seq<Fun>|
+        stm_ok(s, cert, lits, g) && agree(cert, lits, g, ht, env, st, base, w)
+        implies #[trigger] stm_code_ok_at(
+        s, is, base, mode, cert, lits, g, ht, env, st, f, fs,
     ) by {
         lemma_run_append(ia, ib, st, w);
-        assert(stm_code_ok_at(a, ia, base, mode, env, st, f, fs));
+        assert(stm_code_ok_at(
+            a, ia, base, mode, cert, lits, g, ht, env, st, f, fs,
+        ));
         if let Outcome::Done(env1) = exec(a, env, f, mode, fs) {
             let s1 = run(ia, st, w)->Ok_0;
-            // { agree(env1, ·, base) }
-            assert(stm_code_ok_at(b, ib, base, mode, env1, s1, f, fs));
+            // { agree(env1, ·) for a heap typing ht1 that extends ht }
+            let ht1 = choose|ht1: HeapTys|
+                grows(ht, ht1) && agree(cert, lits, g, ht1, env1, s1, base, w);
+            assert(stm_code_ok_at(
+                b, ib, base, mode, cert, lits, g, ht1, env1, s1, f, fs,
+            ));
+            if let Outcome::Done(env2) = exec(b, env1, f, mode, fs) {
+                let s2 = run(ib, s1, w)->Ok_0;
+                // { agree(env2, ·) for a heap typing ht2 that extends ht1 }
+                let ht2 = choose|ht2: HeapTys|
+                    grows(ht1, ht2)
+                        && agree(cert, lits, g, ht2, env2, s2, base, w);
+                lemma_grows_trans(ht, ht1, ht2);
+                assert(agree(cert, lits, g, ht2, env2, s2, base, w));
+            }
         }
     }
 }
@@ -1053,11 +1385,11 @@ pub fn compile_stm(s: &Stm, base: Reg, mode: Mode) -> (r: Option<Vec<Instr>>)
     match s {
         Stm::Nop => Some(Vec::new()),
         Stm::Move(t, e) => {
-            let ce = compile_exp(e, base, mode)?;
-            proof {
-                lemma_move_code(*t, *e, ce.instrs@, ce.opd, base, ce.next, mode);
-            }
+            let ce = compile_exp(e, base, base, mode)?;
             let ghost ie = ce.instrs@;
+            proof {
+                lemma_move_code(*t, *e, ie, ce.opd, base, ce.next, mode);
+            }
             let mut is = ce.instrs;
             is.push(Instr::Mov(*t, ce.opd));
             proof {
@@ -1084,14 +1416,18 @@ pub fn compile_stm(s: &Stm, base: Reg, mode: Mode) -> (r: Option<Vec<Instr>>)
     }
 }
 
-// ===== whole straight-line programs ======================================================
+// ===== whole straight-line programs =====================================
 
 fn max_reg(x: Reg, y: Reg) -> (r: Reg)
     ensures
         r >= x,
         r >= y,
 {
-    if x < y { y } else { x }
+    if x < y {
+        y
+    } else {
+        x
+    }
 }
 
 /// A register bound for the temporaries of `e`.
@@ -1102,7 +1438,11 @@ fn exp_bound(e: &Exp) -> (r: Option<Reg>)
 {
     match e {
         Exp::Const(_) => Some(0),
-        Exp::Temp(t) => if *t < u32::MAX { Some(*t + 1) } else { None },
+        Exp::Temp(t) => if *t < u32::MAX {
+            Some(*t + 1)
+        } else {
+            None
+        },
         Exp::BinOp(_, a, b) => {
             let (x, y) = (exp_bound(a)?, exp_bound(b)?);
             let m = max_reg(x, y);
@@ -1195,25 +1535,43 @@ pub fn compile_block(s: &Stm, mode: Mode) -> (r: Option<Block>)
     Some(Block { instrs, base })
 }
 
-/// **Correctness of the block.**  Started from the IR's state, the block
-/// never has undefined behaviour; it ends in a state that reads the same
-/// values as the IR's from every temporary and has the same memory, or
-/// faults with the same error.
-pub proof fn theorem_block_correct(s: Stm, b: Block, mode: Mode, env: Env, f: nat, fs: Seq<Fun>)
-    requires stm_code_ok(s, b.instrs@, b.base, mode),
+/// **Correctness of the block.**  Let the statement be well-typed under
+/// certificate `cert`, and let the machine start in a state that agrees
+/// with the IR's under heap typing `ht`.  Then the block never has
+/// undefined behaviour; it ends in a state that agrees with the IR's end
+/// state, for a heap typing that extends `ht`, or faults with the same
+/// error.
+pub proof fn theorem_block_correct(
+    s: Stm,
+    b: Block,
+    mode: Mode,
+    cert: Cert,
+    lits: nat,
+    g: Seq<Ty>,
+    ht: HeapTys,
+    env: Env,
+    st: LState,
+    f: nat,
+    fs: Seq<Fun>,
+)
+    requires
+        stm_code_ok(s, b.instrs@, b.base, mode),
+        stm_ok(s, cert, lits, g),
+        agree(cert, lits, g, ht, env, st, b.base, mode.width),
     ensures
-        run(b.instrs@, env, mode.width) != LRes::UB,
-        exec(s, env, f, mode, fs) is Done ==> run(b.instrs@, env, mode.width) is Ok && agree(
-            exec(s, env, f, mode, fs)->Done_0,
-            run(b.instrs@, env, mode.width)->Ok_0,
-            b.base,
-            mode.width,
-        ),
-        exec(s, env, f, mode, fs) is Fault ==> run(b.instrs@, env, mode.width) == LRes::Fault(
-            exec(s, env, f, mode, fs)->Fault_0,
-        ),
+        ({
+            let w = mode.width;
+            let ir = exec(s, env, f, mode, fs);
+            let ll = run(b.instrs@, st, w);
+            &&& ll != LRes::UB
+            &&& ir matches Outcome::Done(env2) ==> ll matches LRes::Ok(st2)
+                && agree_grown(cert, lits, g, ht, env2, st2, b.base, w)
+            &&& ir matches Outcome::Fault(x, _) ==> ll == LRes::Fault(x)
+        }),
 {
-    assert(stm_code_ok_at(s, b.instrs@, b.base, mode, env, env, f, fs));
+    assert(stm_code_ok_at(
+        s, b.instrs@, b.base, mode, cert, lits, g, ht, env, st, f, fs,
+    ));
 }
 
 } // verus!

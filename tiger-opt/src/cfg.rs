@@ -25,11 +25,22 @@
 //! with some fuel, the IR ends the same way with that fuel; and when the
 //! IR ends, the graph ends the same way with enough fuel.  So the two also
 //! diverge together.
+//!
+//! As in `codegen.rs`, the run starts from a machine state that agrees
+//! with a well-typed state of the IR, under a certificate and a heap
+//! typing; `lemma_cfg` carries the heap typing along and returns the one
+//! the end states agree for (`ends_agree`).
 use crate::codegen::*;
 use crate::ir::*;
+#[allow(unused_imports)] // used only in specifications and proofs
+use crate::layout::*;
 use crate::lir::*;
 #[allow(unused_imports)] // used only in specifications and proofs
 use crate::sem::*;
+#[allow(unused_imports)] // used only in specifications and proofs
+use crate::shape::*;
+#[allow(unused_imports)] // used only in specifications and proofs
+use crate::shape_sound::*;
 use vstd::prelude::*;
 
 verus! {
@@ -52,16 +63,16 @@ pub open spec fn nblocks(s: Stm) -> nat
     }
 }
 
-/// The instructions `is` compute `c` into `o` from every state.
+/// From every machine state that agrees with a state of the IR in which
+/// `cond` is well-typed, the instructions `is` compute `cond` into `o`.
 pub open spec fn cond_ok(
-    c: Exp,
+    cond: Exp,
     is: Seq<Instr>,
     o: Opd,
     base: Reg,
     mode: Mode,
 ) -> bool {
-    forall|st: Env|
-        #[trigger] computes(is, st, o, eval(c, st, mode), base, mode.width)
+    exp_computes(cond, is, o, base, base, mode)
 }
 
 /// The blocks `bs` hold code for `s` from block `e` on: it jumps to `next`
@@ -183,10 +194,10 @@ pub proof fn lemma_cfg_ok_extend(
 pub open spec fn reaches(
     bs: Seq<BasicBlock>,
     e: Label,
-    st: Env,
+    st: LState,
     k: nat,
     l: Label,
-    st2: Env,
+    st2: LState,
     w: Width,
 ) -> bool {
     forall|g: nat|
@@ -204,7 +215,7 @@ pub open spec fn reaches(
 pub open spec fn faults_after(
     bs: Seq<BasicBlock>,
     e: Label,
-    st: Env,
+    st: LState,
     k: nat,
     x: Fault,
     w: Width,
@@ -217,7 +228,7 @@ pub open spec fn faults_after(
 pub open spec fn times_out(
     bs: Seq<BasicBlock>,
     e: Label,
-    st: Env,
+    st: LState,
     f: nat,
     w: Width,
 ) -> bool {
@@ -225,31 +236,25 @@ pub open spec fn times_out(
         g <= f ==> #[trigger] run_cfg(bs, e, st, g, w) == CRes::Timeout
 }
 
-/// The code from block `e`, started in `st`, does what the IR outcome `o`
+/// The code from block `e`, started in `st`, goes where the IR outcome `o`
 /// with fuel `f` says: it reaches `next` (or `brk[n]`) after `k` jumps in
-/// a state `st2` that agrees with the IR's, faults the same way, or runs
-/// out of fuel `f` or less.
+/// state `st2`, faults the same way, or runs out of fuel `f` or less.
 pub open spec fn follows(
     o: Outcome,
     bs: Seq<BasicBlock>,
     e: Label,
     next: Label,
     brk: Seq<Label>,
-    st: Env,
+    st: LState,
     f: nat,
     k: nat,
-    st2: Env,
-    base: Reg,
+    st2: LState,
     w: Width,
 ) -> bool {
     match o {
-        Outcome::Done(env2) => {
-            &&& agree(env2, st2, base, w)
-            &&& reaches(bs, e, st, k, next, st2, w)
-        },
-        Outcome::Break(n, env2) => {
+        Outcome::Done(_) => reaches(bs, e, st, k, next, st2, w),
+        Outcome::Break(n, _) => {
             &&& n < brk.len()
-            &&& agree(env2, st2, base, w)
             &&& reaches(bs, e, st, k, brk[n as int], st2, w)
         },
         Outcome::Fault(x, _) => faults_after(bs, e, st, k, x, w),
@@ -259,8 +264,34 @@ pub open spec fn follows(
     }
 }
 
+/// When the IR outcome `o` ends normally or by a `break`, the machine
+/// state `st2` agrees with its end state, for a heap typing `ht2` that
+/// extends `ht`.
+pub open spec fn ends_agree(
+    o: Outcome,
+    st2: LState,
+    cert: Cert,
+    lits: nat,
+    g: Seq<Ty>,
+    ht: HeapTys,
+    ht2: HeapTys,
+    base: Reg,
+    w: Width,
+) -> bool {
+    end_env(o) matches Some(env2) ==> {
+        &&& grows(ht, ht2)
+        &&& agree(cert, lits, g, ht2, env2, st2, base, w)
+    }
+}
+
 /// A block that ends in `st1` and jumps: one jump on, at its target.
-proof fn lemma_jump(bs: Seq<BasicBlock>, l: Label, st: Env, st1: Env, w: Width)
+proof fn lemma_jump(
+    bs: Seq<BasicBlock>,
+    l: Label,
+    st: LState,
+    st1: LState,
+    w: Width,
+)
     requires
         (l as int) < bs.len(),
         run(bs[l as int].instrs@, st, w) == LRes::Ok(st1),
@@ -274,13 +305,13 @@ proof fn lemma_jump(bs: Seq<BasicBlock>, l: Label, st: Env, st1: Env, w: Width)
 proof fn lemma_reaches_trans(
     bs: Seq<BasicBlock>,
     e: Label,
-    st: Env,
+    st: LState,
     k1: nat,
     m: Label,
-    st1: Env,
+    st1: LState,
     k2: nat,
     l: Label,
-    st2: Env,
+    st2: LState,
     w: Width,
 )
     requires
@@ -308,10 +339,10 @@ proof fn lemma_reaches_trans(
 proof fn lemma_reaches_timeout(
     bs: Seq<BasicBlock>,
     e: Label,
-    st: Env,
+    st: LState,
     k1: nat,
     m: Label,
-    st1: Env,
+    st1: LState,
     f2: nat,
     f: nat,
     w: Width,
@@ -347,25 +378,24 @@ proof fn lemma_follows_after(
     o: Outcome,
     bs: Seq<BasicBlock>,
     e: Label,
-    st: Env,
+    st: LState,
     k1: nat,
     m: Label,
-    st1: Env,
+    st1: LState,
     next: Label,
     brk: Seq<Label>,
     f2: nat,
     f: nat,
     k: nat,
-    st2: Env,
-    base: Reg,
+    st2: LState,
     w: Width,
 )
     requires
         reaches(bs, e, st, k1, m, st1, w),
-        follows(o, bs, m, next, brk, st1, f2, k, st2, base, w),
+        follows(o, bs, m, next, brk, st1, f2, k, st2, w),
         f <= f2 + k1,
     ensures
-        follows(o, bs, e, next, brk, st, f, k1 + k, st2, base, w),
+        follows(o, bs, e, next, brk, st, f, k1 + k, st2, w),
 {
     match o {
         Outcome::Done(_) => {
@@ -395,10 +425,12 @@ proof fn lemma_follows_after(
     }
 }
 
-/// **Blocks that hold code for `s` run as `s` does**: from a state that
-/// agrees with the IR's, the run from `e` follows the IR's outcome with
-/// fuel `f` (`follows`).  The result is the number of jumps and the state
-/// in which the code reaches `next` or `brk[n]`.
+/// **Blocks that hold code for `s` run as `s` does**: from a machine state
+/// that agrees with the IR's, the run from `e` follows the IR's outcome
+/// with fuel `f` (`follows`), and ends, if the IR's run ends normally or by
+/// a `break`, in a state that agrees with the IR's (`ends_agree`).  The
+/// result is the number of jumps, the state in which the code reaches
+/// `next` or `brk[n]`, and the heap typing it agrees for.
 pub proof fn lemma_cfg(
     s: Stm,
     bs: Seq<BasicBlock>,
@@ -407,14 +439,19 @@ pub proof fn lemma_cfg(
     brk: Seq<Label>,
     base: Reg,
     mode: Mode,
+    cert: Cert,
+    lits: nat,
+    g: Seq<Ty>,
+    ht: HeapTys,
     env: Env,
-    st: Env,
+    st: LState,
     f: nat,
     fs: Seq<Fun>,
-) -> (r: (nat, Env))
+) -> (r: (nat, LState, HeapTys))
     requires
         stm_cfg_ok(s, bs, e, next, brk, base, mode),
-        agree(env, st, base, mode.width),
+        stm_ok(s, cert, lits, g),
+        agree(cert, lits, g, ht, env, st, base, mode.width),
     ensures
         follows(
             exec(s, env, f, mode, fs),
@@ -426,6 +463,16 @@ pub proof fn lemma_cfg(
             f,
             r.0,
             r.1,
+            mode.width,
+        ),
+        ends_agree(
+            exec(s, env, f, mode, fs),
+            r.1,
+            cert,
+            lits,
+            g,
+            ht,
+            r.2,
             base,
             mode.width,
         ),
@@ -435,18 +482,22 @@ pub proof fn lemma_cfg(
     let blk = bs[e as int];
     if straight(s) {
         // one block, then a jump to `next`
-        assert(stm_code_ok_at(s, blk.instrs@, base, mode, env, st, f, fs));
-        if let Outcome::Done(_) = exec(s, env, f, mode, fs) {
+        assert(stm_code_ok_at(
+            s, blk.instrs@, base, mode, cert, lits, g, ht, env, st, f, fs,
+        ));
+        if let Outcome::Done(env2) = exec(s, env, f, mode, fs) {
             let st2 = run(blk.instrs@, st, w)->Ok_0;
+            let ht2 = choose|ht2: HeapTys|
+                grows(ht, ht2) && agree(cert, lits, g, ht2, env2, st2, base, w);
             lemma_jump(bs, e, st, st2, w);
-            return (1, st2);
+            return (1, st2, ht2);
         }
-        return (0, st);
+        return (0, st, ht);
     }
     match s {
         Stm::Seq(a, b) => {
             let m = (e as nat + nblocks(*a)) as Label;
-            let (ka, sa) = lemma_cfg(
+            let (ka, sa, hta) = lemma_cfg(
                 *a,
                 bs,
                 e,
@@ -454,6 +505,10 @@ pub proof fn lemma_cfg(
                 brk,
                 base,
                 mode,
+                cert,
+                lits,
+                g,
+                ht,
                 env,
                 st,
                 f,
@@ -461,7 +516,7 @@ pub proof fn lemma_cfg(
             );
             if let Outcome::Done(env1) = exec(*a, env, f, mode, fs) {
                 // { at `m` in sa, which agrees with env1 }; then `b`
-                let (kb, sb) = lemma_cfg(
+                let (kb, sb, htb) = lemma_cfg(
                     *b,
                     bs,
                     m,
@@ -469,6 +524,10 @@ pub proof fn lemma_cfg(
                     brk,
                     base,
                     mode,
+                    cert,
+                    lits,
+                    g,
+                    hta,
                     env1,
                     sa,
                     f,
@@ -489,30 +548,31 @@ pub proof fn lemma_cfg(
                     f,
                     kb,
                     sb,
-                    base,
                     w,
                 );
-                (ka + kb, sb)
+                if end_env(o) is Some {
+                    lemma_grows_trans(ht, hta, htb);
+                }
+                (ka + kb, sb, htb)
             } else {
                 // a `break`, a fault or a timeout in `a` ends the sequence
-                (ka, sa)
+                (ka, sa, hta)
             }
         },
-        Stm::If(c, a, b) => {
-            let o = blk.term->CondBr_0;
-            lemma_eval_agree(c, env, st, base, mode);
-            assert(computes(blk.instrs@, st, o, eval(c, st, mode), base, w));
-            if let Ev::Val(v) = eval(c, env, mode) {
+        Stm::If(cond, a, b) => {
+            let (ic, o) = (blk.instrs@, blk.term->CondBr_0);
+            assert(computes(ic, st, o, eval(cond, env, mode), base, w));
+            if let Ev::Val(v) = eval(cond, env, mode) {
                 // { o = v, agree(env, st1) }; then the branch taken
                 let st1 = run(blk.instrs@, st, w)->Ok_0;
-                lemma_agree_trans(env, st, st1, base, w);
+                lemma_agree_same(cert, lits, g, ht, env, st, st1, base, w);
                 lemma_jump(bs, e, st, st1, w);
                 let (sub, l) = if v != 0 {
                     (*a, (e as nat + 1) as Label)
                 } else {
                     (*b, (e as nat + 1 + nblocks(*a)) as Label)
                 };
-                let (k, st2) = lemma_cfg(
+                let (k, st2, ht2) = lemma_cfg(
                     sub,
                     bs,
                     l,
@@ -520,6 +580,10 @@ pub proof fn lemma_cfg(
                     brk,
                     base,
                     mode,
+                    cert,
+                    lits,
+                    g,
+                    ht,
                     env,
                     st1,
                     f,
@@ -540,32 +604,31 @@ pub proof fn lemma_cfg(
                     f,
                     k,
                     st2,
-                    base,
                     w,
                 );
-                (1 + k, st2)
+                (1 + k, st2, ht2)
             } else {
                 // the condition faults
-                (0, st)
+                (0, st, ht)
             }
         },
-        Stm::While(c, b) => {
-            let o = blk.term->CondBr_0;
+        Stm::While(cond, b) => {
+            let (ic, o) = (blk.instrs@, blk.term->CondBr_0);
             let lb = (e as nat + 1) as Label;
             let brk2 = seq![next] + brk;
-            lemma_eval_agree(c, env, st, base, mode);
-            assert(computes(blk.instrs@, st, o, eval(c, st, mode), base, w));
-            if let Ev::Val(v) = eval(c, env, mode) {
+            assert(computes(ic, st, o, eval(cond, env, mode), base, w));
+            if let Ev::Val(v) = eval(cond, env, mode) {
                 let st1 = run(blk.instrs@, st, w)->Ok_0;
-                lemma_agree_trans(env, st, st1, base, w);
+                lemma_agree_same(cert, lits, g, ht, env, st, st1, base, w);
                 lemma_jump(bs, e, st, st1, w);
                 if v == 0 || f == 0 {
                     // the loop ends in st1, or runs out of fuel
-                    return (1, st1);
+                    assert(grows(ht, ht));
+                    return (1, st1, ht);
                 }
                 // { at the body, in st1 }
                 let f1 = (f - 1) as nat;
-                let (kb, sb) = lemma_cfg(
+                let (kb, sb, htb) = lemma_cfg(
                     *b,
                     bs,
                     lb,
@@ -573,6 +636,10 @@ pub proof fn lemma_cfg(
                     brk2,
                     base,
                     mode,
+                    cert,
+                    lits,
+                    g,
+                    ht,
                     env,
                     st1,
                     f1,
@@ -593,7 +660,7 @@ pub proof fn lemma_cfg(
                             sb,
                             w,
                         );
-                        let (kr, sr) = lemma_cfg(
+                        let (kr, sr, htr) = lemma_cfg(
                             s,
                             bs,
                             e,
@@ -601,6 +668,10 @@ pub proof fn lemma_cfg(
                             brk,
                             base,
                             mode,
+                            cert,
+                            lits,
+                            g,
+                            htb,
                             env1,
                             sb,
                             f1,
@@ -621,10 +692,12 @@ pub proof fn lemma_cfg(
                             f,
                             kr,
                             sr,
-                            base,
                             w,
                         );
-                        (1 + kb + kr, sr)
+                        if end_env(or) is Some {
+                            lemma_grows_trans(ht, htb, htr);
+                        }
+                        (1 + kb + kr, sr, htr)
                     },
                     Outcome::Break(n, _) => {
                         // `Break(0)` jumps to `next`, `Break(n + 1)` to
@@ -642,7 +715,7 @@ pub proof fn lemma_cfg(
                             sb,
                             w,
                         );
-                        (1 + kb, sb)
+                        (1 + kb, sb, htb)
                     },
                     ob => {
                         lemma_follows_after(
@@ -659,23 +732,23 @@ pub proof fn lemma_cfg(
                             f,
                             kb,
                             sb,
-                            base,
                             w,
                         );
-                        (1 + kb, sb)
+                        (1 + kb, sb, htb)
                     },
                 }
             } else {
-                (0, st)
+                (0, st, ht)
             }
         },
         Stm::Break(_) => {
             // an empty block that jumps to `brk[n]`
             assert(run(blk.instrs@, st, w) == LRes::Ok(st));
+            assert(grows(ht, ht));
             lemma_jump(bs, e, st, st, w);
-            (1, st)
+            (1, st, ht)
         },
-        _ => (0, st),
+        _ => (0, st, ht),
     }
 }
 
@@ -885,7 +958,7 @@ fn compile_if(
         _ => return false,
     };
     let e = bs.len() as Label;
-    let ce = match compile_exp(c, base, mode) {
+    let ce = match compile_exp(c, base, base, mode) {
         Some(ce) => ce,
         None => return false,
     };
@@ -940,7 +1013,7 @@ fn compile_while(
         _ => return false,
     };
     let e = bs.len() as Label;
-    let ce = match compile_exp(c, base, mode) {
+    let ce = match compile_exp(c, base, base, mode) {
         Some(ce) => ce,
         None => return false,
     };
@@ -1032,40 +1105,49 @@ pub fn compile_body(s: &Stm, mode: Mode) -> (r: Option<Cfg>)
     Some(Cfg { blocks: bs, base })
 }
 
-/// **Correctness of the control-flow graph.**  Started from the IR's
-/// state, the graph never has undefined behaviour.  When it ends with fuel
-/// `g`, the IR ends the same way with fuel `g`: it returns in a state that
-/// agrees with the IR's on every integer temporary and on memory, or
-/// faults with the same error.  When the IR ends, the graph ends the same
-/// way with enough fuel, and when the IR runs out of fuel `g`, so does
-/// the graph.
+/// **Correctness of the control-flow graph.**  Let the statement be
+/// well-typed under certificate `cert`, and let the graph start in a
+/// machine state that agrees with the IR's under heap typing `ht`.  Then
+/// the graph never has undefined behaviour.  When it ends with fuel
+/// `fuel`, the IR ends the same way with that fuel: it returns in a state
+/// that agrees with the IR's end state, for a heap typing that extends
+/// `ht`, or faults with the same error.  When the IR ends, the graph ends
+/// the same way with enough fuel, and when the IR runs out of fuel, so
+/// does the graph.
 pub proof fn theorem_cfg_correct(
     s: Stm,
     c: Cfg,
     mode: Mode,
+    cert: Cert,
+    lits: nat,
+    g: Seq<Ty>,
+    ht: HeapTys,
     env: Env,
-    g: nat,
+    st: LState,
+    fuel: nat,
     fs: Seq<Fun>,
 )
     requires
         cfg_ok(s, c, mode),
+        stm_ok(s, cert, lits, g),
+        agree(cert, lits, g, ht, env, st, c.base, mode.width),
     ensures
         ({
-            let (bs, w) = (c.blocks@, mode.width);
-            let ir = exec(s, env, g, mode, fs);
-            let ll = run_cfg(bs, 0, env, g, w);
+            let (bs, w, base) = (c.blocks@, mode.width, c.base);
+            let ir = exec(s, env, fuel, mode, fs);
+            let ll = run_cfg(bs, 0, st, fuel, w);
             &&& ll != CRes::UB
-            // what the graph does with fuel g, the IR does with fuel g
+            // what the graph does with this fuel, the IR does with it
             &&& ll matches CRes::Ret(st2) ==> ir matches Outcome::Done(env2)
-                && agree(env2, st2, c.base, w)
+                && agree_grown(cert, lits, g, ht, env2, st2, base, w)
             &&& ll matches CRes::Fault(x) ==> ir matches Outcome::Fault(y, _)
                 && x == y
             // what the IR does, the graph does with enough fuel
-            &&& ir matches Outcome::Done(env2) ==> exists|g2: nat|
-                #[trigger] run_cfg(bs, 0, env, g2, w) matches CRes::Ret(st2)
-                    && agree(env2, st2, c.base, w)
-            &&& ir matches Outcome::Fault(x, _) ==> exists|g2: nat|
-                #[trigger] run_cfg(bs, 0, env, g2, w) == CRes::Fault(x)
+            &&& ir matches Outcome::Done(env2) ==> exists|f2: nat|
+                #[trigger] run_cfg(bs, 0, st, f2, w) matches CRes::Ret(st2)
+                    && agree_grown(cert, lits, g, ht, env2, st2, base, w)
+            &&& ir matches Outcome::Fault(x, _) ==> exists|f2: nat|
+                #[trigger] run_cfg(bs, 0, st, f2, w) == CRes::Fault(x)
             &&& ir is Timeout ==> ll is Timeout
         }),
 {
@@ -1074,30 +1156,47 @@ pub proof fn theorem_cfg_correct(
     let end = nblocks(s) as Label;
     let none = Seq::empty();
     let base = c.base;
-    let (k, st2) = lemma_cfg(s, bs, 0, end, none, base, mode, env, env, g, fs);
-    let r = run_cfg(bs, 0, env, g, w);
-    match exec(s, env, g, mode, fs) {
+    let (k, st2, ht2) = lemma_cfg(
+        s,
+        bs,
+        0,
+        end,
+        none,
+        base,
+        mode,
+        cert,
+        lits,
+        g,
+        ht,
+        env,
+        st,
+        fuel,
+        fs,
+    );
+    let r = run_cfg(bs, 0, st, fuel, w);
+    match exec(s, env, fuel, mode, fs) {
         Outcome::Done(env2) => {
             // { at `end` after k jumps, in st2 }: it returns
+            assert(agree(cert, lits, g, ht2, env2, st2, base, w));
             assert(run(bs[end as int].instrs@, st2, w) == LRes::Ok(st2));
-            assert(run_cfg(bs, end, st2, g, w) == CRes::Ret(st2));
-            assert(run_cfg(bs, 0, env, g + k, w)
-                == run_cfg(bs, end, st2, g, w));
-            assert(run_cfg(bs, 0, env, k, w) == run_cfg(bs, end, st2, 0, w));
+            assert(run_cfg(bs, end, st2, fuel, w) == CRes::Ret(st2));
+            assert(run_cfg(bs, 0, st, fuel + k, w)
+                == run_cfg(bs, end, st2, fuel, w));
+            assert(run_cfg(bs, 0, st, k, w) == run_cfg(bs, end, st2, 0, w));
             if !(r is Timeout) {
-                lemma_run_cfg_mono(bs, 0, env, g, g + k, w);
+                lemma_run_cfg_mono(bs, 0, st, fuel, fuel + k, w);
             }
         },
         Outcome::Fault(x, _) => {
-            assert(run_cfg(bs, 0, env, g + k, w) == CRes::Fault(x));
-            assert(run_cfg(bs, 0, env, k, w) == CRes::Fault(x));
+            assert(run_cfg(bs, 0, st, fuel + k, w) == CRes::Fault(x));
+            assert(run_cfg(bs, 0, st, k, w) == CRes::Fault(x));
             if !(r is Timeout) {
-                lemma_run_cfg_mono(bs, 0, env, g, g + k, w);
+                lemma_run_cfg_mono(bs, 0, st, fuel, fuel + k, w);
             }
         },
         _ => {
             // no `break` leaves the statement (`brk` is empty), and no
-            // runtime call is compiled; so it ran out of fuel g, and so
+            // runtime call is compiled; so it ran out of fuel, and so
             // does the graph
             assert(r == CRes::Timeout);
         },

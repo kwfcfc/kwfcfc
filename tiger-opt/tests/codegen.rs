@@ -157,6 +157,12 @@ fn run_llvm(is: &[Instr], st: &mut State, m: Mode) -> Result<(), LlvmEnd> {
                     return Err(LlvmEnd::Fault(f));
                 }
             }
+            Instr::PMov(..)
+            | Instr::PtrEq(..)
+            | Instr::Load(..)
+            | Instr::PLoad(..)
+            | Instr::Store(..)
+            | Instr::PStore(..) => unreachable!("memory is not compiled"),
         }
     }
     Ok(())

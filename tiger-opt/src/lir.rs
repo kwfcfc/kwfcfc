@@ -1,40 +1,209 @@
 //! A model of the subset of LLVM IR that code generation emits
 //! (specification and data types).
 //!
-//! Every register stands for an `alloca` slot of type `iW`, as in clang's
-//! `-O0` output; `mem2reg` turns the slots into SSA values.  An instruction
-//! reads its operands from slots and writes its result to a slot, so the
-//! emitter expands each instruction into loads, one LLVM instruction (or a
-//! short fixed sequence, noted below), and a store.
+//! The machine state (`LState`) is a type of its own, apart from the IR's
+//! `Env`:
+//!
+//! - `ints` and `ptrs` are the `alloca` slots of type `iW` and `ptr`, as
+//!   in clang's `-O0` output; `mem2reg` turns them into SSA values.  Their
+//!   addresses never escape, so they are not part of the heap, as CompCert
+//!   treats local variables whose address is not taken.  An instruction
+//!   reads its operands from slots and writes its result to a slot, so the
+//!   emitter expands each instruction into loads, one LLVM instruction (or
+//!   a short fixed sequence, noted below), and a store.
+//! - `heap` holds the objects the runtime allocated and the string
+//!   literals (global constants).  A pointer is `null` or an object, its
+//!   provenance; the model leaves out numeric addresses.  An address is an
+//!   object and a byte offset into it.
+//! - `world` is the program's dealings with the outside world, as in the
+//!   IR.
+//!
+//! Every Tiger value takes one word of `W` bits: integers are `iW`, and
+//! pointers are `W` bits wide on every target planned.  (A target with
+//! narrower pointers, such as wasm32 with 64-bit integers, would need
+//! another heap model.)  An object of words has a word at each byte offset
+//! `k * W/8`; an access anywhere else is undefined, as a misaligned or
+//! out-of-bounds access is in LLVM.  How the IR's blocks are laid out in
+//! words is `layout.rs`'s concern.
 //!
 //! The semantics follows the LLVM Language Reference for the instructions
 //! used, including where they are undefined: `sdiv` by zero or of `MIN` by
 //! `-1` is immediate undefined behaviour.  Arithmetic carries no `nsw`, so
-//! it wraps.
+//! it wraps.  Where LLVM is lenient the model is strict, so that the proofs
+//! show that code generation does not rely on it: loading an integer from a
+//! word that holds a pointer, or a pointer from one that holds an integer,
+//! is undefined here.
 //!
 //! A function is a control-flow graph of basic blocks (`BasicBlock`):
 //! straight-line instructions, then a terminator (`br`, a conditional
 //! `br`, or `ret`).  `run_cfg` runs it.  LLVM has no fuel; the model uses a
 //! unit of fuel per jump, so that a run that never ends runs out of fuel
 //! for every fuel, as in the IR.
-//!
-//! There are no pointers, loads or stores yet: code generation does not
-//! handle memory so far.
+#[allow(unused_imports)] // used only in specifications and proofs
+use crate::prog::*;
 use crate::sem::*;
 use vstd::prelude::*;
 
 verus! {
 
-/// A slot (`alloca`) of type `iW`.  The IR's temporaries are the registers
+// ===== the machine state ================================================
+
+/// A slot (`alloca`): of type `iW` among the integer registers, `ptr`
+/// among the pointer registers.  The IR's temporaries are the registers
 /// below the program's scratch base; code generation allocates scratch
 /// registers above it.
 pub type Reg = u32;
+
+/// The heap: the IR's memory type, but each block laid out for the target
+/// (`layout.rs`), an array with its length first.
+pub type Heap = Mem;
+
+/// Machine state: integer and pointer slots, the heap and the outside
+/// world.  A slot that was never set reads as `0` or `null` (code
+/// generation clears every slot on entry).  Integers in slots are stored
+/// as `i64`, and truncated to the target width when read.
+pub struct LState {
+    pub ints: Map<Reg, i64>,
+    pub ptrs: Map<Reg, Ptr>,
+    pub heap: Heap,
+    pub world: World,
+}
+
+pub open spec fn read_reg(st: LState, r: Reg, w: Width) -> int {
+    if st.ints.dom().contains(r) {
+        wrap(st.ints[r] as int, w)
+    } else {
+        0
+    }
+}
+
+pub open spec fn read_preg(st: LState, r: Reg) -> Ptr {
+    if st.ptrs.dom().contains(r) {
+        st.ptrs[r]
+    } else {
+        Ptr::Null
+    }
+}
+
+/// Opaque, so that proofs about long instruction sequences do not reason
+/// about nested map updates; `lemma_set_reg` gives its meaning.
+#[verifier::opaque]
+pub open spec fn set_reg(st: LState, r: Reg, v: int) -> LState {
+    LState {
+        ints: st.ints.insert(r, v as i64),
+        ptrs: st.ptrs,
+        heap: st.heap,
+        world: st.world,
+    }
+}
+
+/// Opaque, as `set_reg` is; `lemma_set_preg` gives its meaning.
+#[verifier::opaque]
+pub open spec fn set_preg(st: LState, r: Reg, p: Ptr) -> LState {
+    LState {
+        ints: st.ints,
+        ptrs: st.ptrs.insert(r, p),
+        heap: st.heap,
+        world: st.world,
+    }
+}
+
+pub open spec fn with_heap(st: LState, h: Heap) -> LState {
+    LState { ints: st.ints, ptrs: st.ptrs, heap: h, world: st.world }
+}
+
+/// Reading after a write: the written register reads `v` truncated to `W`
+/// bits, and nothing else changes.
+pub proof fn lemma_set_reg(st: LState, r: Reg, v: int, w: Width)
+    requires
+        i64::MIN <= v <= i64::MAX,
+    ensures
+        read_reg(set_reg(st, r, v), r, w) == wrap(v, w),
+        forall|q: Reg|
+            q != r ==> #[trigger] read_reg(set_reg(st, r, v), q, w)
+                == read_reg(st, q, w),
+        set_reg(st, r, v).ptrs == st.ptrs,
+        set_reg(st, r, v).heap == st.heap,
+        set_reg(st, r, v).world == st.world,
+{
+    reveal(set_reg);
+}
+
+/// Reading after a write of a pointer register: it reads `p`, and nothing
+/// else changes.
+pub proof fn lemma_set_preg(st: LState, r: Reg, p: Ptr)
+    ensures
+        read_preg(set_preg(st, r, p), r) == p,
+        forall|q: Reg|
+            q != r ==> #[trigger] read_preg(set_preg(st, r, p), q)
+                == read_preg(st, q),
+        set_preg(st, r, p).ints == st.ints,
+        set_preg(st, r, p).heap == st.heap,
+        set_preg(st, r, p).world == st.world,
+{
+    reveal(set_preg);
+}
+
+/// The state a compiled program starts in, reading `input`: string
+/// literal `k` is block `k` (a global constant), and no slot is set.
+pub open spec fn init_state(strs: Seq<Vec<u8>>, input: Seq<u8>) -> LState {
+    LState {
+        ints: Map::empty(),
+        ptrs: Map::empty(),
+        heap: init_mem(strs),
+        world: World { events: Seq::empty(), input },
+    }
+}
+
+// ===== the heap =========================================================
+
+/// Bytes per word: `W / 8`.
+pub open spec fn word_bytes(w: Width) -> int {
+    match w {
+        Width::W32 => 4,
+        Width::W64 => 8,
+    }
+}
+
+/// The word at byte offset `off` of the object `p` points to: there is one
+/// if `p` points to an object of words and `off` is a multiple of the word
+/// size inside it.
+///
+/// Opaque, so that proofs about other instructions do not reason about its
+/// division and remainder: `step` mentions it in every case of its match.
+#[verifier::opaque]
+pub open spec fn word_at(h: Heap, p: Ptr, off: int, w: Width) -> Option<Loc> {
+    let s = word_bytes(w);
+    match p {
+        Ptr::Ref(b) => if 0 <= off && off % s == 0 && off / s < words_len(
+            h,
+            b,
+        ) {
+            Some(Loc { block: b, index: (off / s) as nat })
+        } else {
+            None
+        },
+        Ptr::Null => None,
+    }
+}
+
+// ===== instructions =====================================================
 
 #[derive(Clone, Copy, Debug)]
 pub enum Opd {
     Reg(Reg),
     /// An `iW` constant: truncated to `W` bits.
     Imm(i64),
+}
+
+/// A pointer operand.
+#[derive(Clone, Copy, Debug)]
+pub enum POpd {
+    Reg(Reg),
+    /// `null`.
+    Null,
+    /// String literal `k`: a global constant, block `k` of the heap.
+    Str(u32),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -72,20 +241,46 @@ pub enum Instr {
     /// `noreturn` error handler with this fault, or on to the rest of the
     /// block.
     Guard(Opd, Fault),
+    /// Copy a pointer.
+    PMov(Reg, POpd),
+    /// `icmp eq ptr` + `zext`: `1` if both are `null` or both point to the
+    /// same object, `0` otherwise.
+    PtrEq(Reg, POpd, POpd),
+    /// `getelementptr inbounds i8` + `load iW`: the integer in the word at
+    /// the byte offset the operand gives, in the object the pointer
+    /// register points to.  Undefined if there is no such word, or if it
+    /// holds a pointer.
+    Load(Reg, Reg, Opd),
+    /// The same with `load ptr`: undefined if there is no such word, or if
+    /// it holds an integer.
+    PLoad(Reg, Reg, Opd),
+    /// `getelementptr inbounds i8` + `store iW` to the word at that byte
+    /// offset: undefined if there is no such word.
+    Store(Reg, Opd, Opd),
+    /// The same with `store ptr`.
+    PStore(Reg, Opd, POpd),
 }
 
 /// Result of running instructions.
 pub enum LRes {
-    Ok(Env),
+    Ok(LState),
     Fault(Fault),
     /// Undefined behaviour: code generation must never get here.
     UB,
 }
 
-pub open spec fn opd_val(o: Opd, st: Env, w: Width) -> int {
+pub open spec fn opd_val(o: Opd, st: LState, w: Width) -> int {
     match o {
-        Opd::Reg(r) => read_temp(st, r, w),
+        Opd::Reg(r) => read_reg(st, r, w),
         Opd::Imm(c) => wrap(c as int, w),
+    }
+}
+
+pub open spec fn popd_val(p: POpd, st: LState) -> Ptr {
+    match p {
+        POpd::Reg(r) => read_preg(st, r),
+        POpd::Null => Ptr::Null,
+        POpd::Str(k) => Ptr::Ref(k as nat),
     }
 }
 
@@ -106,49 +301,93 @@ pub open spec fn pred(p: Pred, a: int, b: int) -> bool {
     }
 }
 
-pub open spec fn step(i: Instr, st: Env, w: Width) -> LRes {
+/// What the word at byte offset `off` of the object `p` points to holds;
+/// `None` if there is no such word.
+pub open spec fn load_word(st: LState, p: Reg, off: Opd, w: Width) -> Option<
+    Val,
+> {
+    match word_at(st.heap, read_preg(st, p), opd_val(off, st, w), w) {
+        Some(l) => read_loc(st.heap, l),
+        None => None,
+    }
+}
+
+/// Write `v` to the word at byte offset `off` of the object `p` points to;
+/// undefined if there is no such word.
+pub open spec fn store_word(
+    st: LState,
+    p: Reg,
+    off: Opd,
+    v: Val,
+    w: Width,
+) -> LRes {
+    match word_at(st.heap, read_preg(st, p), opd_val(off, st, w), w) {
+        Some(l) => LRes::Ok(with_heap(st, write_loc(st.heap, l, v))),
+        None => LRes::UB,
+    }
+}
+
+pub open spec fn step(i: Instr, st: LState, w: Width) -> LRes {
     match i {
-        Instr::Mov(d, a) => LRes::Ok(set_temp(st, d, opd_val(a, st, w))),
+        Instr::Mov(d, a) => LRes::Ok(set_reg(st, d, opd_val(a, st, w))),
         Instr::Bin(op, d, a, b) => {
             let r = arith(op, opd_val(a, st, w), opd_val(b, st, w));
-            LRes::Ok(set_temp(st, d, wrap(r, w)))
+            LRes::Ok(set_reg(st, d, wrap(r, w)))
         },
         Instr::BinOvf(op, d, ov, a, b) => {
             let r = arith(op, opd_val(a, st, w), opd_val(b, st, w));
-            LRes::Ok(set_temp(set_temp(st, d, wrap(r, w)), ov, bool_val(!in_range(r, w))))
+            let st1 = set_reg(st, d, wrap(r, w));
+            LRes::Ok(set_reg(st1, ov, bool_val(!in_range(r, w))))
         },
         Instr::SDiv(d, a, b) => {
             let (x, y) = (opd_val(a, st, w), opd_val(b, st, w));
             if y == 0 || (x == min_int(w) && y == -1) {
                 LRes::UB
             } else {
-                LRes::Ok(set_temp(st, d, trunc_div(x, y)))
+                LRes::Ok(set_reg(st, d, trunc_div(x, y)))
             }
         },
-        Instr::Cmp(p, d, a, b) => LRes::Ok(
-            set_temp(st, d, bool_val(pred(p, opd_val(a, st, w), opd_val(b, st, w)))),
-        ),
-        Instr::Select(d, c, a, b) => LRes::Ok(
-            set_temp(
-                st,
-                d,
-                if opd_val(c, st, w) != 0 {
-                    opd_val(a, st, w)
-                } else {
-                    opd_val(b, st, w)
-                },
-            ),
-        ),
+        Instr::Cmp(p, d, a, b) => {
+            let v = bool_val(pred(p, opd_val(a, st, w), opd_val(b, st, w)));
+            LRes::Ok(set_reg(st, d, v))
+        },
+        Instr::Select(d, c, a, b) => {
+            let v = if opd_val(c, st, w) != 0 {
+                opd_val(a, st, w)
+            } else {
+                opd_val(b, st, w)
+            };
+            LRes::Ok(set_reg(st, d, v))
+        },
         Instr::Guard(c, f) => if opd_val(c, st, w) != 0 {
             LRes::Fault(f)
         } else {
             LRes::Ok(st)
         },
+        Instr::PMov(d, p) => LRes::Ok(set_preg(st, d, popd_val(p, st))),
+        Instr::PtrEq(d, p, q) => {
+            let v = bool_val(popd_val(p, st) == popd_val(q, st));
+            LRes::Ok(set_reg(st, d, v))
+        },
+        Instr::Load(d, p, off) => match load_word(st, p, off, w) {
+            Some(Val::Int(v)) => LRes::Ok(set_reg(st, d, wrap(v, w))),
+            _ => LRes::UB,
+        },
+        Instr::PLoad(d, p, off) => match load_word(st, p, off, w) {
+            Some(Val::Ptr(x)) => LRes::Ok(set_preg(st, d, x)),
+            _ => LRes::UB,
+        },
+        Instr::Store(p, off, v) => {
+            store_word(st, p, off, Val::Int(opd_val(v, st, w)), w)
+        },
+        Instr::PStore(p, off, v) => {
+            store_word(st, p, off, Val::Ptr(popd_val(v, st)), w)
+        },
     }
 }
 
 /// Run a straight-line sequence of instructions.
-pub open spec fn run(is: Seq<Instr>, st: Env, w: Width) -> LRes
+pub open spec fn run(is: Seq<Instr>, st: LState, w: Width) -> LRes
     decreases is.len(),
 {
     if is.len() == 0 {
@@ -161,7 +400,12 @@ pub open spec fn run(is: Seq<Instr>, st: Env, w: Width) -> LRes
     }
 }
 
-pub proof fn lemma_run_append(a: Seq<Instr>, b: Seq<Instr>, st: Env, w: Width)
+pub proof fn lemma_run_append(
+    a: Seq<Instr>,
+    b: Seq<Instr>,
+    st: LState,
+    w: Width,
+)
     ensures
         run(a + b, st, w) == match run(a, st, w) {
             LRes::Ok(st1) => run(b, st1, w),
@@ -180,7 +424,7 @@ pub proof fn lemma_run_append(a: Seq<Instr>, b: Seq<Instr>, st: Env, w: Width)
     }
 }
 
-pub proof fn lemma_run_one(i: Instr, st: Env, w: Width)
+pub proof fn lemma_run_one(i: Instr, st: LState, w: Width)
     ensures
         run(seq![i], st, w) == step(i, st, w),
 {
@@ -195,7 +439,7 @@ pub open spec fn from(is: Seq<Instr>, k: int) -> Seq<Instr> {
 
 /// Running `is` from position `k` is running instruction `k`, then the
 /// rest.
-pub proof fn lemma_run_from(is: Seq<Instr>, k: int, st: Env, w: Width)
+pub proof fn lemma_run_from(is: Seq<Instr>, k: int, st: LState, w: Width)
     requires
         0 <= k < is.len(),
     ensures
@@ -209,13 +453,63 @@ pub proof fn lemma_run_from(is: Seq<Instr>, k: int, st: Env, w: Width)
 }
 
 /// All of `is` is `is` from position `0`, and nothing is left at the end.
-pub proof fn lemma_from_ends(is: Seq<Instr>, st: Env, w: Width)
+pub proof fn lemma_from_ends(is: Seq<Instr>, st: LState, w: Width)
     ensures
         from(is, 0) == is,
         run(from(is, is.len() as int), st, w) == LRes::Ok(st),
 {
     assert(from(is, 0) =~= is);
     assert(from(is, is.len() as int) =~= Seq::<Instr>::empty());
+}
+
+// ===== keeping registers ================================================
+
+/// `b` reads as `a` from every register below `n`, integer or pointer, and
+/// has the same heap and world.
+pub open spec fn same_below(a: LState, b: LState, n: Reg, w: Width) -> bool {
+    &&& forall|r: Reg|
+        r < n ==> #[trigger] read_reg(a, r, w) == read_reg(b, r, w)
+    &&& forall|r: Reg| r < n ==> #[trigger] read_preg(a, r) == read_preg(b, r)
+    &&& b.heap == a.heap
+    &&& b.world == a.world
+}
+
+pub proof fn lemma_same_refl(a: LState, n: Reg, w: Width)
+    ensures
+        same_below(a, a, n, w),
+{
+}
+
+pub proof fn lemma_same_trans(
+    a: LState,
+    b: LState,
+    c: LState,
+    n: Reg,
+    w: Width,
+)
+    requires
+        same_below(a, b, n, w),
+        same_below(b, c, n, w),
+    ensures
+        same_below(a, c, n, w),
+{
+    assert forall|r: Reg| r < n implies #[trigger] read_reg(a, r, w)
+        == read_reg(c, r, w) by {
+        assert(read_reg(b, r, w) == read_reg(c, r, w));
+    }
+    assert forall|r: Reg| r < n implies #[trigger] read_preg(a, r)
+        == read_preg(c, r) by {
+        assert(read_preg(b, r) == read_preg(c, r));
+    }
+}
+
+pub proof fn lemma_same_mono(a: LState, b: LState, n: Reg, m: Reg, w: Width)
+    requires
+        same_below(a, b, n, w),
+        m <= n,
+    ensures
+        same_below(a, b, m, w),
+{
 }
 
 // ===== control-flow graphs ==============================================
@@ -245,7 +539,7 @@ pub struct BasicBlock {
 
 /// How a run of a control-flow graph ends.
 pub enum CRes {
-    Ret(Env),
+    Ret(LState),
     Fault(Fault),
     /// Undefined behaviour: code generation must never get here.
     UB,
@@ -254,7 +548,7 @@ pub enum CRes {
 }
 
 /// The block a terminator jumps to.
-pub open spec fn target(t: Term, st: Env, w: Width) -> Label {
+pub open spec fn target(t: Term, st: LState, w: Width) -> Label {
     match t {
         Term::Br(l) => l,
         Term::CondBr(c, l1, l2) => if opd_val(c, st, w) != 0 {
@@ -271,7 +565,7 @@ pub open spec fn target(t: Term, st: Env, w: Width) -> Label {
 pub open spec fn run_cfg(
     bs: Seq<BasicBlock>,
     l: Label,
-    st: Env,
+    st: LState,
     fuel: nat,
     w: Width,
 ) -> CRes
@@ -301,7 +595,7 @@ pub open spec fn run_cfg(
 pub proof fn lemma_run_cfg_mono(
     bs: Seq<BasicBlock>,
     l: Label,
-    st: Env,
+    st: LState,
     f1: nat,
     f2: nat,
     w: Width,

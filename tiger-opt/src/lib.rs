@@ -19,7 +19,10 @@
 //!   it as a certificate, with a checker
 //! - [`shape_sound`]: what the certificate guarantees of a run: a typing
 //!   of the heap that every run keeps
-//! - [`lir`]: a model of the LLVM IR subset that code generation emits
+//! - [`lir`]: a model of the LLVM IR subset that code generation emits,
+//!   with a machine state of its own
+//! - [`layout`]: how a machine state represents a state of the IR: the
+//!   layout of blocks in the heap by their types, and agreement
 //! - [`codegen`]: translation from the IR to that model: expressions and
 //!   straight-line code to basic blocks
 //! - [`cfg`]: translation of structured control flow (`If`, `While`,
@@ -30,6 +33,7 @@ pub mod cfg;
 pub mod codegen;
 pub mod fold;
 pub mod ir;
+pub mod layout;
 pub mod lir;
 pub mod pipeline;
 pub mod prog;

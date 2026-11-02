@@ -281,8 +281,8 @@ state:
   caller's.
 
 A program starts well-typed, so a well-typed program ends well-typed
-(`theorem_shapes_sound`). Code generation for memory will carry the heap
-typing along and lay out each block by its type.
+(`theorem_shapes_sound`). Code generation carries the heap typing along
+and lays out each block by its type (see Code generation).
 
 The passes keep a program well-typed, as they keep it well-formed:
 `keeps_shapes(s, r)` says that `r` is well-typed wherever `s` is, under
@@ -386,12 +386,23 @@ holds for its optimised form too.
 ## Code generation
 
 `src/lir.rs` models the subset of LLVM IR that codegen emits, following
-the LLVM Language Reference. Every register stands for an `alloca` slot,
-as in clang's `-O0` output, and `mem2reg` later turns the slots into SSA
+the LLVM Language Reference. Its machine state (`LState`) is a type of
+its own: integer and pointer slots, the heap, and the outside world.
+Every register stands for an `alloca` slot of type `iW` or `ptr`, as in
+clang's `-O0` output, and `mem2reg` later turns the slots into SSA
 values. An instruction reads its operands from slots and writes its
-result to a slot. The model includes LLVM's undefined behaviour: `sdiv`
-by zero, or of `MIN` by `-1`, is UB. Arithmetic carries no `nsw`, so it
-wraps.
+result to a slot. The heap holds the objects the runtime allocated and
+the string literals. A pointer is `null` or an object (its provenance),
+and an address is an object and a byte offset. Every Tiger value takes
+one word of `W` bits, as pointers are `W` bits wide on every target
+planned, so an object of words has a word at each byte offset `k * W/8`.
+
+The model includes LLVM's undefined behaviour: `sdiv` by zero or of
+`MIN` by `-1`, and an access with no word at its address (`null`, out of
+bounds, misaligned). Where LLVM is lenient the model is strict: loading
+an integer from a word that holds a pointer, or a pointer from one that
+holds an integer, is undefined too, so the proofs show that codegen never
+does it. Arithmetic carries no `nsw`, so it wraps.
 
 | Model instruction | LLVM                                                 |
 |-------------------|------------------------------------------------------|
@@ -402,13 +413,29 @@ wraps.
 | `Select`          | `icmp ne 0` + `select`                               |
 | `Guard`           | `icmp ne 0` + `br` to a call of the runtime's        |
 |                   | `noreturn` error handler                             |
+| `PMov`            | copy of a `ptr` slot                                 |
+| `PtrEq`           | `icmp eq ptr` + `zext`                               |
+| `Load`, `PLoad`   | `getelementptr inbounds i8` + `load iW` / `ptr`      |
+| `Store`, `PStore` | `getelementptr inbounds i8` + `store iW` / `ptr`     |
 | `Br`, `CondBr`    | `br`, and `icmp ne 0` + `br i1` (block terminators)  |
 | `Ret`             | `ret` (block terminator)                             |
 
 A function is a control-flow graph: basic blocks of instructions, each
 ended by a terminator. `run_cfg` runs it, with a unit of fuel per jump so
-that a loop that never ends runs out of every fuel. The model has no
-pointers, loads or stores yet.
+that a loop that never ends runs out of every fuel. Codegen does not
+emit the pointer and memory instructions yet.
+
+`src/layout.rs` says how a machine state represents a state of the IR.
+The heap has the IR's blocks under the same numbers, each laid out by its
+type in a heap typing (see Types): a string as its bytes, a record with
+field `k` in word `k`, and an array with its length in word `0` and
+element `i` in word `i + 1` (`lay_out`, `mem_rel`). Every block of words
+fits in the address space, so the byte offset of each of its words is an
+`iW`. A machine state *agrees* with a state of the IR (`agree`) when the
+IR's state is well-typed, every register below the scratch base holds
+what the temporary of that number holds, integer and pointer alike, the
+heap lays out the IR's memory, and the outside world is the same. A
+program starts in agreeing states (`lemma_init_agree`).
 
 `src/codegen.rs` translates integer expressions that do not touch memory
 or pointers, and straight-line statements (`Nop`, `Move`, `Seq`), to one
@@ -419,19 +446,26 @@ and selects `0 - x` for `x / -1`. That negation wraps or traps like any
 other overflow, so `sdiv` never meets its undefined cases.
 
 The proofs are Hoare-style. The correctness of a piece of code is a
-triple (`computes` for expressions, `stm_code_ok` for statements). Three
-rules cover single instructions: `rule_write` (`{ } i { d = v }`, with
-every other register and memory unchanged), `rule_write2` (two results)
-and `rule_guard`. Each operator's proof is a proof outline: one rule
+triple (`computes` for operators, `exp_code_ok` for expressions,
+`stm_code_ok` for statements). The triples for IR code hold under every
+certificate under which the code is well-typed, and every heap typing:
+from a machine state that agrees with the IR's, expression code computes
+the IR's value, and statement code ends in a state that agrees with the
+IR's end state, for a heap typing that extends the first (`agree_grown`;
+only allocation will make it grow). Three rules cover single
+instructions: `rule_write` (`{ } i { d = v }`, with every other register,
+the heap and the world unchanged), `rule_write2` (two results) and
+`rule_guard`. Each operator's proof is a proof outline: one rule
 application per instruction, followed by a comment giving the assertion
 that holds after it.
 
-`theorem_block_correct` proves that the block, started from the IR's
-state:
+Let the statement be well-typed under a certificate, and let the block
+start in a machine state that agrees with the IR's under a heap typing.
+`theorem_block_correct` proves that the block then:
 
 - **never has undefined behaviour**;
-- ends in a state that agrees with the IR's on every integer temporary
-  and on memory, or faults with the same error.
+- ends in a state that agrees with the IR's end state, for a heap typing
+  that extends the first, or faults with the same error.
 
 `src/cfg.rs` translates structured statements (`If`, `While`, `Break`
 around straight-line code) to a control-flow graph. The code for a
@@ -449,8 +483,8 @@ the IR's, or fault in the same way, or run out of fuel when the IR does.
 The IR and the graph need different fuel. A `While` uses fuel per
 iteration and passes the rest to its body, so fuel bounds the iterations
 of each loop; the graph uses fuel per jump, so fuel bounds the jumps in
-total. `theorem_cfg_correct` relates them in both directions. Started
-from the IR's state, the graph:
+total. `theorem_cfg_correct` relates them in both directions. Started,
+as above, in a machine state that agrees with the IR's, the graph:
 
 - **never has undefined behaviour**;
 - when it ends with some fuel, the IR ends the same way with that fuel:
@@ -525,8 +559,9 @@ against its certificate.
   library. Variables of enclosing functions and escaping variables are
   not in it yet. There is no lowering from the checked AST yet.
 - Codegen covers integer code with structured control flow, without
-  memory or calls; it compiles a statement, not yet a function with
-  parameters. The emitter from the model to inkwell is not written yet:
+  memory or calls; the model has the memory instructions, but codegen
+  does not emit them yet. It compiles a statement, not yet a function
+  with parameters. The emitter from the model to inkwell is not written yet:
   it waits for LLVM in the dev shell (nixos-26.11).
 - The model's memory is unbounded; the runtime's heap cap and the stack
   are resource assumptions (`RUNTIME_SPEC.md` §6).
