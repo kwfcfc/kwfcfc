@@ -114,7 +114,7 @@ pub open spec fn prog_match_fuel(
     )
 }
 
-proof fn use_prog_matches(p: Prog, q: Prog, mode: Mode, env: Env, f: nat)
+pub proof fn use_prog_matches(p: Prog, q: Prog, mode: Mode, env: Env, f: nat)
     requires
         prog_matches(p, q, mode),
     ensures
@@ -292,7 +292,7 @@ proof fn lemma_replace(
         funs_equiv(fp, fq, mode),
     ensures
         approx(exec(s, env, f, mode, fp), exec(s, env, g, mode, fq)),
-    decreases f, s,
+    decreases f, s, 1nat,
 {
     lemma_approx_refl(exec(s, env, f, mode, fp));
     match s {
@@ -383,6 +383,31 @@ proof fn lemma_replace(
                 f
             }
         },
+        Stm::Call(_, _, _) => lemma_replace_call(s, env, f, mode, fp, fq),
+        _ => f,
+    }
+}
+
+/// `lemma_replace` for a call: the old body under the new table gets at
+/// least as far (`lemma_replace`, with a unit of fuel less), and so does
+/// the new body in its place (`matches`), with the same result.
+proof fn lemma_replace_call(
+    s: Stm,
+    env: Env,
+    f: nat,
+    mode: Mode,
+    fp: Seq<Fun>,
+    fq: Seq<Fun>,
+) -> (g: nat)
+    requires
+        s is Call,
+        funs_equiv(fp, fq, mode),
+    ensures
+        approx(exec(s, env, f, mode, fp), exec(s, env, g, mode, fq)),
+    decreases f, s, 0nat,
+{
+    lemma_approx_refl(exec(s, env, f, mode, fp));
+    match s {
         Stm::Call(d, k, a) => {
             if let Evs::Vals(vs) = eval_args(a, env, mode) {
                 if k < fp.len() && f > 0 {

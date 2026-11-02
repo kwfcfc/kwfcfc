@@ -22,9 +22,10 @@ behaviour whether or not the optimiser runs. Codegen is verified against
 a model of the LLVM subset it emits (`src/lir.rs`). So far it covers
 integer and pointer code, loads and stores of records and arrays, the
 creation of records and arrays, structured control flow, and calls of
-the runtime library and of Tiger functions, recursive ones included. A
-whole program is not compiled in one piece yet, and lowering from the
-AST does not exist yet.
+the runtime library and of Tiger functions, recursive ones included, and
+it compiles whole programs. The compiler from the IR on, the optimiser
+and then codegen, has an end-to-end theorem against the source program.
+Lowering from the AST does not exist yet.
 
 ## The IR
 
@@ -620,6 +621,38 @@ the IR prints: nothing more, and nothing less unless memory runs out.
 On every target and under every cap, what the graph prints is a prefix
 of what the IR prints.
 
+`src/compile.rs` compiles whole programs. `compile_prog` keeps the
+string literals and compiles every function and the main statement to a
+graph each. Tiger has no `main`: the main statement is the top-level
+expression, so its graph is a plain one that nothing calls. The compiled
+program runs the main graph from the start state, under the functions'
+graphs (`run_prog`), and its `ret` is the normal end. The runtime's entry
+calls it, then flushes the output and exits with code `0`
+(`RUNTIME_SPEC.md` §4), outside these theorems. `theorem_prog_correct`
+is `theorem_cfg_correct` from the start state, for a program that is
+well-typed under its certificate; it adds that the main statement never
+ends by a `break`, as code for a `break` needs a loop to leave
+(`lemma_cfg_breaks`).
+
+`compile(passes, p, mode)` is the compiler from the IR on: the optimiser
+with any list of passes (none to keep the program as it is), then
+`compile_prog`. Only proved passes can be in it, so the optimised program
+is equivalent to the source. `theorem_compile_correct` relates a run of
+the compiled program to the source's. The optimiser changes the fuel a
+run needs, so they are related up to fuel, as `prog_equiv` relates
+programs:
+
+- what the compiled program does with some fuel, the source does with
+  some fuel (`machine_in_source`): it returns in an agreeing state, or
+  faults or exits as the source does, in the same world, and when it runs
+  out of fuel or memory, its events are a prefix of the source's;
+- what the source does with some fuel, the compiled program does with
+  some fuel, unless it runs out of memory (`source_in_machine`), and
+  when the source runs out of fuel, the compiled program gets past its
+  events with enough fuel;
+- and when the source runs out of every fuel, the compiled program runs
+  out of every fuel or of memory (`theorem_compile_diverges`).
+
 ## Executable tests
 
 `tests/engine.rs` contains an independent interpreter that mirrors
@@ -716,6 +749,18 @@ as `0`, the scratch base leaves out the result's temporaries or the
 result's scratch registers start below it, every function is compiled as
 the first, or a call returns to its own block.
 
+Two tests compile whole programs with `compile`, and start both sides
+from the program's start state, each with its own string literals (the
+LLVM side with the compiled program's). One runs a program of the
+functions above through every list of passes. The random one generates
+well-typed programs (checked with `check_shapes`) with up to three
+functions, compiles them with random passes (which change the code of
+about 40% of them), and checks each claim of `theorem_compile_correct`
+against the unoptimised source: for each fuel, whatever the compiled
+program does, the source does with some fuel, and the other way round.
+The tests fail if `compile_prog` drops the string literals or compiles
+the main statement as `Nop`.
+
 Three tests create records and arrays. LLVM's `alloc_record` fills the
 new block with junk, so the code must not rely on what it leaves there.
 The random test runs well-typed programs that create records and arrays
@@ -762,12 +807,11 @@ against its certificate.
   needs nothing for them. There is no lowering from the checked AST yet.
 - Codegen covers integer and pointer code, loads and stores, structured
   control flow, the creation of records and arrays, and calls of the
-  runtime library and of Tiger functions. It compiles each function
-  (`compile_funs`) and a statement, and the theorem is about a statement
-  run with graphs of the program's functions; a whole program in one
-  piece, with its theorem, comes next. The emitter from the model to
-  inkwell is not written yet: it will be its own crate, `tiger-codegen`,
-  on LLVM 22 at first.
+  runtime library and of Tiger functions, and compiles whole programs.
+  The theorems stop at the main graph's `ret`: the runtime's entry, which
+  flushes the output and exits, is the runtime's (trusted, like the
+  rest of it). The emitter from the model to inkwell is not written yet:
+  it will be its own crate, `tiger-codegen`, on LLVM 22 at first.
 - The model has no bound on the depth of calls; a deep recursion can
   overflow the stack of the real program (`RUNTIME_SPEC.md` §6).
 - The IR's memory is unbounded; the LLVM model has the runtime's cap,

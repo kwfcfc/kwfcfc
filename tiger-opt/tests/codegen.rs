@@ -2,7 +2,8 @@
 //! control-flow graphs of structured statements, with integer and pointer
 //! temporaries, `nil`, string literals, loads and stores of records and
 //! arrays, calls of the runtime's `Sys` and `Lib` functions, and calls of
-//! Tiger functions, recursive ones too.
+//! Tiger functions, recursive ones too; and whole programs, through the
+//! optimiser and code generation, against the source.
 //!
 //! The proofs cover `codegen` and `cfg` against the LLVM model in
 //! `src/lir.rs`.  This test runs generated code on an independent
@@ -28,12 +29,14 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use tiger_opt::cfg::{compile_body, compile_funs};
 use tiger_opt::codegen::compile_block;
+use tiger_opt::compile::{compile, LProg};
 use tiger_opt::ir::{
     Addr, Alloc, Arg, Args, BinOp, Dst, Exp, Fun, Lib, PExp, Prog, Rt, Stm, Sys,
 };
 use tiger_opt::lir::{
     Arith, BasicBlock, Instr, LArg, LDst, LFun, LRt, Opd, POpd, Pred, Term,
 };
+use tiger_opt::pipeline::Pass;
 use tiger_opt::sem::{Fault, Mode, Overflow, Width};
 use tiger_opt::shape::{check_shapes, check_stm, Cert, FunTys, Shape, Ty};
 
@@ -2700,4 +2703,219 @@ fn random_functions_match_the_ir() {
             && nested > 1000,
         "{counts}"
     );
+}
+
+// ----- whole programs --------------------------------------------------------
+
+/// The state a program with the string literals `strs` starts in, on
+/// both sides: no temporary or slot set, the literals, and the input.
+fn start(strs: &[Vec<u8>], input: &[u8], m: Mode) -> State {
+    let mut st = State::default();
+    for (k, s) in strs.iter().enumerate() {
+        st.strs.insert(literal(k as u32), s.clone());
+        st.bytes.insert(literal(k as u32), layout_str(s, m));
+    }
+    st.input = input.to_vec();
+    st
+}
+
+/// The blocks of a compiled program, in all.
+fn nblocks(lp: &LProg) -> usize {
+    lp.main.blocks.len() + lp.funs.iter().map(|f| f.blocks.len()).sum::<usize>()
+}
+
+/// A compiled program's run: its main graph, under its functions' graphs.
+fn run_lprog(lp: &LProg, st: &mut State, fuel: u64, m: Mode) -> GraphEnd {
+    run_graph(&lp.funs, &lp.main.blocks, st, fuel, m)
+}
+
+/// Lists of passes for `compile`: none, each alone, and all of them.
+fn pass_lists() -> Vec<Vec<Pass>> {
+    let all = vec![
+        Pass::Simplify,
+        Pass::FoldBranches,
+        Pass::Unroll { max_body: 100 },
+    ];
+    let mut lists = vec![vec![]];
+    lists.extend(all.iter().map(|p| vec![*p]));
+    lists.push(all);
+    lists
+}
+
+/// The program of `calls_return_to_the_caller`, through the whole
+/// compiler with each list of passes, from the start state.
+#[test]
+fn a_program_compiles_through_the_pipeline() {
+    let c = Exp::Const;
+    let call = |d: Dst, k: u32, xs: Vec<Arg>| Stm::Call(Some(d), k, args(xs));
+    // t0 := fact(5); t2 := odd(7); p0 := rep(3, "ab"); print(p0)
+    let main = || {
+        [
+            call(Dst::Int(0), 0, vec![Arg::Int(c(5))]),
+            call(Dst::Int(2), 2, vec![Arg::Int(c(7))]),
+            call(Dst::Ptr(0), 3, vec![Arg::Int(c(3)), Arg::Ptr(PExp::Str(0))]),
+            Stm::RtCall(
+                None,
+                Rt::Sys(Sys::Print),
+                args(vec![Arg::Ptr(PExp::Temp(0))]),
+            ),
+        ]
+        .into_iter()
+        .rev()
+        .reduce(|b, a| seq(a, b))
+        .unwrap()
+    };
+    let strs = || LITS.iter().map(|s| s.to_vec()).collect();
+    for m in MODES {
+        for passes in pass_lists() {
+            let p = Prog {
+                strs: strs(),
+                funs: calls(),
+                main: main(),
+            };
+            let lp = compile(&passes, p, m).expect("compiles");
+            let mut st = start(&lp.strs, &[], m);
+            let end = run_lprog(&lp, &mut st, 1000, m);
+            assert_eq!(end, GraphEnd::Ret, "{m:?} {passes:?}");
+            assert_eq!((read(&st, 0, m), read(&st, 2, m)), (120, 1));
+            assert_eq!(st.events, vec![Event::Out(b"ababab".to_vec())]);
+        }
+    }
+}
+
+/// A random program as lowering would give it: `gen_fprog` with the main
+/// statement first setting the depth of calls (temporary 0).
+fn gen_source(r: &mut Rng) -> (Prog, Cert) {
+    let (p, cert) = gen_fprog(r);
+    let depth = Stm::Move(0, Exp::Const(1 + r.below(3) as i64));
+    let main = seq(depth, p.main);
+    (
+        Prog {
+            strs: p.strs,
+            funs: p.funs,
+            main,
+        },
+        cert,
+    )
+}
+
+/// Up to three passes, in any order.
+fn gen_passes(r: &mut Rng) -> Vec<Pass> {
+    (0..r.below(4))
+        .map(|_| match r.below(3) {
+            0 => Pass::Simplify,
+            1 => Pass::FoldBranches,
+            _ => Pass::Unroll {
+                max_body: 4 + r.below(40),
+            },
+        })
+        .collect()
+}
+
+/// The source's run with the least fuel `f` (a power of two, up to 128)
+/// for which `ok` holds of it, if any.
+fn source_with(
+    p: &Prog,
+    init: &State,
+    m: Mode,
+    ok: impl Fn(&IrEnd, &State) -> bool,
+) -> Option<(IrEnd, State)> {
+    (0..8).map(|i| 1u64 << i).find_map(|f| {
+        let mut st = init.clone();
+        let end = run_ir(&p.main, &mut st, f, &p.funs, m);
+        ok(&end, &st).then_some((end, st))
+    })
+}
+
+/// Each claim of `theorem_compile_correct` on random programs, compiled
+/// with random passes, against the unoptimised source: what the machine
+/// does with some fuel, the source does with some fuel, and the other way
+/// round.
+#[test]
+fn random_programs_match_the_source() {
+    let mut r = Rng(0x50_0a_ce_5eed_0001);
+    let (mut ended, mut timeouts, mut changed) = (0, 0, 0);
+    for _ in 0..600 {
+        let m = MODES[r.below(4) as usize];
+        // the source, and copies of it for the compiler
+        let seed = r.0;
+        let (p, cert) = gen_source(&mut r);
+        let (copy, _) = gen_source(&mut Rng(seed));
+        let (plain, _) = gen_source(&mut Rng(seed));
+        assert!(check_shapes(&p, &cert), "{p:?}");
+        let passes = gen_passes(&mut r);
+        let lp = compile(&passes, copy, m).expect("compiles");
+        let lp0 = compile(&vec![], plain, m).expect("compiles");
+        changed += (nblocks(&lp) != nblocks(&lp0)) as u32;
+        let base = lp.main.base;
+        let agree = |a: &State, b: &State| {
+            (0..base).all(|t| {
+                read(a, t, m) == read(b, t, m)
+                    && read_ptr(a, t) == read_ptr(b, t)
+            })
+        };
+        for _ in 0..2 {
+            let input: Vec<u8> =
+                (0..r.below(4)).map(|_| r.below(256) as u8).collect();
+            // the source with its literals, the machine with the compiled
+            // program's
+            let init = start(&p.strs, &input, m);
+            let linit = start(&lp.strs, &input, m);
+            // what the machine does with some fuel, the source does with
+            // some fuel
+            for fuel in [0, 1, 3, 10, 40] {
+                let mut ll = linit.clone();
+                let got = run_lprog(&lp, &mut ll, fuel, m);
+                assert!(!matches!(got, GraphEnd::Undefined(_)), "{m:?} {p:?}");
+                let found = if got == GraphEnd::Timeout {
+                    source_with(&p, &init, m, |_, ir| {
+                        ir.events.starts_with(&ll.events)
+                    })
+                } else {
+                    source_with(&p, &init, m, |end, _| *end != IrEnd::Timeout)
+                };
+                let (want, ir) = found.expect("the source gets as far");
+                if got != GraphEnd::Timeout {
+                    let ok = same_end(&want, &got);
+                    assert!(ok, "{m:?} {passes:?} {p:?} {want:?} {got:?}");
+                    assert_eq!(ir.events, ll.events, "{m:?} {p:?}");
+                    if got == GraphEnd::Ret {
+                        assert!(agree(&ir, &ll), "{m:?} {passes:?} {p:?}");
+                    }
+                }
+            }
+            // what the source does, the machine does with some fuel
+            let mut ir = init.clone();
+            let want = run_ir(&p.main, &mut ir, 12, &p.funs, m);
+            let mut ll = linit.clone();
+            if want != IrEnd::Timeout {
+                ended += 1;
+                let got = run_lprog(&lp, &mut ll, 1 << 20, m);
+                assert!(same_end(&want, &got), "{m:?} {p:?} {want:?} {got:?}");
+                assert_eq!(ir.events, ll.events, "{m:?} {p:?}");
+                if got == GraphEnd::Ret {
+                    assert!(agree(&ir, &ll), "{m:?} {passes:?} {p:?}");
+                }
+            } else {
+                // out of fuel: with enough fuel the machine gets past the
+                // source's events
+                timeouts += 1;
+                let mut more = 16;
+                loop {
+                    let mut far = linit.clone();
+                    let end = run_lprog(&lp, &mut far, more, m);
+                    if far.events.starts_with(&ir.events) {
+                        break;
+                    }
+                    let short = end == GraphEnd::Timeout && more < 1 << 16;
+                    assert!(short, "{m:?} {p:?} {:?}", ir.events);
+                    more *= 4;
+                }
+            }
+        }
+    }
+    let counts = format!(
+        "{ended} ended, {timeouts} not; the passes changed {changed} of 600"
+    );
+    assert!(ended > 800 && timeouts > 150 && changed > 150, "{counts}");
 }

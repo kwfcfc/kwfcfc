@@ -26,11 +26,15 @@
 //! - [`codegen`]: translation from the IR to that model: expressions,
 //!   loads and stores, and straight-line code to basic blocks
 //! - [`cfg`]: translation of structured control flow (`If`, `While`,
-//!   `Break`) to a control-flow graph of those blocks
+//!   `Break`) and calls of Tiger functions to control-flow graphs of
+//!   those blocks, one for each function
+//! - [`compile`]: whole programs, and the compiler from the IR on (the
+//!   optimiser, then code generation), with its end-to-end theorem
 //!
 //! See `README.md` for what is proved.
 pub mod cfg;
 pub mod codegen;
+pub mod compile;
 pub mod fold;
 pub mod ir;
 pub mod layout;

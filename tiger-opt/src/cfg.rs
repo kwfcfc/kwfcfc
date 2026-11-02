@@ -231,6 +231,89 @@ pub proof fn lemma_cfg_ok_extend(
     }
 }
 
+/// Straight-line code never ends by a `break`.
+proof fn lemma_straight_no_break(
+    s: Stm,
+    env: Env,
+    f: nat,
+    mode: Mode,
+    fs: Seq<Fun>,
+)
+    requires
+        straight(s),
+    ensures
+        !(exec(s, env, f, mode, fs) is Break),
+    decreases s,
+{
+    if let Stm::Seq(a, b) = s {
+        lemma_straight_no_break(*a, env, f, mode, fs);
+        if let Outcome::Done(env1) = exec(*a, env, f, mode, fs) {
+            lemma_straight_no_break(*b, env1, f, mode, fs);
+        }
+    }
+}
+
+/// Code for `s` ends by `Break(n)` only towards an exit it has, `brk[n]`.
+/// So a function body or the main statement, whose code has no exits
+/// (`brk` is empty), never ends by a `break`: `compile_cfg` fails for a
+/// `break` with no loop to leave.
+pub proof fn lemma_cfg_breaks(
+    s: Stm,
+    bs: Seq<BasicBlock>,
+    e: Label,
+    next: Label,
+    brk: Seq<Label>,
+    base: Reg,
+    mode: Mode,
+    env: Env,
+    f: nat,
+    fs: Seq<Fun>,
+)
+    requires
+        stm_cfg_ok(s, bs, e, next, brk, base, mode),
+    ensures
+        exec(s, env, f, mode, fs) matches Outcome::Break(n, _) ==> n
+            < brk.len(),
+    decreases f, s,
+{
+    if straight(s) {
+        lemma_straight_no_break(s, env, f, mode, fs);
+        return ;
+    }
+    match s {
+        Stm::Seq(a, b) => {
+            let m = (e as nat + nblocks(*a)) as Label;
+            lemma_cfg_breaks(*a, bs, e, m, brk, base, mode, env, f, fs);
+            if let Outcome::Done(env1) = exec(*a, env, f, mode, fs) {
+                lemma_cfg_breaks(*b, bs, m, next, brk, base, mode, env1, f, fs);
+            }
+        },
+        Stm::If(_, a, b) => {
+            let la = (e as nat + 1) as Label;
+            let lb = (e as nat + 1 + nblocks(*a)) as Label;
+            lemma_cfg_breaks(*a, bs, la, next, brk, base, mode, env, f, fs);
+            lemma_cfg_breaks(*b, bs, lb, next, brk, base, mode, env, f, fs);
+        },
+        Stm::While(_, b) => {
+            if f > 0 {
+                // the body's `Break(0)` leaves the loop, `Break(n + 1)` goes
+                // on outwards as `Break(n)`
+                let (lb, f1) = ((e as nat + 1) as Label, (f - 1) as nat);
+                let brk2 = seq![next] + brk;
+                lemma_cfg_breaks(*b, bs, lb, e, brk2, base, mode, env, f1, fs);
+                if let Outcome::Done(env1) = exec(*b, env, f1, mode, fs) {
+                    lemma_cfg_breaks(
+                        s, bs, e, next, brk, base, mode, env1, f1, fs,
+                    );
+                }
+            }
+        },
+        // `Break(n)` has `n < brk.len()`, and a call ends normally or not
+        // at all, never by a `break`
+        _ => {},
+    }
+}
+
 // ===== how the code runs ================================================
 
 /// From block `e` in state `st`, the code gets to block `l` in state `st2`
