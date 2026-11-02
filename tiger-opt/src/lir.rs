@@ -50,14 +50,28 @@
 //! the result the sort of the result: otherwise the call would not match
 //! the function's declaration, and the model makes it undefined.
 //!
-//! A function is a control-flow graph of basic blocks (`BasicBlock`):
-//! straight-line instructions, then a terminator (`br`, a conditional
-//! `br`, or `ret`).  `run_cfg` runs it.  LLVM has no fuel; the model uses a
-//! unit of fuel per jump, so that a run that never ends runs out of fuel
-//! for every fuel, as in the IR.  A run that runs out of fuel keeps the
-//! outside world, so the events of a run that never ends are observable
-//! too: they only grow, with the fuel and along the run
-//! (`lemma_run_cfg_events`, `lemma_run_cfg_events_mono`).
+//! A function (`LFun`) is a control-flow graph of basic blocks
+//! (`BasicBlock`), its parameters, its result and its scratch base.  A
+//! block is straight-line instructions, then a terminator: `br`, a
+//! conditional `br`, a call of a Tiger function, or `ret`.  `run_cfg` runs
+//! a graph, given the functions of the program.  A call (`Term::Call`) is
+//! a `call` and then a `br` to the block given.  It runs the callee in a
+//! new activation: its slots all read `0` or `null` but for the parameters
+//! (code generation clears them on entry), with the caller's heap, world
+//! and room.  When the callee returns, the caller has its own slots back,
+//! with the callee's heap, world and room, and the result in the slot
+//! given.  Saving registers across a call (caller- and callee-saved) is
+//! the backend's business, below this model: a slot is an `alloca` of its
+//! own activation.
+//!
+//! LLVM has no fuel; the model uses a unit of fuel per jump and per call,
+//! the callee's included, so that the fuel bounds them over the whole run,
+//! and a run that returns has what it did not use left (`CRes::Ret`) for
+//! the caller to go on with.  So a run that never ends, by a loop or by
+//! recursion, runs out of fuel for every fuel, as in the IR.  A run that
+//! runs out of fuel keeps the outside world, so the events of a run that
+//! never ends are observable too: they only grow, with the fuel and along
+//! the run (`lemma_run_cfg_events`, `lemma_run_cfg_events_mono`).
 use crate::ir::*;
 #[allow(unused_imports)] // used only in specifications and proofs
 use crate::prog::*;
@@ -831,19 +845,24 @@ pub proof fn lemma_same_mono(a: LState, b: LState, n: Reg, m: Reg, w: Width)
 {
 }
 
-// ===== control-flow graphs ==============================================
+// ===== control-flow graphs and functions ================================
 
 /// A basic block: its index in the function's blocks.
 pub type Label = u32;
 
 /// How a basic block ends.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub enum Term {
     /// `br label %l`.
     Br(Label),
     /// `icmp ne 0` + `br i1`: to the first block if the operand is
     /// non-zero, to the second otherwise.
     CondBr(Opd, Label, Label),
+    /// `call` of function `k` of the program on the operands, its result
+    /// stored to the register given, if any, then `br` to the label.
+    /// Undefined if there is no function `k`, or if the operands do not
+    /// have the sorts of its parameters.
+    Call(Option<LDst>, u32, Vec<LArg>, Label),
     /// `ret`: the end of the function.
     Ret,
 }
@@ -856,9 +875,21 @@ pub struct BasicBlock {
     pub term: Term,
 }
 
+/// A function: its blocks, from block `0`; the registers its parameters
+/// go to; and the operand its result is in when a block returns.  Its
+/// temporaries are the registers below `base`.
+#[derive(Debug)]
+pub struct LFun {
+    pub blocks: Vec<BasicBlock>,
+    pub params: Vec<LDst>,
+    pub result: LArg,
+    pub base: Reg,
+}
+
 /// How a run of a control-flow graph ends.
 pub enum CRes {
-    Ret(LState),
+    /// `ret`, in this state, with this much fuel left.
+    Ret(LState, nat),
     Fault(Fault, World),
     /// `exit(code)`.
     Exit(int, World),
@@ -879,13 +910,79 @@ pub open spec fn target(t: Term, st: LState, w: Width) -> Label {
         } else {
             l2
         },
+        Term::Call(_, _, _, l) => l,
         Term::Ret => 0,
     }
 }
 
-/// Run the blocks `bs` from block `l`.  Every jump uses one unit of fuel.
-/// A jump to a block that does not exist is undefined.
+pub open spec fn ldst_sort(d: LDst) -> Sort {
+    match d {
+        LDst::Int(_) => Sort::Int,
+        LDst::Ptr(_) => Sort::Ptr,
+    }
+}
+
+pub open spec fn ldst_sorts(ds: Seq<LDst>) -> Seq<Sort> {
+    ds.map_values(|d: LDst| ldst_sort(d))
+}
+
+/// Assign `v` to the register `d` names; a value of the other sort assigns
+/// `0` or `null` (a call checks the sorts first).
+pub open spec fn lassign(st: LState, d: LDst, v: Val) -> LState {
+    match d {
+        LDst::Int(r) => set_reg(st, r, as_int(Some(v))),
+        LDst::Ptr(r) => set_preg(st, r, as_ptr(Some(v))),
+    }
+}
+
+/// Bind the parameters `ps` to the values `vs`, in order.
+pub open spec fn lbind(ps: Seq<LDst>, vs: Seq<Val>, st: LState) -> LState
+    decreases ps.len(),
+{
+    if ps.len() == 0 || vs.len() == 0 {
+        st
+    } else {
+        lbind(ps.drop_first(), vs.drop_first(), lassign(st, ps[0], vs[0]))
+    }
+}
+
+/// No register set, and the heap, the world and the room of `st`.
+pub open spec fn fresh_regs(st: LState) -> LState {
+    LState {
+        ints: Map::empty(),
+        ptrs: Map::empty(),
+        heap: st.heap,
+        world: st.world,
+        room: st.room,
+    }
+}
+
+/// The state a call of `f` on the values `vs` starts in, called from the
+/// state `st`: a new activation, whose registers all read as `0` or
+/// `null` (code generation clears its slots on entry) but for the
+/// parameters, with the caller's heap, world and room.  The caller's
+/// registers are not in it, and are as they were when the call returns.
+pub open spec fn lentry(f: LFun, vs: Seq<Val>, st: LState) -> LState {
+    lbind(f.params@, vs, fresh_regs(st))
+}
+
+/// The fuel a run goes on with after a call that returned with `left`
+/// fuel: `left`, which is never more than `fuel - 1` (`lemma_ret_left`); the
+/// bound only makes it plain that `run_cfg` terminates.
+pub open spec fn after_fuel(left: nat, fuel: nat) -> nat {
+    if left + 1 < fuel {
+        left
+    } else {
+        (fuel - 1) as nat
+    }
+}
+
+/// Run the blocks `bs` from block `l`, the functions of the program being
+/// `fs`.  Every jump and every call uses one unit of fuel, and so does
+/// every jump and call of the callee: the fuel is the number of them in the
+/// whole run.  A jump to a block that does not exist is undefined.
 pub open spec fn run_cfg(
+    fs: Seq<LFun>,
     bs: Seq<BasicBlock>,
     l: Label,
     st: LState,
@@ -900,12 +997,43 @@ pub open spec fn run_cfg(
         let b = bs[l as int];
         match run(b.instrs@, st, w) {
             LRes::Ok(st1) => match b.term {
-                Term::Ret => CRes::Ret(st1),
+                Term::Ret => CRes::Ret(st1, fuel),
+                Term::Call(d, k, args, next) => if fuel == 0 {
+                    CRes::Timeout(st1.world)
+                } else if k as int >= fs.len() || larg_sorts(args@)
+                    != ldst_sorts(fs[k as int].params@) {
+                    CRes::UB
+                } else {
+                    let f = fs[k as int];
+                    let entry = lentry(f, larg_vals(args@, st1, w), st1);
+                    let g = (fuel - 1) as nat;
+                    match run_cfg(fs, f.blocks@, 0, entry, g, w) {
+                        CRes::Ret(sc, left) => {
+                            // back in the caller's registers, with the
+                            // callee's heap, world and room
+                            let back = after_call(
+                                st1,
+                                sc.heap,
+                                sc.world,
+                                sc.room,
+                            );
+                            let res = Some(larg_val(f.result, sc, w));
+                            match put(back, d, res) {
+                                LRes::Ok(st2) => {
+                                    let g2 = after_fuel(left, fuel);
+                                    run_cfg(fs, bs, next, st2, g2, w)
+                                },
+                                _ => CRes::UB,
+                            }
+                        },
+                        r => r,
+                    }
+                },
                 _ => if fuel == 0 {
                     CRes::Timeout(st1.world)
                 } else {
                     let l2 = target(b.term, st1, w);
-                    run_cfg(bs, l2, st1, (fuel - 1) as nat, w)
+                    run_cfg(fs, bs, l2, st1, (fuel - 1) as nat, w)
                 },
             },
             LRes::Fault(f, wd) => CRes::Fault(f, wd),
@@ -916,8 +1044,69 @@ pub open spec fn run_cfg(
     }
 }
 
-/// More fuel changes nothing once a run has ended.
+/// `r` with `d` more fuel left, if it returned.
+pub open spec fn cres_shift(r: CRes, d: nat) -> CRes {
+    match r {
+        CRes::Ret(st, left) => CRes::Ret(st, left + d),
+        _ => r,
+    }
+}
+
+/// A run that returns has at most the fuel it started with left.
+pub proof fn lemma_ret_left(
+    fs: Seq<LFun>,
+    bs: Seq<BasicBlock>,
+    l: Label,
+    st: LState,
+    fuel: nat,
+    w: Width,
+)
+    ensures
+        run_cfg(fs, bs, l, st, fuel, w) matches CRes::Ret(_, left) ==> left
+            <= fuel,
+    decreases fuel,
+{
+    if (l as int) < bs.len() && fuel > 0 {
+        let b = bs[l as int];
+        if let LRes::Ok(st1) = run(b.instrs@, st, w) {
+            match b.term {
+                Term::Ret => {},
+                Term::Call(d, k, args, next) => {
+                    if (k as int) < fs.len() {
+                        let f = fs[k as int];
+                        let entry = lentry(f, larg_vals(args@, st1, w), st1);
+                        let g = (fuel - 1) as nat;
+                        if let CRes::Ret(sc, left) = run_cfg(
+                            fs,
+                            f.blocks@,
+                            0,
+                            entry,
+                            g,
+                            w,
+                        ) {
+                            let (h, wd) = (sc.heap, sc.world);
+                            let back = after_call(st1, h, wd, sc.room);
+                            let r = Some(larg_val(f.result, sc, w));
+                            if let LRes::Ok(st2) = put(back, d, r) {
+                                let g2 = after_fuel(left, fuel);
+                                lemma_ret_left(fs, bs, next, st2, g2, w);
+                            }
+                        }
+                    }
+                },
+                _ => {
+                    let l2 = target(b.term, st1, w);
+                    lemma_ret_left(fs, bs, l2, st1, (fuel - 1) as nat, w);
+                },
+            }
+        }
+    }
+}
+
+/// More fuel changes nothing once a run has ended, but for the fuel left
+/// when it returns.
 pub proof fn lemma_run_cfg_mono(
+    fs: Seq<LFun>,
     bs: Seq<BasicBlock>,
     l: Label,
     st: LState,
@@ -927,18 +1116,62 @@ pub proof fn lemma_run_cfg_mono(
 )
     requires
         f1 <= f2,
-        !(run_cfg(bs, l, st, f1, w) is Timeout),
+        !(run_cfg(fs, bs, l, st, f1, w) is Timeout),
     ensures
-        run_cfg(bs, l, st, f2, w) == run_cfg(bs, l, st, f1, w),
+        run_cfg(fs, bs, l, st, f2, w) == cres_shift(
+            run_cfg(fs, bs, l, st, f1, w),
+            (f2 - f1) as nat,
+        ),
     decreases f1,
 {
     if (l as int) < bs.len() {
         let b = bs[l as int];
         if let LRes::Ok(st1) = run(b.instrs@, st, w) {
-            if !(b.term is Ret) && f1 > 0 {
-                let l2 = target(b.term, st1, w);
-                let (g1, g2) = ((f1 - 1) as nat, (f2 - 1) as nat);
-                lemma_run_cfg_mono(bs, l2, st1, g1, g2, w);
+            match b.term {
+                Term::Ret => {},
+                Term::Call(d, k, args, next) => {
+                    if f1 > 0 && (k as int) < fs.len() && larg_sorts(args@)
+                        == ldst_sorts(fs[k as int].params@) {
+                        let f = fs[k as int];
+                        let entry = lentry(f, larg_vals(args@, st1, w), st1);
+                        let (g1, g2) = ((f1 - 1) as nat, (f2 - 1) as nat);
+                        let c1 = run_cfg(fs, f.blocks@, 0, entry, g1, w);
+                        if !(c1 is Timeout) {
+                            // { the callee ends the same way, with more left }
+                            let fb = f.blocks@;
+                            lemma_run_cfg_mono(fs, fb, 0, entry, g1, g2, w);
+                            if let CRes::Ret(sc, left) = c1 {
+                                lemma_ret_left(fs, f.blocks@, 0, entry, g1, w);
+                                let (h, wd) = (sc.heap, sc.world);
+                                let back = after_call(st1, h, wd, sc.room);
+                                let r = Some(larg_val(f.result, sc, w));
+                                if let LRes::Ok(st2) = put(back, d, r) {
+                                    // { the rest goes on with left, or with
+                                    //   left + (f2 - f1) }
+                                    let h2 = left + (f2 - f1);
+                                    assert(after_fuel(left, f1) == left);
+                                    assert(after_fuel(h2 as nat, f2) == h2);
+                                    lemma_run_cfg_mono(
+                                        fs,
+                                        bs,
+                                        next,
+                                        st2,
+                                        left,
+                                        h2 as nat,
+                                        w,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                },
+                _ => {
+                    if f1 > 0 {
+                        let l2 = target(b.term, st1, w);
+                        let (g1, g2) = ((f1 - 1) as nat, (f2 - 1) as nat);
+                        lemma_run_cfg_mono(fs, bs, l2, st1, g1, g2, w);
+                    }
+                },
             }
         }
     }
@@ -962,7 +1195,7 @@ pub open spec fn lres_events(r: LRes) -> Seq<Event> {
 /// `lres_events`; a run that ran out of fuel has the events so far.
 pub open spec fn cres_events(r: CRes) -> Seq<Event> {
     match r {
-        CRes::Ret(st) => st.world.events,
+        CRes::Ret(st, _) => st.world.events,
         CRes::Fault(_, wd) => wd.events,
         CRes::Exit(_, wd) => wd.events,
         CRes::OutOfMemory(wd) => wd.events,
@@ -1034,9 +1267,19 @@ pub proof fn lemma_run_events(is: Seq<Instr>, st: LState, w: Width)
     }
 }
 
+/// Putting a call's result into a register leaves the world as it is.
+pub proof fn lemma_put_world(st: LState, d: Option<LDst>, r: Option<Val>)
+    ensures
+        put(st, d, r) matches LRes::Ok(st2) ==> st2.world == st.world,
+{
+    reveal(set_reg);
+    reveal(set_preg);
+}
+
 /// A run of a control-flow graph only adds events: its end, whatever it
 /// is, has the events it started with first.
 pub proof fn lemma_run_cfg_events(
+    fs: Seq<LFun>,
     bs: Seq<BasicBlock>,
     l: Label,
     st: LState,
@@ -1044,9 +1287,9 @@ pub proof fn lemma_run_cfg_events(
     w: Width,
 )
     ensures
-        !(run_cfg(bs, l, st, fuel, w) is UB) ==> prefix(
+        !(run_cfg(fs, bs, l, st, fuel, w) is UB) ==> prefix(
             st.world.events,
-            cres_events(run_cfg(bs, l, st, fuel, w)),
+            cres_events(run_cfg(fs, bs, l, st, fuel, w)),
         ),
     decreases fuel,
 {
@@ -1054,23 +1297,132 @@ pub proof fn lemma_run_cfg_events(
         let b = bs[l as int];
         lemma_run_events(b.instrs@, st, w);
         if let LRes::Ok(st1) = run(b.instrs@, st, w) {
-            if !(b.term is Ret) && fuel > 0 {
-                let l2 = target(b.term, st1, w);
-                let f1 = (fuel - 1) as nat;
-                let rest = run_cfg(bs, l2, st1, f1, w);
-                lemma_run_cfg_events(bs, l2, st1, f1, w);
-                if !(rest is UB) {
-                    let (e0, e1) = (st.world.events, st1.world.events);
-                    lemma_prefix_trans(e0, e1, cres_events(rest));
+            let e0 = st.world.events;
+            if fuel > 0 {
+                match b.term {
+                    Term::Ret => {},
+                    Term::Call(d, k, args, next) => {
+                        if (k as int) < fs.len() {
+                            lemma_fun_call_events(
+                                fs, d, k, args, next, bs, st1, fuel, w,
+                            );
+                            let rest = run_cfg(fs, bs, l, st, fuel, w);
+                            if !(rest is UB) {
+                                let e1 = st1.world.events;
+                                lemma_prefix_trans(e0, e1, cres_events(rest));
+                            }
+                        }
+                    },
+                    _ => {
+                        let l2 = target(b.term, st1, w);
+                        let f1 = (fuel - 1) as nat;
+                        let rest = run_cfg(fs, bs, l2, st1, f1, w);
+                        lemma_run_cfg_events(fs, bs, l2, st1, f1, w);
+                        if !(rest is UB) {
+                            let e1 = st1.world.events;
+                            lemma_prefix_trans(e0, e1, cres_events(rest));
+                        }
+                    },
                 }
             }
         }
     }
 }
 
+/// The run of a call from the block's state `st1`, with fuel `fuel > 0`,
+/// only adds events: those of the callee, then those of the rest.
+proof fn lemma_fun_call_events(
+    fs: Seq<LFun>,
+    d: Option<LDst>,
+    k: u32,
+    args: Vec<LArg>,
+    next: Label,
+    bs: Seq<BasicBlock>,
+    st1: LState,
+    fuel: nat,
+    w: Width,
+)
+    requires
+        fuel > 0,
+        (k as int) < fs.len(),
+    ensures
+        ({
+            let f = fs[k as int];
+            let entry = lentry(f, larg_vals(args@, st1, w), st1);
+            let c = run_cfg(fs, f.blocks@, 0, entry, (fuel - 1) as nat, w);
+            let whole = match c {
+                CRes::Ret(sc, left) => {
+                    let back = after_call(st1, sc.heap, sc.world, sc.room);
+                    match put(back, d, Some(larg_val(f.result, sc, w))) {
+                        LRes::Ok(st2) => run_cfg(
+                            fs,
+                            bs,
+                            next,
+                            st2,
+                            after_fuel(left, fuel),
+                            w,
+                        ),
+                        _ => CRes::UB,
+                    }
+                },
+                r => r,
+            };
+            !(whole is UB) ==> prefix(st1.world.events, cres_events(whole))
+        }),
+    decreases fuel, 0nat,
+{
+    let f = fs[k as int];
+    let entry = lentry(f, larg_vals(args@, st1, w), st1);
+    lemma_lentry_frame(f, larg_vals(args@, st1, w), st1);
+    let g = (fuel - 1) as nat;
+    let c = run_cfg(fs, f.blocks@, 0, entry, g, w);
+    lemma_run_cfg_events(fs, f.blocks@, 0, entry, g, w);
+    if let CRes::Ret(sc, left) = c {
+        let back = after_call(st1, sc.heap, sc.world, sc.room);
+        let r = Some(larg_val(f.result, sc, w));
+        lemma_put_world(back, d, r);
+        if let LRes::Ok(st2) = put(back, d, r) {
+            let g2 = after_fuel(left, fuel);
+            lemma_run_cfg_events(fs, bs, next, st2, g2, w);
+            let rest = run_cfg(fs, bs, next, st2, g2, w);
+            if !(rest is UB) {
+                let (e1, e2) = (st1.world.events, sc.world.events);
+                lemma_prefix_trans(e1, e2, cres_events(rest));
+            }
+        }
+    }
+}
+
+/// A call starts with the caller's heap, world and room.
+pub proof fn lemma_lentry_frame(f: LFun, vs: Seq<Val>, st: LState)
+    ensures
+        lentry(f, vs, st).world == st.world,
+        lentry(f, vs, st).heap == st.heap,
+        lentry(f, vs, st).room == st.room,
+{
+    lemma_bind_frame(f.params@, vs, fresh_regs(st));
+}
+
+/// Binding parameters changes only registers.
+pub proof fn lemma_bind_frame(ps: Seq<LDst>, vs: Seq<Val>, st: LState)
+    ensures
+        lbind(ps, vs, st).world == st.world,
+        lbind(ps, vs, st).heap == st.heap,
+        lbind(ps, vs, st).room == st.room,
+    decreases ps.len(),
+{
+    reveal(set_reg);
+    reveal(set_preg);
+    if ps.len() > 0 && vs.len() > 0 {
+        let st1 = lassign(st, ps[0], vs[0]);
+        lemma_bind_frame(ps.drop_first(), vs.drop_first(), st1);
+    }
+}
+
 /// With more fuel, a run of a control-flow graph gets at least as far:
 /// the events it ends with extend those it ended with before.
 pub proof fn lemma_run_cfg_events_mono(
+    fs: Seq<LFun>,
     bs: Seq<BasicBlock>,
     l: Label,
     st: LState,
@@ -1080,30 +1432,150 @@ pub proof fn lemma_run_cfg_events_mono(
 )
     requires
         f1 <= f2,
-        !(run_cfg(bs, l, st, f2, w) is UB),
+        !(run_cfg(fs, bs, l, st, f2, w) is UB),
     ensures
         prefix(
-            cres_events(run_cfg(bs, l, st, f1, w)),
-            cres_events(run_cfg(bs, l, st, f2, w)),
+            cres_events(run_cfg(fs, bs, l, st, f1, w)),
+            cres_events(run_cfg(fs, bs, l, st, f2, w)),
         ),
     decreases f1,
 {
     if (l as int) < bs.len() {
         let b = bs[l as int];
         if let LRes::Ok(st1) = run(b.instrs@, st, w) {
-            if !(b.term is Ret) {
-                let l2 = target(b.term, st1, w);
-                if f1 == 0 {
-                    // { out of fuel at the jump, in st1 }; with f2 the run
-                    // goes on from st1, or stops there too
-                    if f2 > 0 {
-                        lemma_run_cfg_events(bs, l2, st1, (f2 - 1) as nat, w);
+            match b.term {
+                Term::Ret => {},
+                Term::Call(d, k, args, next) => {
+                    if (k as int) < fs.len() && f2 > 0 {
+                        if f1 == 0 {
+                            // { out of fuel at the call, in st1 }; with f2
+                            // the run goes on from st1
+                            lemma_fun_call_events(
+                                fs, d, k, args, next, bs, st1, f2, w,
+                            );
+                        } else {
+                            lemma_fun_call_events_mono(
+                                fs, d, k, args, next, bs, st1, f1, f2, w,
+                            );
+                        }
                     }
-                } else {
-                    let (g1, g2) = ((f1 - 1) as nat, (f2 - 1) as nat);
-                    lemma_run_cfg_events_mono(bs, l2, st1, g1, g2, w);
-                }
+                },
+                _ => {
+                    let l2 = target(b.term, st1, w);
+                    if f1 == 0 {
+                        // { out of fuel at the jump, in st1 }; with f2 the
+                        // run goes on from st1, or stops there too
+                        if f2 > 0 {
+                            let g2 = (f2 - 1) as nat;
+                            lemma_run_cfg_events(fs, bs, l2, st1, g2, w);
+                        }
+                    } else {
+                        let (g1, g2) = ((f1 - 1) as nat, (f2 - 1) as nat);
+                        lemma_run_cfg_events_mono(fs, bs, l2, st1, g1, g2, w);
+                    }
+                },
             }
+        }
+    }
+}
+
+/// The same for a call from `st1`, with fuel `0 < f1 <= f2`.
+proof fn lemma_fun_call_events_mono(
+    fs: Seq<LFun>,
+    d: Option<LDst>,
+    k: u32,
+    args: Vec<LArg>,
+    next: Label,
+    bs: Seq<BasicBlock>,
+    st1: LState,
+    f1: nat,
+    f2: nat,
+    w: Width,
+)
+    requires
+        0 < f1 <= f2,
+        (k as int) < fs.len(),
+        ({
+            let f = fs[k as int];
+            let entry = lentry(f, larg_vals(args@, st1, w), st1);
+            let c2 = run_cfg(fs, f.blocks@, 0, entry, (f2 - 1) as nat, w);
+            !(c2 is UB) && (c2 matches CRes::Ret(sc, left) ==> ({
+                let back = after_call(st1, sc.heap, sc.world, sc.room);
+                match put(back, d, Some(larg_val(f.result, sc, w))) {
+                    LRes::Ok(st2) => !(run_cfg(
+                        fs,
+                        bs,
+                        next,
+                        st2,
+                        after_fuel(left, f2),
+                        w,
+                    ) is UB),
+                    _ => false,
+                }
+            }))
+        }),
+    ensures
+        ({
+            let f = fs[k as int];
+            let entry = lentry(f, larg_vals(args@, st1, w), st1);
+            let whole = |g: nat|
+                match run_cfg(fs, f.blocks@, 0, entry, (g - 1) as nat, w) {
+                    CRes::Ret(sc, left) => {
+                        let back = after_call(st1, sc.heap, sc.world, sc.room);
+                        match put(back, d, Some(larg_val(f.result, sc, w))) {
+                            LRes::Ok(st2) => run_cfg(
+                                fs,
+                                bs,
+                                next,
+                                st2,
+                                after_fuel(left, g),
+                                w,
+                            ),
+                            _ => CRes::UB,
+                        }
+                    },
+                    r => r,
+                };
+            prefix(cres_events(whole(f1)), cres_events(whole(f2)))
+        }),
+    decreases f1, 0nat,
+{
+    let f = fs[k as int];
+    let entry = lentry(f, larg_vals(args@, st1, w), st1);
+    let (g1, g2) = ((f1 - 1) as nat, (f2 - 1) as nat);
+    let (c1, c2) = (
+        run_cfg(fs, f.blocks@, 0, entry, g1, w),
+        run_cfg(fs, f.blocks@, 0, entry, g2, w),
+    );
+    // { the callee gets at least as far with more fuel }
+    lemma_run_cfg_events_mono(fs, f.blocks@, 0, entry, g1, g2, w);
+    if let CRes::Ret(sc, left) = c1 {
+        // { it returned with g1: with g2 it returns the same way }
+        lemma_run_cfg_mono(fs, f.blocks@, 0, entry, g1, g2, w);
+        lemma_ret_left(fs, f.blocks@, 0, entry, g1, w);
+        let back = after_call(st1, sc.heap, sc.world, sc.room);
+        let r = Some(larg_val(f.result, sc, w));
+        if let LRes::Ok(st2) = put(back, d, r) {
+            let h2 = (left + (f2 - f1)) as nat;
+            assert(after_fuel(left, f1) == left);
+            assert(after_fuel(h2, f2) == h2);
+            lemma_run_cfg_events_mono(fs, bs, next, st2, left, h2, w);
+        }
+    } else if let CRes::Ret(sc, left) = c2 {
+        // { c1 stopped, with events that c2's state extends; and the rest
+        //   of the run from c2 extends them too }
+        let back = after_call(st1, sc.heap, sc.world, sc.room);
+        let r = Some(larg_val(f.result, sc, w));
+        lemma_put_world(back, d, r);
+        if let LRes::Ok(st2) = put(back, d, r) {
+            let h = after_fuel(left, f2);
+            lemma_run_cfg_events(fs, bs, next, st2, h, w);
+            let rest = run_cfg(fs, bs, next, st2, h, w);
+            lemma_prefix_trans(
+                cres_events(c1),
+                sc.world.events,
+                cres_events(rest),
+            );
         }
     }
 }

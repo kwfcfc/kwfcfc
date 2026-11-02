@@ -5,8 +5,8 @@
 //! `RtCall`), which become one basic block.  The proof shows that the
 //! block computes what the IR computes, faults or exits where the IR does,
 //! in the same world, and never reaches LLVM's undefined behaviour; or that
-//! it runs out of memory, with a prefix of the IR's events.  Calls of
-//! Tiger functions come later.
+//! it runs out of memory, with a prefix of the IR's events.  A call of a
+//! Tiger function ends a basic block, so it is in `cfg.rs`.
 //!
 //! A field or an element (`Addr`) is found by code that computes the
 //! pointer, then for an element the index, checks for `nil` and, for an
@@ -216,7 +216,7 @@ pub proof fn lemma_addr_below_mono(a: Addr, n: Reg, m: Reg)
     }
 }
 
-proof fn lemma_arg_below_mono(a: Arg, n: Reg, m: Reg)
+pub proof fn lemma_arg_below_mono(a: Arg, n: Reg, m: Reg)
     requires
         arg_below(a, n),
         n <= m,
@@ -2569,7 +2569,7 @@ pub open spec fn arg_code_ok(
 }
 
 /// No arguments need no code.
-proof fn lemma_nil_args_code(base: Reg, n: Reg, mode: Mode)
+pub proof fn lemma_nil_args_code(base: Reg, n: Reg, mode: Mode)
     requires
         base <= n,
     ensures
@@ -2680,7 +2680,7 @@ proof fn lemma_cons_args_at(
 }
 
 /// The code for `x, r`: the code for `x`, then for the rest.
-proof fn lemma_cons_args_code(
+pub proof fn lemma_cons_args_code(
     x: Arg,
     r: Args,
     ix: Seq<Instr>,
@@ -2843,6 +2843,98 @@ pub open spec fn ldst_of(d: Option<Dst>) -> Option<LDst> {
     }
 }
 
+pub fn ldst_of_exec(d: Option<Dst>) -> (r: Option<LDst>)
+    ensures
+        r == ldst_of(d),
+{
+    match d {
+        Some(Dst::Int(t)) => Some(LDst::Int(t)),
+        Some(Dst::Ptr(x)) => Some(LDst::Ptr(x)),
+        None => None,
+    }
+}
+
+/// The register a parameter is bound to: that of the temporary.
+pub open spec fn lparam(d: Dst) -> LDst {
+    match d {
+        Dst::Int(t) => LDst::Int(t),
+        Dst::Ptr(x) => LDst::Ptr(x),
+    }
+}
+
+pub open spec fn lparams(ps: Seq<Dst>) -> Seq<LDst> {
+    ps.map_values(|d: Dst| lparam(d))
+}
+
+pub fn lparams_of(ps: &Vec<Dst>) -> (r: Vec<LDst>)
+    ensures
+        r@ == lparams(ps@),
+{
+    let mut r: Vec<LDst> = Vec::new();
+    let mut i: usize = 0;
+    while i < ps.len()
+        invariant
+            i <= ps.len(),
+            r@.len() == i,
+            forall|j: int| 0 <= j < i ==> r@[j] == lparam(ps@[j]),
+        decreases ps.len() - i,
+    {
+        let p = match ps[i] {
+            Dst::Int(t) => LDst::Int(t),
+            Dst::Ptr(x) => LDst::Ptr(x),
+        };
+        r.push(p);
+        i += 1;
+    }
+    proof {
+        assert(r@ =~= lparams(ps@));
+    }
+    r
+}
+
+/// The parameters' temporaries are below `n`.
+pub open spec fn params_below(ps: Seq<Dst>, n: Reg) -> bool {
+    forall|i: int| 0 <= i < ps.len() ==> #[trigger] dst_below(Some(ps[i]), n)
+}
+
+/// A register bound for the parameters' temporaries.
+pub fn params_bound(ps: &Vec<Dst>) -> (r: Option<Reg>)
+    ensures
+        r matches Some(n) ==> params_below(ps@, n),
+{
+    let mut n: Reg = 0;
+    let mut i: usize = 0;
+    while i < ps.len()
+        invariant
+            i <= ps.len(),
+            forall|j: int| 0 <= j < i ==> #[trigger] dst_below(Some(ps@[j]), n),
+        decreases ps.len() - i,
+    {
+        let t = match ps[i] {
+            Dst::Int(t) => t,
+            Dst::Ptr(x) => x,
+        };
+        if t == u32::MAX {
+            return None;
+        }
+        let ghost n0 = n;
+        n = max_reg(n, t + 1);
+        proof {
+            // { the earlier ones below n0 <= n, this one below t + 1 <= n }
+            assert forall|j: int| 0 <= j <= i implies #[trigger] dst_below(
+                Some(ps@[j]),
+                n,
+            ) by {
+                if j < i {
+                    assert(dst_below(Some(ps@[j]), n0));
+                }
+            }
+        }
+        i += 1;
+    }
+    Some(n)
+}
+
 /// The sort of the values of type `t`.
 pub open spec fn ty_sort(t: Ty) -> Sort {
     if t is Int {
@@ -2857,7 +2949,7 @@ pub open spec fn ty_sorts(ts: Seq<Ty>) -> Seq<Sort> {
 }
 
 /// Arguments of the types `ts` are well-typed, and of their sorts.
-proof fn lemma_args_ok(a: Args, ts: Seq<Ty>, c: Cert, n: nat, g: Seq<Ty>)
+pub proof fn lemma_args_ok(a: Args, ts: Seq<Ty>, c: Cert, n: nat, g: Seq<Ty>)
     requires
         args_have(a, ts, c, n, g),
     ensures
@@ -3709,39 +3801,6 @@ pub open spec fn straight(s: Stm) -> bool
     }
 }
 
-/// Statements that compile to a control-flow graph (`cfg.rs`):
-/// straight-line code, `If`, `While` and `Break`.  Calls of Tiger
-/// functions come later.
-pub open spec fn cfg_stm(s: Stm) -> bool
-    decreases s,
-{
-    match s {
-        Stm::Nop => true,
-        Stm::Move(_, _) => true,
-        Stm::PMove(_, _) => true,
-        Stm::Store(_, _) => true,
-        Stm::RtCall(_, _, _) => true,
-        Stm::Break(_) => true,
-        Stm::Seq(a, b) => cfg_stm(*a) && cfg_stm(*b),
-        Stm::If(_, a, b) => cfg_stm(*a) && cfg_stm(*b),
-        Stm::While(_, b) => cfg_stm(*b),
-        _ => false,
-    }
-}
-
-pub proof fn lemma_straight_cfg_stm(s: Stm)
-    requires
-        straight(s),
-    ensures
-        cfg_stm(s),
-    decreases s,
-{
-    if let Stm::Seq(a, b) = s {
-        lemma_straight_cfg_stm(*a);
-        lemma_straight_cfg_stm(*b);
-    }
-}
-
 /// The function code generation calls for `f`, if it calls one.
 pub fn lrt_of_exec(f: Rt) -> (r: Option<LRt>)
     ensures
@@ -3767,23 +3826,6 @@ pub fn is_straight(s: &Stm) -> (r: bool)
         },
         Stm::RtCall(_, _, _) => true,
         Stm::Seq(a, b) => is_straight(a) && is_straight(b),
-        _ => false,
-    }
-}
-
-pub fn is_cfg_stm(s: &Stm) -> (r: bool)
-    ensures
-        r == cfg_stm(*s),
-    decreases *s,
-{
-    match s {
-        Stm::Nop | Stm::Move(_, _) | Stm::PMove(_, _) | Stm::Store(_, _) => {
-            true
-        },
-        Stm::RtCall(_, _, _) => true,
-        Stm::Break(_) => true,
-        Stm::Seq(a, b) | Stm::If(_, a, b) => is_cfg_stm(a) && is_cfg_stm(b),
-        Stm::While(_, b) => is_cfg_stm(b),
         _ => false,
     }
 }
@@ -4474,7 +4516,7 @@ pub fn compile_stm(s: &Stm, base: Reg, mode: Mode) -> (r: Option<Vec<Instr>>)
 
 // ===== whole straight-line programs =====================================
 
-fn max_reg(x: Reg, y: Reg) -> (r: Reg)
+pub fn max_reg(x: Reg, y: Reg) -> (r: Reg)
     ensures
         r >= x,
         r >= y,
@@ -4559,7 +4601,7 @@ fn exp_bound(e: &Exp) -> (r: Option<Reg>)
 }
 
 /// A register bound for the temporaries of `x`.
-fn arg_bound(x: &Arg) -> (r: Option<Reg>)
+pub fn arg_bound(x: &Arg) -> (r: Option<Reg>)
     ensures
         r matches Some(n) ==> arg_below(*x, n),
 {
@@ -4589,11 +4631,10 @@ fn args_bound(a: &Args) -> (r: Option<Reg>)
     }
 }
 
-/// A register bound for the temporaries of `s`, if `s` compiles to a
-/// control-flow graph.
+/// A register bound for the temporaries of `s`.
 pub fn stm_bound(s: &Stm) -> (r: Option<Reg>)
     ensures
-        r matches Some(n) ==> cfg_stm(*s) ==> stm_below(*s, n),
+        r matches Some(n) ==> stm_below(*s, n),
     decreases *s,
 {
     match s {
@@ -4636,10 +4677,8 @@ pub fn stm_bound(s: &Stm) -> (r: Option<Reg>)
             let (x, y) = (stm_bound(a)?, stm_bound(b)?);
             let m = max_reg(x, y);
             proof {
-                if cfg_stm(*s) {
-                    lemma_stm_below_mono(**a, x, m);
-                    lemma_stm_below_mono(**b, y, m);
-                }
+                lemma_stm_below_mono(**a, x, m);
+                lemma_stm_below_mono(**b, y, m);
             }
             Some(m)
         },
@@ -4647,11 +4686,9 @@ pub fn stm_bound(s: &Stm) -> (r: Option<Reg>)
             let (x, y, z) = (exp_bound(c)?, stm_bound(a)?, stm_bound(b)?);
             let m = max_reg(x, max_reg(y, z));
             proof {
-                if cfg_stm(*s) {
-                    lemma_exp_below_mono(*c, x, m);
-                    lemma_stm_below_mono(**a, y, m);
-                    lemma_stm_below_mono(**b, z, m);
-                }
+                lemma_exp_below_mono(*c, x, m);
+                lemma_stm_below_mono(**a, y, m);
+                lemma_stm_below_mono(**b, z, m);
             }
             Some(m)
         },
@@ -4659,14 +4696,12 @@ pub fn stm_bound(s: &Stm) -> (r: Option<Reg>)
             let (x, y) = (exp_bound(c)?, stm_bound(b)?);
             let m = max_reg(x, y);
             proof {
-                if cfg_stm(*s) {
-                    lemma_exp_below_mono(*c, x, m);
-                    lemma_stm_below_mono(**b, y, m);
-                }
+                lemma_exp_below_mono(*c, x, m);
+                lemma_stm_below_mono(**b, y, m);
             }
             Some(m)
         },
-        Stm::RtCall(d, _, a) => {
+        Stm::RtCall(d, _, a) | Stm::Call(d, _, a) => {
             let x = args_bound(a)?;
             let t = match d {
                 Some(Dst::Int(t)) => *t,
@@ -4701,9 +4736,6 @@ pub fn compile_block(s: &Stm, mode: Mode) -> (r: Option<Block>)
         r matches Some(b) ==> stm_code_ok(*s, b.instrs@, b.base, mode),
 {
     let base = stm_bound(s)?;
-    proof {
-        lemma_straight_cfg_stm(*s);
-    }
     let instrs = compile_stm(s, base, mode)?;
     Some(Block { instrs, base })
 }

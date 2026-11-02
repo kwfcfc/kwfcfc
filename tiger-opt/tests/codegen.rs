@@ -1,7 +1,8 @@
 //! Executable checks of code generation: straight-line blocks, and
 //! control-flow graphs of structured statements, with integer and pointer
 //! temporaries, `nil`, string literals, loads and stores of records and
-//! arrays, and calls of the runtime's `Sys` and `Lib` functions.
+//! arrays, calls of the runtime's `Sys` and `Lib` functions, and calls of
+//! Tiger functions, recursive ones too.
 //!
 //! The proofs cover `codegen` and `cfg` against the LLVM model in
 //! `src/lir.rs`.  This test runs generated code on an independent
@@ -23,17 +24,18 @@
 //! and arrays are made by each side itself: the IR's `Alloc` makes the
 //! block whole, LLVM's `alloc_record` leaves junk in the new block for the
 //! stores that follow it, and `init_array` writes the length first.
+use std::cell::Cell;
 use std::collections::HashMap;
-use tiger_opt::cfg::compile_body;
+use tiger_opt::cfg::{compile_body, compile_funs};
 use tiger_opt::codegen::compile_block;
 use tiger_opt::ir::{
-    Addr, Alloc, Arg, Args, BinOp, Dst, Exp, Lib, PExp, Rt, Stm, Sys,
+    Addr, Alloc, Arg, Args, BinOp, Dst, Exp, Fun, Lib, PExp, Prog, Rt, Stm, Sys,
 };
 use tiger_opt::lir::{
-    Arith, BasicBlock, Instr, LArg, LDst, LRt, Opd, POpd, Pred, Term,
+    Arith, BasicBlock, Instr, LArg, LDst, LFun, LRt, Opd, POpd, Pred, Term,
 };
 use tiger_opt::sem::{Fault, Mode, Overflow, Width};
-use tiger_opt::shape::{check_stm, Cert, Shape, Ty};
+use tiger_opt::shape::{check_shapes, check_stm, Cert, FunTys, Shape, Ty};
 
 fn bits(m: Mode) -> u32 {
     match m.width {
@@ -1819,24 +1821,66 @@ enum IrEnd {
     Timeout,
 }
 
-/// The IR with `If`, `While` and `Break`, as `src/sem.rs` runs it: each
-/// iteration of a loop uses a unit of fuel, and the body gets the rest.
-fn run_ir(s: &Stm, st: &mut State, fuel: u64, m: Mode) -> IrEnd {
+thread_local! {
+    /// The calls the IR has returned from in this test, those made by a
+    /// callee, and how deep in calls it is.
+    static RETURNS: Cell<u64> = const { Cell::new(0) };
+    static NESTED: Cell<u64> = const { Cell::new(0) };
+    static DEPTH: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The temporaries (the IR) or register slots (LLVM) of an activation.
+type Frame = (HashMap<u32, i64>, HashMap<u32, u64>);
+
+/// A call starts with no temporary set, and the caller's come back when it
+/// returns; memory and the outside world are shared.
+fn enter(st: &mut State) -> Frame {
+    (std::mem::take(&mut st.regs), std::mem::take(&mut st.ptrs))
+}
+
+fn leave(st: &mut State, caller: Frame) {
+    (st.regs, st.ptrs) = caller;
+}
+
+/// Assign a value to a temporary or a register of its sort.
+fn assign(d: &Dst, v: V, st: &mut State) {
+    match (d, v) {
+        (Dst::Int(t), V::I(i)) => {
+            st.regs.insert(*t, i);
+        }
+        (Dst::Ptr(x), V::P(p)) => {
+            st.ptrs.insert(*x, p);
+        }
+        _ => unreachable!("an ill-sorted assignment"),
+    }
+}
+
+fn arg_val(x: &Arg, st: &State, m: Mode) -> Result<V, Fault> {
+    Ok(match x {
+        Arg::Int(e) => V::I(eval(e, st, m)? as i64),
+        Arg::Ptr(p) => V::P(peval(p, st, m)?),
+    })
+}
+
+/// The IR with `If`, `While`, `Break` and calls, as `src/sem.rs` runs it:
+/// each iteration of a loop and each call uses a unit of fuel, and the body
+/// gets the rest.
+fn run_ir(s: &Stm, st: &mut State, fuel: u64, fs: &[Fun], m: Mode) -> IrEnd {
     match s {
-        Stm::Seq(a, b) => match run_ir(a, st, fuel, m) {
-            IrEnd::Done => run_ir(b, st, fuel, m),
+        Stm::Seq(a, b) => match run_ir(a, st, fuel, fs, m) {
+            IrEnd::Done => run_ir(b, st, fuel, fs, m),
             o => o,
         },
         Stm::If(c, a, b) => match eval(c, st, m) {
-            Ok(0) => run_ir(b, st, fuel, m),
-            Ok(_) => run_ir(a, st, fuel, m),
+            Ok(0) => run_ir(b, st, fuel, fs, m),
+            Ok(_) => run_ir(a, st, fuel, fs, m),
             Err(f) => IrEnd::Fault(f),
         },
         Stm::While(c, b) => match eval(c, st, m) {
             Ok(0) => IrEnd::Done,
             Ok(_) if fuel == 0 => IrEnd::Timeout,
-            Ok(_) => match run_ir(b, st, fuel - 1, m) {
-                IrEnd::Done => run_ir(s, st, fuel - 1, m),
+            Ok(_) => match run_ir(b, st, fuel - 1, fs, m) {
+                IrEnd::Done => run_ir(s, st, fuel - 1, fs, m),
                 IrEnd::Break(0) => IrEnd::Done,
                 IrEnd::Break(n) => IrEnd::Break(n - 1),
                 o => o,
@@ -1844,6 +1888,48 @@ fn run_ir(s: &Stm, st: &mut State, fuel: u64, m: Mode) -> IrEnd {
             Err(f) => IrEnd::Fault(f),
         },
         Stm::Break(n) => IrEnd::Break(*n),
+        Stm::Call(d, k, a) => {
+            // the arguments, left to right
+            let mut vs = Vec::new();
+            let mut rest = a;
+            while let Args::Cons(x, r) = rest {
+                match arg_val(x, st, m) {
+                    Ok(v) => vs.push(v),
+                    Err(f) => return IrEnd::Fault(f),
+                }
+                rest = r;
+            }
+            let Some(fun) = fs.get(*k as usize) else {
+                return IrEnd::Timeout;
+            };
+            if fuel == 0 {
+                return IrEnd::Timeout;
+            }
+            let caller = enter(st);
+            for (p, v) in fun.params.iter().zip(vs) {
+                assign(p, v, st);
+            }
+            DEPTH.with(|n| n.set(n.get() + 1));
+            let end = run_ir(&fun.body, st, fuel - 1, fs, m);
+            DEPTH.with(|n| n.set(n.get() - 1));
+            match end {
+                IrEnd::Done | IrEnd::Break(_) => {}
+                o => return o,
+            }
+            let v = match arg_val(&fun.result, st, m) {
+                Ok(v) => v,
+                Err(f) => return IrEnd::Fault(f),
+            };
+            leave(st, caller);
+            if let Some(d) = d {
+                assign(d, v, st);
+            }
+            RETURNS.with(|n| n.set(n.get() + 1));
+            if DEPTH.with(|n| n.get()) > 0 {
+                NESTED.with(|n| n.set(n.get() + 1));
+            }
+            IrEnd::Done
+        }
         _ => match exec(s, st, m) {
             Ok(()) => IrEnd::Done,
             Err(Stop::Fault(f)) => IrEnd::Fault(f),
@@ -1863,17 +1949,31 @@ enum GraphEnd {
     Timeout,
 }
 
-/// The blocks from block 0, with at most `jumps` jumps (LLVM itself has no
-/// such limit).  `br i1` goes to its first label when the loaded value is
-/// not `0`.
-fn run_graph(
+/// The value of a call's operand.
+fn larg_val(a: &LArg, st: &State, m: Mode) -> V {
+    match *a {
+        LArg::Int(Opd::Reg(r)) => V::I(read(st, r, m) as i64),
+        LArg::Int(Opd::Imm(c)) => V::I(wrap(c as i128, m) as i64),
+        LArg::Ptr(POpd::Reg(r)) => V::P(read_ptr(st, r)),
+        LArg::Ptr(POpd::Null) => V::P(0),
+        LArg::Ptr(POpd::Str(k)) => V::P(literal(k)),
+    }
+}
+
+/// The blocks from block 0, the functions of the program being `lfs`, with
+/// at most `fuel` jumps and calls in all, callees' included (LLVM itself
+/// has no such limit); a return leaves the rest in `fuel`.  `br i1` goes
+/// to its first label when the loaded value is not `0`.  A call starts with
+/// no slot set but the parameters, and the caller has its own back when
+/// it returns.
+fn run_fn(
+    lfs: &[LFun],
     bs: &[BasicBlock],
     st: &mut State,
-    jumps: u64,
+    fuel: &mut u64,
     m: Mode,
 ) -> GraphEnd {
     let mut l = 0;
-    let mut left = jumps;
     loop {
         let Some(b) = bs.get(l as usize) else {
             return GraphEnd::Undefined("no such block");
@@ -1885,26 +1985,90 @@ fn run_graph(
             Err(LlvmEnd::OutOfMemory) => return GraphEnd::OutOfMemory,
             Err(LlvmEnd::Undefined(why)) => return GraphEnd::Undefined(why),
         }
-        l = match b.term {
-            Term::Ret => return GraphEnd::Ret,
-            Term::Br(t) => t,
+        if matches!(b.term, Term::Ret) {
+            return GraphEnd::Ret;
+        }
+        if *fuel == 0 {
+            return GraphEnd::Timeout;
+        }
+        *fuel -= 1;
+        l = match &b.term {
+            Term::Ret => unreachable!("returned above"),
+            Term::Br(t) => *t,
             Term::CondBr(c, t, e) => {
-                let v = match c {
+                let v = match *c {
                     Opd::Reg(r) => read(st, r, m),
                     Opd::Imm(i) => wrap(i as i128, m),
                 };
                 if v != 0 {
-                    t
+                    *t
                 } else {
-                    e
+                    *e
                 }
             }
+            Term::Call(d, k, args, next) => {
+                // the call must match the function's definition
+                let Some(f) = lfs.get(*k as usize) else {
+                    return GraphEnd::Undefined("no such function");
+                };
+                let sorts = |a: &LArg, p: &LDst| {
+                    matches!(
+                        (a, p),
+                        (LArg::Int(_), LDst::Int(_))
+                            | (LArg::Ptr(_), LDst::Ptr(_))
+                    )
+                };
+                let fits = args.len() == f.params.len()
+                    && args.iter().zip(&f.params).all(|(a, p)| sorts(a, p));
+                if !fits {
+                    return GraphEnd::Undefined("not as defined");
+                }
+                let vs: Vec<V> =
+                    args.iter().map(|a| larg_val(a, st, m)).collect();
+                let caller = enter(st);
+                for (p, v) in f.params.iter().zip(vs) {
+                    let p = match *p {
+                        LDst::Int(r) => Dst::Int(r),
+                        LDst::Ptr(r) => Dst::Ptr(r),
+                    };
+                    assign(&p, v, st);
+                }
+                match run_fn(lfs, &f.blocks, st, fuel, m) {
+                    GraphEnd::Ret => {}
+                    e => return e,
+                }
+                let v = larg_val(&f.result, st, m);
+                leave(st, caller);
+                match (d, v) {
+                    (None, _) => {}
+                    (Some(LDst::Int(r)), V::I(i)) => {
+                        st.regs.insert(*r, i);
+                    }
+                    (Some(LDst::Ptr(r)), V::P(p)) => {
+                        st.ptrs.insert(*r, p);
+                    }
+                    _ => {
+                        return GraphEnd::Undefined(
+                            "a result of the wrong sort",
+                        )
+                    }
+                }
+                *next
+            }
         };
-        if left == 0 {
-            return GraphEnd::Timeout;
-        }
-        left -= 1;
     }
+}
+
+/// `run_fn` with `fuel`.
+fn run_graph(
+    lfs: &[LFun],
+    bs: &[BasicBlock],
+    st: &mut State,
+    fuel: u64,
+    m: Mode,
+) -> GraphEnd {
+    let mut left = fuel;
+    run_fn(lfs, bs, st, &mut left, m)
 }
 
 fn same_end(ir: &IrEnd, g: &GraphEnd) -> bool {
@@ -2007,7 +2171,7 @@ fn a_break_jumps_out_of_the_right_loop() {
         let m = MODES[0];
         let g = compile_body(&prog(n), m).expect("compiles");
         let mut st = State::default();
-        assert_eq!(run_graph(&g.blocks, &mut st, 1000, m), GraphEnd::Ret);
+        assert_eq!(run_graph(&[], &g.blocks, &mut st, 1000, m), GraphEnd::Ret);
         assert_eq!((read(&st, 0, m), read(&st, 1, m)), (want, 2));
     }
     // a `break` outside every loop has nowhere to go
@@ -2034,8 +2198,8 @@ fn random_graphs_match_the_ir() {
             };
             for fuel in [0, 1, 3, 10, 40] {
                 let (mut ir, mut ll) = (init.clone(), init.clone());
-                let want = run_ir(&s, &mut ir, fuel, m);
-                let got = run_graph(&g.blocks, &mut ll, fuel, m);
+                let want = run_ir(&s, &mut ir, fuel, &[], m);
+                let got = run_graph(&[], &g.blocks, &mut ll, fuel, m);
                 // never undefined; what the graph does with this fuel, the
                 // IR does with it too; and when the IR runs out of fuel, so
                 // does the graph
@@ -2059,7 +2223,7 @@ fn random_graphs_match_the_ir() {
                     let mut more = 16;
                     loop {
                         let mut far = init.clone();
-                        let end = run_graph(&g.blocks, &mut far, more, m);
+                        let end = run_graph(&[], &g.blocks, &mut far, more, m);
                         if far.events.starts_with(&ir.events) {
                             break;
                         }
@@ -2074,11 +2238,11 @@ fn random_graphs_match_the_ir() {
             }
             // when the IR ends, the graph ends the same way with enough fuel
             let (mut ir, mut ll) = (init.clone(), init.clone());
-            let want = run_ir(&s, &mut ir, 40, m);
+            let want = run_ir(&s, &mut ir, 40, &[], m);
             if want != IrEnd::Timeout {
                 finished += 1;
                 faults += matches!(want, IrEnd::Fault(_)) as u32;
-                let got = run_graph(&g.blocks, &mut ll, 1 << 20, m);
+                let got = run_graph(&[], &g.blocks, &mut ll, 1 << 20, m);
                 assert!(same_end(&want, &got), "{m:?} {s:?} {want:?} {got:?}");
                 assert_eq!(ir.events, ll.events, "{m:?} {s:?}");
                 if got == GraphEnd::Ret {
@@ -2098,6 +2262,442 @@ fn random_graphs_match_the_ir() {
             && faults > 500
             && timeouts > 200
             && printing_timeouts > 100,
+        "{counts}"
+    );
+}
+
+// ----- calls of Tiger functions ----------------------------------------------
+
+/// `if c then a`.
+fn when(c: Exp, a: Stm) -> Stm {
+    Stm::If(c, Box::new(a), Box::new(Stm::Nop))
+}
+
+/// The graphs of the functions `fs` and of `main`.
+fn compile_prog(
+    fs: &Vec<Fun>,
+    main: &Stm,
+    m: Mode,
+) -> (Vec<LFun>, Vec<BasicBlock>) {
+    let lfs = compile_funs(fs, m).expect("the functions compile");
+    let g = compile_body(main, m).expect("main compiles");
+    (lfs, g.blocks)
+}
+
+/// `fact(n) = if 0 < n then n * fact(n - 1) else 1`, `even` and `odd` of
+/// each other, `rep(n, s)`, `n` copies of `s`, and two with an empty body,
+/// whose result needs registers past those of the body:
+/// `next(n) = (n + 1) * n`, and `unset(n) = (t1 + 1) * t1` of a temporary
+/// that is never set, so `0`.  The callee's `t1` is not the caller's.
+fn calls() -> Vec<Fun> {
+    use BinOp::*;
+    let (t, c) = (Exp::Temp, Exp::Const);
+    let call = |d: Dst, k: u32, xs: Vec<Arg>| Stm::Call(Some(d), k, args(xs));
+    let fact = Fun {
+        params: vec![Dst::Int(0)],
+        body: Stm::If(
+            bin(Lt, c(0), t(0)),
+            Box::new(seq(
+                call(Dst::Int(1), 0, vec![Arg::Int(bin(Sub, t(0), c(1)))]),
+                Stm::Move(1, bin(Mul, t(0), t(1))),
+            )),
+            Box::new(Stm::Move(1, c(1))),
+        ),
+        result: Arg::Int(t(1)),
+    };
+    let parity = |other: u32, at_zero: i64| Fun {
+        params: vec![Dst::Int(0)],
+        body: Stm::If(
+            bin(Eq, t(0), c(0)),
+            Box::new(Stm::Move(1, c(at_zero))),
+            Box::new(call(
+                Dst::Int(1),
+                other,
+                vec![Arg::Int(bin(Sub, t(0), c(1)))],
+            )),
+        ),
+        result: Arg::Int(t(1)),
+    };
+    let rep = Fun {
+        params: vec![Dst::Int(0), Dst::Ptr(0)],
+        body: Stm::If(
+            bin(Lt, c(0), t(0)),
+            Box::new(seq(
+                call(
+                    Dst::Ptr(1),
+                    3,
+                    vec![
+                        Arg::Int(bin(Sub, t(0), c(1))),
+                        Arg::Ptr(PExp::Temp(0)),
+                    ],
+                ),
+                Stm::RtCall(
+                    Some(Dst::Ptr(1)),
+                    Rt::Lib(Lib::Concat),
+                    args(vec![
+                        Arg::Ptr(PExp::Temp(0)),
+                        Arg::Ptr(PExp::Temp(1)),
+                    ]),
+                ),
+            )),
+            Box::new(Stm::PMove(1, PExp::Str(2))),
+        ),
+        result: Arg::Ptr(PExp::Temp(1)),
+    };
+    let next = Fun {
+        params: vec![Dst::Int(0)],
+        body: Stm::Nop,
+        result: Arg::Int(bin(Mul, bin(Add, t(0), c(1)), t(0))),
+    };
+    let unset = Fun {
+        params: vec![Dst::Int(0)],
+        body: Stm::Nop,
+        result: Arg::Int(bin(Mul, bin(Add, t(1), c(1)), t(1))),
+    };
+    vec![fact, parity(2, 1), parity(1, 0), rep, next, unset]
+}
+
+#[test]
+fn calls_return_to_the_caller() {
+    let (t, c) = (Exp::Temp, Exp::Const);
+    let call = |d: Dst, k: u32, xs: Vec<Arg>| Stm::Call(Some(d), k, args(xs));
+    let fs = calls();
+    // t1 := 7; t0 := fact(5); t2 := even(7); t3 := odd(t1);
+    // p0 := rep(3, "ab"); print(p0); t4 := next(5); t5 := unset(5)
+    let main = [
+        Stm::Move(1, c(7)),
+        call(Dst::Int(0), 0, vec![Arg::Int(c(5))]),
+        call(Dst::Int(2), 1, vec![Arg::Int(c(7))]),
+        call(Dst::Int(3), 2, vec![Arg::Int(t(1))]),
+        call(Dst::Ptr(0), 3, vec![Arg::Int(c(3)), Arg::Ptr(PExp::Str(0))]),
+        Stm::RtCall(
+            None,
+            Rt::Sys(Sys::Print),
+            args(vec![Arg::Ptr(PExp::Temp(0))]),
+        ),
+        call(Dst::Int(4), 4, vec![Arg::Int(c(5))]),
+        call(Dst::Int(5), 5, vec![Arg::Int(c(5))]),
+    ]
+    .into_iter()
+    .rev()
+    .reduce(|b, a| seq(a, b))
+    .unwrap();
+    for m in MODES {
+        let (lfs, bs) = compile_prog(&fs, &main, m);
+        let mut init = State::default();
+        put_literals(&mut init, m);
+        let (mut ir, mut ll) = (init.clone(), init.clone());
+        assert_eq!(run_ir(&main, &mut ir, 100, &fs, m), IrEnd::Done);
+        assert_eq!(run_graph(&lfs, &bs, &mut ll, 1000, m), GraphEnd::Ret);
+        for st in [&ir, &ll] {
+            let got: Vec<i128> = (0..6).map(|t| read(st, t, m)).collect();
+            assert_eq!(got, vec![120, 7, 0, 1, 30, 0], "{m:?}");
+            assert_eq!(st.events, vec![Event::Out(b"ababab".to_vec())]);
+        }
+        assert_eq!(read_ptr(&ir, 0), read_ptr(&ll, 0), "{m:?}");
+    }
+}
+
+#[test]
+fn the_end_of_a_callee_is_the_end_of_the_caller() {
+    use BinOp::*;
+    let (t, c) = (Exp::Temp, Exp::Const);
+    let print = |p: PExp| {
+        Stm::RtCall(None, Rt::Sys(Sys::Print), args(vec![Arg::Ptr(p)]))
+    };
+    let fun = |body: Stm, result: Arg| Fun {
+        params: vec![Dst::Int(0)],
+        body,
+        result,
+    };
+    let div0 = || bin(Div, t(0), c(0));
+    let exit = |x: i64| {
+        Stm::RtCall(None, Rt::Sys(Sys::Exit), args(vec![Arg::Int(c(x))]))
+    };
+    let recur = Stm::Call(None, 0, args(vec![Arg::Int(t(0))]));
+    let cases = [
+        // a fault in the body, or in the result
+        (
+            fun(Stm::Move(1, div0()), Arg::Int(t(1))),
+            IrEnd::Fault(Fault::DivByZero),
+        ),
+        (
+            fun(print(PExp::Str(0)), Arg::Int(div0())),
+            IrEnd::Fault(Fault::DivByZero),
+        ),
+        // `exit`
+        (fun(exit(3), Arg::Int(t(0))), IrEnd::Exit(3)),
+        // no end: print, then call itself
+        (
+            fun(seq(print(PExp::Str(0)), recur), Arg::Int(t(0))),
+            IrEnd::Timeout,
+        ),
+    ];
+    let main = seq(
+        Stm::Call(Some(Dst::Int(0)), 0, args(vec![Arg::Int(c(1))])),
+        print(PExp::Str(1)),
+    );
+    let cases: Vec<(Vec<Fun>, IrEnd)> =
+        cases.into_iter().map(|(f, e)| (vec![f], e)).collect();
+    for m in MODES {
+        let mut init = State::default();
+        put_literals(&mut init, m);
+        for (fs, want) in &cases {
+            let (lfs, bs) = compile_prog(fs, &main, m);
+            for fuel in [0, 1, 2, 5, 9] {
+                let (mut ir, mut ll) = (init.clone(), init.clone());
+                let got_ir = run_ir(&main, &mut ir, fuel, fs, m);
+                let got = run_graph(&lfs, &bs, &mut ll, fuel, m);
+                if fuel == 0 {
+                    // out of fuel at the first call, on both sides
+                    assert_eq!(got_ir, IrEnd::Timeout);
+                    assert_eq!(got, GraphEnd::Timeout);
+                }
+                assert!(fuel == 0 || got_ir == *want, "{m:?} {got_ir:?}");
+                if got == GraphEnd::Timeout {
+                    // a prefix of the IR's events
+                    assert!(ir.events.starts_with(&ll.events), "{m:?}");
+                } else {
+                    assert!(same_end(&got_ir, &got), "{m:?} {got:?}");
+                    assert_eq!(ir.events, ll.events, "{m:?}");
+                }
+                if *want == IrEnd::Timeout {
+                    // the IR prints once a call; the graph gets past that
+                    // with more fuel
+                    assert_eq!(got, GraphEnd::Timeout, "{m:?}");
+                    let mut far = init.clone();
+                    let end = run_graph(&lfs, &bs, &mut far, 3 * fuel + 3, m);
+                    assert_eq!(end, GraphEnd::Timeout, "{m:?}");
+                    assert!(far.events.starts_with(&ir.events), "{m:?}");
+                }
+            }
+            // with enough fuel, the graph ends as the IR does
+            if *want != IrEnd::Timeout {
+                let (mut ir, mut ll) = (init.clone(), init.clone());
+                assert_eq!(run_ir(&main, &mut ir, 9, fs, m), *want);
+                let got = run_graph(&lfs, &bs, &mut ll, 100, m);
+                assert!(same_end(want, &got), "{m:?} {got:?}");
+                assert_eq!(ir.events, ll.events, "{m:?}");
+            }
+        }
+        // a callee that has no room for its string: the program ends,
+        // after the output before it, while the IR goes on
+        let concat = Stm::RtCall(
+            Some(Dst::Ptr(1)),
+            Rt::Lib(Lib::Concat),
+            args(vec![Arg::Ptr(PExp::Str(0)), Arg::Ptr(PExp::Str(1))]),
+        );
+        let fs = vec![fun(seq(print(PExp::Str(0)), concat), Arg::Int(t(0)))];
+        let (lfs, bs) = compile_prog(&fs, &main, m);
+        let (mut ir, mut ll) = (init.clone(), init.clone());
+        ll.room = word_size(m) as u64 + 4;
+        assert_eq!(run_graph(&lfs, &bs, &mut ll, 9, m), GraphEnd::OutOfMemory);
+        assert_eq!(ll.events, vec![Event::Out(b"ab".to_vec())], "{m:?}");
+        assert_eq!(run_ir(&main, &mut ir, 9, &fs, m), IrEnd::Done);
+        assert!(ir.events.starts_with(&ll.events));
+    }
+}
+
+/// An integer expression of temporaries 0 to 3, without `PtrEq` (which
+/// strings do not have).
+fn gen_iexp(r: &mut Rng, depth: u32) -> Exp {
+    match if depth == 0 { r.below(2) } else { r.below(4) } {
+        0 => Exp::Const(VALUES[r.below(9) as usize]),
+        1 => Exp::Temp(r.below(4) as u32),
+        // division by -1 and by 0, often
+        2 => {
+            let d = Exp::Const([-1, 0, 1][r.below(3) as usize]);
+            bin(BinOp::Div, gen_iexp(r, depth - 1), d)
+        }
+        _ => {
+            let op = OPS[r.below(8) as usize];
+            bin(op, gen_iexp(r, depth - 1), gen_iexp(r, depth - 1))
+        }
+    }
+}
+
+/// A well-typed statement of a function of `nf`, or of the main
+/// statement: as `gen_flow`, with calls.  Every function takes two
+/// integers and a string (temporaries 0 and 1, pointer temporary 0); the
+/// even ones return an integer, the odd ones a string.  Temporary 0
+/// counts down: a call passes `t0 - 1` and is made only when `0 < t0`,
+/// and nothing else assigns temporary 0, so every chain of calls ends.
+fn gen_fflow(r: &mut Rng, depth: u32, loops: u32, nf: u32) -> Stm {
+    use BinOp::*;
+    let (t, c) = (Exp::Temp, Exp::Const);
+    let pick = if depth == 0 { r.below(3) } else { r.below(9) };
+    match pick {
+        0 => {
+            let k = r.below(nf as u64) as u32;
+            let d = match (k % 2, r.below(3)) {
+                (_, 0) => None,
+                (0, _) => Some(Dst::Int(1 + r.below(3) as u32)),
+                _ => Some(Dst::Ptr(r.below(4) as u32)),
+            };
+            let a = vec![
+                Arg::Int(bin(Sub, t(0), c(1))),
+                Arg::Int(gen_iexp(r, 1)),
+                Arg::Ptr(gen_str(r)),
+            ];
+            when(bin(Lt, c(0), t(0)), Stm::Call(d, k, args(a)))
+        }
+        1 if r.below(3) == 0 => {
+            // output, or a string that grows
+            let x = r.below(4) as u32;
+            let p = Arg::Ptr(PExp::Temp(x));
+            if r.below(2) == 0 {
+                Stm::RtCall(None, Rt::Sys(Sys::Print), args(vec![p]))
+            } else {
+                let a = args(vec![p, Arg::Ptr(PExp::Str(1))]);
+                Stm::RtCall(Some(Dst::Ptr(x)), Rt::Lib(Lib::Concat), a)
+            }
+        }
+        1 => Stm::PMove(r.below(4) as u32, gen_str(r)),
+        2 => Stm::Move(1 + r.below(3) as u32, gen_iexp(r, 2)),
+        3 if loops > 0 => {
+            let n = r.below(loops as u64) as u32;
+            when(gen_iexp(r, 1), Stm::Break(n))
+        }
+        3 | 4 => {
+            let a = gen_fflow(r, depth - 1, loops, nf);
+            seq(a, gen_fflow(r, depth - 1, loops, nf))
+        }
+        5 => Stm::If(
+            gen_iexp(r, 2),
+            Box::new(gen_fflow(r, depth - 1, loops, nf)),
+            Box::new(gen_fflow(r, depth - 1, loops, nf)),
+        ),
+        6 | 7 => {
+            let k = 4 + loops;
+            let step = Stm::Move(k, bin(Sub, t(k), c(1)));
+            let body = seq(gen_fflow(r, depth - 1, loops + 1, nf), step);
+            let lp = Stm::While(bin(Lt, c(0), t(k)), Box::new(body));
+            seq(Stm::Move(k, c(r.below(4) as i64)), lp)
+        }
+        // a loop that only a `break`, a fault or the fuel ends
+        _ => {
+            let body = gen_fflow(r, depth - 1, loops + 1, nf);
+            Stm::While(c(1), Box::new(body))
+        }
+    }
+}
+
+/// A program of one to three functions, and its certificate: pointer
+/// temporaries 0 to 3 are strings.
+fn gen_fprog(r: &mut Rng) -> (Prog, Cert) {
+    let nf = 1 + r.below(3) as u32;
+    let funs = (0..nf)
+        .map(|k| Fun {
+            params: vec![Dst::Int(0), Dst::Int(1), Dst::Ptr(0)],
+            body: gen_fflow(r, 3, 0, nf),
+            result: if k % 2 == 0 {
+                Arg::Int(gen_iexp(r, 2))
+            } else {
+                Arg::Ptr(gen_str(r))
+            },
+        })
+        .collect();
+    let tys = |k: u32| FunTys {
+        params: vec![Ty::Int, Ty::Int, Ty::Str],
+        ptrs: vec![Ty::Str; 4],
+        result: if k % 2 == 0 { Ty::Int } else { Ty::Str },
+    };
+    let cert = Cert {
+        shapes: vec![],
+        funs: (0..nf).map(tys).collect(),
+        main: vec![Ty::Str; 4],
+    };
+    let strs = LITS.iter().map(|s| s.to_vec()).collect();
+    let main = gen_fflow(r, 4, 0, nf);
+    (Prog { strs, funs, main }, cert)
+}
+
+#[test]
+fn random_functions_match_the_ir() {
+    let mut r = Rng(0xf00_ca11_5eed_0001);
+    let (mut finished, mut faults, mut timeouts) = (0, 0, 0);
+    let mut printing_timeouts = 0;
+    for _ in 0..1500 {
+        let m = MODES[r.below(4) as usize];
+        let (p, cert) = gen_fprog(&mut r);
+        assert!(check_shapes(&p, &cert), "{p:?}");
+        let (fs, s) = (&p.funs, &p.main);
+        let lfs = compile_funs(fs, m).expect("the functions compile");
+        let g = compile_body(s, m).expect("main compiles");
+        for _ in 0..3 {
+            let mut init = gen_init(&mut r, m);
+            // calls one to three deep
+            init.regs.insert(0, 1 + r.below(3) as i64);
+            let agree = |a: &State, b: &State| {
+                (0..g.base).all(|t| {
+                    read(a, t, m) == read(b, t, m)
+                        && read_ptr(a, t) == read_ptr(b, t)
+                })
+            };
+            for fuel in [0, 1, 3, 10] {
+                let (mut ir, mut ll) = (init.clone(), init.clone());
+                let want = run_ir(s, &mut ir, fuel, fs, m);
+                let got = run_graph(&lfs, &g.blocks, &mut ll, fuel, m);
+                // as in `random_graphs_match_the_ir`
+                assert!(!matches!(got, GraphEnd::Undefined(_)), "{m:?} {p:?}");
+                if got != GraphEnd::Timeout {
+                    let ok = same_end(&want, &got);
+                    assert!(ok, "{m:?} {p:?} {want:?} {got:?}");
+                    assert_eq!(ir.events, ll.events, "{m:?} {p:?}");
+                    if got == GraphEnd::Ret {
+                        assert!(agree(&ir, &ll), "{m:?} {p:?}");
+                    }
+                } else {
+                    let prefix = ir.events.starts_with(&ll.events);
+                    assert!(prefix, "{m:?} {p:?} {:?}", ll.events);
+                }
+                if want == IrEnd::Timeout {
+                    assert_eq!(got, GraphEnd::Timeout, "{m:?} {p:?}");
+                    let mut more = 16;
+                    loop {
+                        let mut far = init.clone();
+                        let end = run_graph(&lfs, &g.blocks, &mut far, more, m);
+                        if far.events.starts_with(&ir.events) {
+                            break;
+                        }
+                        let short = end == GraphEnd::Timeout && more < 1 << 16;
+                        assert!(short, "{m:?} {p:?} {:?}", ir.events);
+                        more *= 4;
+                    }
+                    if !ir.events.is_empty() {
+                        printing_timeouts += 1;
+                    }
+                }
+            }
+            let (mut ir, mut ll) = (init.clone(), init.clone());
+            let want = run_ir(s, &mut ir, 12, fs, m);
+            if want != IrEnd::Timeout {
+                finished += 1;
+                faults += matches!(want, IrEnd::Fault(_)) as u32;
+                let got = run_graph(&lfs, &g.blocks, &mut ll, 1 << 20, m);
+                assert!(same_end(&want, &got), "{m:?} {p:?} {want:?} {got:?}");
+                assert_eq!(ir.events, ll.events, "{m:?} {p:?}");
+                if got == GraphEnd::Ret {
+                    assert!(agree(&ir, &ll), "{m:?} {p:?}");
+                }
+            } else {
+                timeouts += 1;
+            }
+        }
+    }
+    let (returns, nested) = (RETURNS.with(Cell::get), NESTED.with(Cell::get));
+    let counts = format!(
+        "{finished} ended, {faults} faults, {timeouts} not, \
+         {printing_timeouts} out of fuel after some events; \
+         {returns} returns, {nested} of them to a callee"
+    );
+    assert!(
+        finished > 3000
+            && faults > 600
+            && timeouts > 600
+            && printing_timeouts > 100
+            && returns > 5000
+            && nested > 1000,
         "{counts}"
     );
 }

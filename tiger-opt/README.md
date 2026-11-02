@@ -22,7 +22,8 @@ behaviour whether or not the optimiser runs. Codegen is verified against
 a model of the LLVM subset it emits (`src/lir.rs`). So far it covers
 integer and pointer code, loads and stores of records and arrays, the
 creation of records and arrays, structured control flow, and calls of
-the runtime library, without calls of Tiger functions; lowering from the
+the runtime library and of Tiger functions, recursive ones included. A
+whole program is not compiled in one piece yet, and lowering from the
 AST does not exist yet.
 
 ## The IR
@@ -448,12 +449,21 @@ of its result; otherwise the call would not match the declaration, and
 the model makes it undefined. A fault, an `exit` and `OutOfMemory` keep
 the outside world, so the events before them are observable.
 
-A function is a control-flow graph: basic blocks of instructions, each
-ended by a terminator. `run_cfg` runs it, with a unit of fuel per jump so
-that a loop that never ends runs out of every fuel. A run that runs out
-of fuel keeps the outside world as well, and the events only grow, along
-a run and with more fuel (`lemma_run_cfg_events`,
-`lemma_run_cfg_events_mono`).
+A function (`LFun`) is a control-flow graph: basic blocks of
+instructions, each ended by a terminator (`br`, a conditional `br`, a
+call of a Tiger function, or `ret`), with its parameters, its result and
+its scratch base. `run_cfg` runs a graph, given the program's functions.
+A call runs the callee in a new activation, whose slots all read `0` or
+`null` but for the parameters (codegen clears them on entry); when the
+callee returns, the caller has its own slots back, with the callee's heap,
+world and room, and the result in the slot given. Saving registers across
+a call is the backend's business, below this model. LLVM has no fuel; the
+model uses a unit of fuel per jump and per call, the callee's included,
+and a run that returns has the fuel it did not use left for the caller.
+So a run that never ends, by a loop or by recursion, runs out of every
+fuel. A run that runs out of fuel keeps the outside world as well, and
+the events only grow, along a run and with more fuel
+(`lemma_run_cfg_events`, `lemma_run_cfg_events_mono`).
 
 `src/layout.rs` says how a machine state represents a state of the IR.
 The heap has the IR's blocks under the same numbers, each laid out by its
@@ -551,11 +561,18 @@ start in a machine state that agrees with the IR's under a heap typing.
   prefix of the IR's events.
 
 `src/cfg.rs` translates structured statements (`If`, `While`, `Break`
-around straight-line code) to a control-flow graph. The code for a
-statement takes consecutive blocks: straight-line code is one block that
-jumps on; `If` and `While` start with a block that computes the condition
-and branches; the body of a `While` jumps back to that block; and
-`Break(n)` jumps to the exit of the `n + 1`-th enclosing loop. As in
+and calls of Tiger functions around straight-line code) to a
+control-flow graph. The code for a statement takes consecutive blocks:
+straight-line code is one block that jumps on; `If` and `While` start
+with a block that computes the condition and branches; the body of a
+`While` jumps back to that block; `Break(n)` jumps to the exit of the
+`n + 1`-th enclosing loop; and a call is a block that computes the
+arguments and ends with the call, which goes on at the next code. A
+function is a graph of its own (`compile_fun`, `fun_cfg_ok`): its body
+from block `0`, then a block that computes the result and returns, with
+each parameter bound to the register of its temporary. Its scratch base
+is above every temporary of the function: the body's, the result's and
+the parameters'. As in
 CompCert, the proof has two steps. `stm_cfg_ok` states what the blocks
 hold for a statement, and `compile_cfg` is proved to build blocks of
 which it holds. `lemma_cfg` proves that such blocks run as the statement
@@ -567,11 +584,24 @@ fuel (`times_out`, `passes`). Or they run out of memory, at a point the
 IR's run gets to, so with a prefix of its events (`ooms_after`);
 `lemma_cfg` says which.
 
-The IR and the graph need different fuel. A `While` uses fuel per
-iteration and passes the rest to its body, so fuel bounds the iterations
-of each loop; the graph uses fuel per jump, so fuel bounds the jumps in
-total. `theorem_cfg_correct` relates them in both directions. Started,
-as above, in a machine state that agrees with the IR's, the graph:
+A call is proved by `lemma_cfg_call`, which applies `lemma_cfg` to the
+callee's body with a unit of fuel less, as `exec` runs it; the two
+lemmas recurse on the fuel first. It needs the program's functions to be
+well-typed (`funs_have`) and their graphs to be code for them
+(`funs_cfg_ok`). The callee starts in states that agree whatever its
+scratch base, since no other temporary or register is set
+(`lemma_entry_agree`); the caller gets its registers back, with the
+callee's heap and the result in the register of the destination
+(`lemma_return_agree`). A fault, an `exit`, a timeout or want of room in
+the callee ends the caller the same way, a unit of fuel later.
+
+The IR and the graph need different fuel. A `While` or a call uses fuel
+and passes the rest to the body, so fuel bounds the iterations of each
+loop and the depth of calls; the graph uses fuel per jump and per call,
+callees' included, so fuel bounds them in total. `theorem_cfg_correct`
+relates them in both directions. Started, as above, in a machine state
+that agrees with the IR's, under graphs of the program's functions, the
+graph:
 
 - **never has undefined behaviour**;
 - when it ends with some fuel, the IR ends the same way with that fuel:
@@ -665,6 +695,27 @@ runtime in loops too: their events must match when the run ends, be a
 prefix of the IR's when the graph runs out of fuel, and get past the
 IR's, with more fuel, when the IR runs out of fuel.
 
+Three tests call Tiger functions. Both interpreters give a call a new
+frame and the caller its own back on return; the LLVM one also checks
+each call against the callee's parameters and result, and uses one
+counter of fuel for the jumps and calls of the whole run. Hand-written
+tests check recursion (`fact`), mutual recursion, a function that returns
+a string it builds by recursion, that the callee's temporaries are not
+the caller's, and functions whose result needs registers its body does
+not use, one of them reading a temporary nothing sets. Another one checks
+each way a callee can end the caller: a fault in the body or in the
+result, `exit`, recursion that never ends (out of fuel on both sides,
+with a prefix of the IR's events, getting past them with more fuel) and
+want of room. The random test runs well-typed programs (checked with
+`check_shapes`) of up to three functions that call each other and
+themselves, a counter bounding the depth, with loops, `break`s, output
+and strings, and checks each claim of `theorem_cfg_correct` against the
+IR with several fuels. The tests fail if a call drops its result, a
+pointer parameter is bound to an integer register, a result is computed
+as `0`, the scratch base leaves out the result's temporaries or the
+result's scratch registers start below it, every function is compiled as
+the first, or a call returns to its own block.
+
 Three tests create records and arrays. LLVM's `alloc_record` fills the
 new block with junk, so the code must not rely on what it leaves there.
 The random test runs well-typed programs that create records and arrays
@@ -707,13 +758,18 @@ against its certificate.
 - The IR covers Tiger's values (integers, strings, records, arrays),
   structured control flow, calls of Tiger functions and the runtime
   library. Variables of enclosing functions and escaping variables are
-  not in it yet. There is no lowering from the checked AST yet.
+  lowering's job: it passes them as arguments or in records, so the IR
+  needs nothing for them. There is no lowering from the checked AST yet.
 - Codegen covers integer and pointer code, loads and stores, structured
   control flow, the creation of records and arrays, and calls of the
-  runtime library, not yet calls of Tiger functions. It compiles a
-  statement, not yet a function with parameters. The emitter from the
-  model to inkwell is not written yet: it waits for LLVM in the dev shell
-  (nixos-26.11).
+  runtime library and of Tiger functions. It compiles each function
+  (`compile_funs`) and a statement, and the theorem is about a statement
+  run with graphs of the program's functions; a whole program in one
+  piece, with its theorem, comes next. The emitter from the model to
+  inkwell is not written yet: it will be its own crate, `tiger-codegen`,
+  on LLVM 22 at first.
+- The model has no bound on the depth of calls; a deep recursion can
+  overflow the stack of the real program (`RUNTIME_SPEC.md` §6).
 - The IR's memory is unbounded; the LLVM model has the runtime's cap,
   and the theorems allow its run to end for want of memory, with a prefix
   of the IR's events. They do not say that a large enough cap avoids it:

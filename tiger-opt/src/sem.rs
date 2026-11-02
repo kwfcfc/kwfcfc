@@ -996,6 +996,7 @@ pub proof fn lemma_give_temp(
 
 proof fn lemma_bind_world(ps: Seq<Dst>, vs: Seq<Val>, env: Env)
     ensures
+        bind(ps, vs, env).mem == env.mem,
         bind(ps, vs, env).world == env.world,
     decreases ps.len(),
 {
@@ -1006,12 +1007,29 @@ proof fn lemma_bind_world(ps: Seq<Dst>, vs: Seq<Val>, env: Env)
     }
 }
 
-/// A call starts in the caller's world.
+/// A call starts with the caller's memory and world.
 pub proof fn lemma_entry_world(fun: Fun, vs: Seq<Val>, env: Env)
     ensures
+        entry(fun, vs, env).mem == env.mem,
         entry(fun, vs, env).world == env.world,
 {
     lemma_bind_world(fun.params@, vs, start(env));
+}
+
+/// A call that returns has the events its callee's body ended with.
+pub proof fn lemma_returned_events(
+    fun: Fun,
+    env: Env,
+    d: Option<Dst>,
+    env1: Env,
+    mode: Mode,
+)
+    ensures
+        events_of(returned(fun, env, d, env1, mode)) == env1.world.events,
+{
+    if let VEv::Val(v) = eval_arg(fun.result, env1, mode) {
+        lemma_give(after(env, env1.mem, env1.world), d, Some(v));
+    }
 }
 
 /// The world a runtime call leaves.

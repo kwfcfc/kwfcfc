@@ -224,7 +224,7 @@ proof fn lemma_obj_grows(c: Cert, ht: HeapTys, ht2: HeapTys, o: Obj, t: Ty)
     }
 }
 
-proof fn lemma_temps_grows(ht: HeapTys, ht2: HeapTys, env: Env, g: Seq<Ty>)
+pub proof fn lemma_temps_grows(ht: HeapTys, ht2: HeapTys, env: Env, g: Seq<Ty>)
     requires
         temps_have(ht, env, g),
         grows(ht, ht2),
@@ -652,7 +652,7 @@ proof fn lemma_bind_has(
 
 /// A call of a function with the types `ft`, on values of its parameters'
 /// types, starts in a state of its body's types.
-proof fn lemma_entry_has(
+pub proof fn lemma_entry_has(
     fun: Fun,
     ft: FunTys,
     vs: Seq<Val>,
