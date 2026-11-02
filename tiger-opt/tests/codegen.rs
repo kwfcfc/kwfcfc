@@ -19,12 +19,15 @@
 //! (`runtime`), which works on the characters of strings and on the
 //! outside world.  Each side reads the strings from its own memory and
 //! stores the new one there; on the LLVM side the allocator takes its
-//! bytes from a cap, and runs out of memory when it is reached.
+//! bytes from a cap, and runs out of memory when it is reached.  Records
+//! and arrays are made by each side itself: the IR's `Alloc` makes the
+//! block whole, LLVM's `alloc_record` leaves junk in the new block for the
+//! stores that follow it, and `init_array` writes the length first.
 use std::collections::HashMap;
 use tiger_opt::cfg::compile_body;
 use tiger_opt::codegen::compile_block;
 use tiger_opt::ir::{
-    Addr, Arg, Args, BinOp, Dst, Exp, Lib, PExp, Rt, Stm, Sys,
+    Addr, Alloc, Arg, Args, BinOp, Dst, Exp, Lib, PExp, Rt, Stm, Sys,
 };
 use tiger_opt::lir::{
     Arith, BasicBlock, Instr, LArg, LDst, LRt, Opd, POpd, Pred, Term,
@@ -253,6 +256,10 @@ fn runtime(f: LRt, a: &[RtVal], st: &mut State) -> Result<Option<RtVal>, Stop> {
             std::cmp::Ordering::Equal => 0,
             std::cmp::Ordering::Greater => 1,
         })),
+        // each side makes records and arrays in its own memory
+        LRt::AllocRecord | LRt::InitArray | LRt::InitArrayPtr => {
+            unreachable!("not on strings")
+        }
     })
 }
 
@@ -280,7 +287,57 @@ fn decl(f: LRt) -> (Vec<K>, Option<K>) {
         LRt::Lib(Lib::Not) => (vec![I], Some(I)),
         LRt::Lib(Lib::StringEq) => (vec![P, P], Some(I)),
         LRt::Lib(Lib::StringCmp) => (vec![P, P], Some(I)),
+        LRt::AllocRecord => (vec![I], Some(P)),
+        LRt::InitArray => (vec![I, I], Some(P)),
+        LRt::InitArrayPtr => (vec![I, P], Some(P)),
     }
+}
+
+/// LLVM: the runtime's allocator puts `bytes` in a new object, and
+/// returns its address; out of memory if the cap does not leave room.
+fn llvm_alloc(st: &mut State, bytes: Vec<u8>) -> Result<u64, LlvmEnd> {
+    let size = bytes.len() as u64;
+    if size > st.room {
+        return Err(LlvmEnd::OutOfMemory);
+    }
+    st.room -= size;
+    let b = block_addr(st.next);
+    st.next += 1;
+    st.bytes.insert(b, bytes);
+    Ok(b)
+}
+
+/// LLVM: `alloc_record`, `init_array` and `init_array_ptr` on the operand
+/// values `vs` (as `W`-bit words): a record's words hold junk until the
+/// stores that follow, at least one word; an array has its length first.
+fn llvm_alloc_call(
+    f: LRt,
+    vs: &[u64],
+    st: &mut State,
+    m: Mode,
+) -> Result<u64, LlvmEnd> {
+    let s = word_size(m);
+    let n = wrap(vs[0] as i64 as i128, m);
+    if n < 0 {
+        return Err(LlvmEnd::Fault(Fault::NegativeSize));
+    }
+    let n = n as usize;
+    let words: Vec<u64> = match f {
+        LRt::AllocRecord => {
+            let b = block_addr(st.next);
+            (0..n.max(1))
+                .map(|i| b ^ (0x9e37_79b9 * (i as u64 + 1)))
+                .collect()
+        }
+        _ => [n as u64].into_iter().chain(vec![vs[1]; n]).collect(),
+    };
+    let mut bytes = Vec::new();
+    for w in words {
+        for j in 0..s {
+            bytes.push((w >> (8 * j)) as u8);
+        }
+    }
+    llvm_alloc(st, bytes)
 }
 
 // ----- the IR, directly ------------------------------------------------------
@@ -393,11 +450,43 @@ fn exec(s: &Stm, st: &mut State, m: Mode) -> Result<(), Stop> {
             exec(a, st, m)?;
             exec(b, st, m)?;
         }
+        Stm::RtCall(d, Rt::Alloc(k), a) => {
+            // the values, left to right, then a new block: a record holds
+            // them, an array `n` copies of the second
+            let mut vs = Vec::new();
+            let mut rest = a;
+            while let Args::Cons(x, r) = rest {
+                vs.push(match x {
+                    Arg::Int(e) => V::I(eval(e, st, m)? as i64),
+                    Arg::Ptr(p) => V::P(peval(p, st, m)?),
+                });
+                rest = r;
+            }
+            let (array, words) = match k {
+                Alloc::Record => (false, vs),
+                Alloc::Array | Alloc::ArrayPtr => {
+                    let V::I(n) = vs[0] else {
+                        unreachable!("a length")
+                    };
+                    if n < 0 {
+                        return Err(Stop::Fault(Fault::NegativeSize));
+                    }
+                    (true, vec![vs[1]; n as usize])
+                }
+            };
+            let b = block_addr(st.next);
+            st.next += 1;
+            st.mem.insert(b, Obj { array, words });
+            let Some(Dst::Ptr(x)) = d else {
+                unreachable!("an ill-typed allocation")
+            };
+            st.ptrs.insert(*x, b);
+        }
         Stm::RtCall(d, f, a) => {
             let f = match f {
                 Rt::Sys(g) => LRt::Sys(*g),
                 Rt::Lib(g) => LRt::Lib(*g),
-                Rt::Alloc(_) => unreachable!("not compiled yet"),
+                Rt::Alloc(_) => unreachable!("handled above"),
             };
             // the arguments, left to right
             let mut vs = Vec::new();
@@ -631,6 +720,21 @@ fn run_llvm(is: &[Instr], st: &mut State, m: Mode) -> Result<(), LlvmEnd> {
                 };
                 if kinds != ps || (into.is_some() && into != res) {
                     return Err(LlvmEnd::Undefined("not as declared"));
+                }
+                if let LRt::AllocRecord | LRt::InitArray | LRt::InitArrayPtr = f
+                {
+                    let vs: Vec<u64> = args
+                        .iter()
+                        .map(|a| match *a {
+                            LArg::Int(o) => val(st, o) as u64,
+                            LArg::Ptr(p) => pval(st, p),
+                        })
+                        .collect();
+                    let b = llvm_alloc_call(f, &vs, st, m)?;
+                    if let Some(LDst::Ptr(r)) = d {
+                        st.ptrs.insert(r, b);
+                    }
+                    continue;
                 }
                 let mut vs = Vec::new();
                 for a in args {
@@ -1025,10 +1129,18 @@ fn gen_mstm(r: &mut Rng, depth: u32) -> Stm {
 }
 
 /// The IR's memory, laid out, is LLVM's, and the runtime allocates next
-/// at the same block.
+/// at the same block.  An empty record takes a word in LLVM.
 fn same_heap(ir: &State, ll: &State, m: Mode) -> bool {
+    let same = |b: &u64, o: &Obj| {
+        let want = layout(o, m);
+        if want.is_empty() {
+            ll.bytes[b].len() == word_size(m)
+        } else {
+            ll.bytes[b] == want
+        }
+    };
     ir.next == ll.next
-        && ir.mem.iter().all(|(b, o)| ll.bytes[b] == layout(o, m))
+        && ir.mem.iter().all(|(b, o)| same(b, o))
         && ir.strs.iter().all(|(b, s)| ll.bytes[b] == layout_str(s, m))
 }
 
@@ -1157,6 +1269,233 @@ fn memory_faults_come_in_the_ir_order() {
                 Err(f) => assert_eq!(got, Err(LlvmEnd::Fault(f)), "{s:?}"),
             }
         }
+    }
+}
+
+// ----- creating records and arrays -------------------------------------------
+
+/// A statement that creates a record or an array of the types of
+/// `heap_cert`, or reads and writes memory.  Lengths are small, negative,
+/// or large enough to run out of a small cap.
+fn gen_astm(r: &mut Rng, depth: u32) -> Stm {
+    let len =
+        |r: &mut Rng| Exp::Const([-1, 0, 1, 2, 3, 1000][r.below(6) as usize]);
+    let alloc = |d: u32, k: Alloc, a: Vec<Arg>| {
+        Stm::RtCall(Some(Dst::Ptr(d)), Rt::Alloc(k), args(a))
+    };
+    match if depth == 0 { r.below(5) } else { r.below(7) } {
+        0 => {
+            let a = vec![
+                Arg::Int(gen_mexp(r, 1)),
+                Arg::Int(gen_mexp(r, 1)),
+                Arg::Ptr(gen_rec_or_nil(r, 1)),
+            ];
+            alloc(r.below(2) as u32, Alloc::Record, a)
+        }
+        1 => {
+            let a = vec![Arg::Int(len(r)), Arg::Int(gen_mexp(r, 1))];
+            alloc(2, Alloc::Array, a)
+        }
+        2 => {
+            let a = vec![Arg::Int(len(r)), Arg::Ptr(gen_rec_or_nil(r, 1))];
+            alloc(3, Alloc::ArrayPtr, a)
+        }
+        3 | 4 => gen_mstm(r, 0),
+        _ => seq(gen_astm(r, depth - 1), gen_astm(r, depth - 1)),
+    }
+}
+
+#[test]
+fn random_allocations_match_the_ir() {
+    let mut r = Rng(0xa11_0c8e_5eed_0001);
+    let cert = heap_cert();
+    let mut seen: HashMap<String, u32> = HashMap::new();
+    for _ in 0..3000 {
+        let m = MODES[r.below(4) as usize];
+        let s = gen_astm(&mut r, 3);
+        // the theorem is about well-typed programs
+        assert!(check_stm(&s, &cert, 3, &cert.main), "{s:?}");
+        let block = compile_block(&s, m).expect("compiles");
+        for _ in 0..3 {
+            let mut init = gen_heap_init(&mut r, m);
+            if r.below(3) == 0 {
+                init.room = r.below(300);
+            }
+            let (mut ir, mut ll) = (init.clone(), init.clone());
+            let want = exec(&s, &mut ir, m);
+            let got = run_llvm(&block.instrs, &mut ll, m);
+            let what = match (&want, &got) {
+                // only under a cap
+                (_, Err(LlvmEnd::OutOfMemory)) => {
+                    assert!(init.room < u64::MAX, "{m:?} {s:?}");
+                    "OutOfMemory".to_string()
+                }
+                (Ok(()), _) => "Ok".to_string(),
+                (Err(Stop::Fault(f)), _) => format!("{f:?}"),
+                (Err(Stop::Exit(_)), _) => "Exit".to_string(),
+            };
+            *seen.entry(what.clone()).or_default() += 1;
+            if what == "OutOfMemory" {
+                continue;
+            }
+            assert!(same_stop(&want, &got), "{m:?} {s:?} {want:?} {got:?}");
+            if want.is_ok() {
+                for t in 0..block.base {
+                    assert_eq!(read(&ir, t, m), read(&ll, t, m), "{s:?}");
+                    assert_eq!(read_ptr(&ir, t), read_ptr(&ll, t), "{s:?}");
+                }
+                assert!(same_heap(&ir, &ll, m), "{m:?} {s:?}");
+            }
+        }
+    }
+    let want = ["Ok", "OutOfMemory", "NegativeSize", "Nil", "Bounds"];
+    for k in want {
+        assert!(seen.get(k).is_some_and(|&n| n > 20), "{k}: {seen:?}");
+    }
+}
+
+#[test]
+fn records_and_arrays_are_created() {
+    use BinOp::*;
+    let (c, x) = (Exp::Const, PExp::Temp);
+    let alloc = |d: u32, k: Alloc, a: Vec<Arg>| {
+        Stm::RtCall(Some(Dst::Ptr(d)), Rt::Alloc(k), args(a))
+    };
+    let ld = |a: Addr| Exp::Load(Box::new(a));
+    let fld = |p: PExp, k: u32| Addr::Field(p, k);
+    let elem = |p: PExp, i: Exp| Addr::Elem(p, i);
+    let div0 = || bin(Div, c(1), c(0));
+    let (i, p) = (Arg::Int, Arg::Ptr);
+    let cases = [
+        // x0 := {11, 21, x0}: the third field is the old x0 (block 0,
+        // {10, 20, nil}), not the new record;  t0 := x0.f2.f1
+        (
+            seq(
+                alloc(0, Alloc::Record, vec![i(c(11)), i(c(21)), p(x(0))]),
+                Stm::Move(0, ld(fld(PExp::Load(Box::new(fld(x(0), 2))), 1))),
+            ),
+            Ok(20),
+        ),
+        // x1 := {1, 2, nil};  t0 := x1.f1
+        (
+            seq(
+                alloc(1, Alloc::Record, vec![i(c(1)), i(c(2)), p(PExp::Nil)]),
+                Stm::Move(0, ld(fld(x(1), 1))),
+            ),
+            Ok(2),
+        ),
+        // the fields first, left to right, then the record
+        (
+            alloc(1, Alloc::Record, vec![i(div0()), i(c(2)), p(PExp::Nil)]),
+            Err(Stop::Fault(Fault::DivByZero)),
+        ),
+        // x2 := int_array(3, 7);  t0 := x2[2]
+        (
+            seq(
+                alloc(2, Alloc::Array, vec![i(c(3)), i(c(7))]),
+                Stm::Move(0, ld(elem(x(2), c(2)))),
+            ),
+            Ok(7),
+        ),
+        (
+            seq(
+                alloc(2, Alloc::Array, vec![i(c(3)), i(c(7))]),
+                Stm::Move(0, ld(elem(x(2), c(3)))),
+            ),
+            Err(Stop::Fault(Fault::Bounds)),
+        ),
+        // the length and the value before the check of the length
+        (
+            alloc(2, Alloc::Array, vec![i(c(-1)), i(c(0))]),
+            Err(Stop::Fault(Fault::NegativeSize)),
+        ),
+        (
+            alloc(2, Alloc::Array, vec![i(c(-1)), i(div0())]),
+            Err(Stop::Fault(Fault::DivByZero)),
+        ),
+        // x3 := rec_array(2, x0);  t0 := x3[1].f1
+        (
+            seq(
+                alloc(3, Alloc::ArrayPtr, vec![i(c(2)), p(x(0))]),
+                Stm::Move(
+                    0,
+                    ld(fld(PExp::Load(Box::new(elem(x(3), c(1)))), 1)),
+                ),
+            ),
+            Ok(20),
+        ),
+    ];
+    let cert = heap_cert();
+    for (s, want) in cases {
+        assert!(check_stm(&s, &cert, 0, &cert.main), "{s:?}");
+        for m in MODES {
+            let mut st = State::default();
+            let rec = Obj {
+                array: false,
+                words: vec![V::I(10), V::I(20), V::P(0)],
+            };
+            put_blocks(&mut st, vec![rec], m);
+            st.ptrs.insert(0, block_addr(0));
+            let mut ir = st.clone();
+            let block = compile_block(&s, m).expect("compiles");
+            let got = run_llvm(&block.instrs, &mut st, m);
+            let want_ir = want.as_ref().map(|_| ()).map_err(|e| match e {
+                Stop::Fault(f) => Stop::Fault(*f),
+                Stop::Exit(c) => Stop::Exit(*c),
+            });
+            assert_eq!(exec(&s, &mut ir, m), want_ir, "{s:?}");
+            assert!(same_stop(&want_ir, &got), "{m:?} {s:?} {got:?}");
+            if let Ok(v) = want {
+                assert_eq!(read(&st, 0, m), v, "{m:?} {s:?}");
+                assert!(same_heap(&ir, &st, m), "{m:?} {s:?}");
+                for t in 0..block.base {
+                    assert_eq!(read_ptr(&ir, t), read_ptr(&st, t), "{s:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn empty_records_are_distinct_and_take_a_word() {
+    // type unit = {};  x0 := unit {}; x1 := unit {};
+    // t0 := x0 = x1;  t1 := x0 = nil
+    let cert = Cert {
+        shapes: vec![Shape::Record(vec![])],
+        funs: vec![],
+        main: vec![Ty::Ref(0), Ty::Ref(0)],
+    };
+    let unit = |d: u32| {
+        Stm::RtCall(Some(Dst::Ptr(d)), Rt::Alloc(Alloc::Record), Args::Nil)
+    };
+    let eq = |a: PExp, b: PExp| Exp::PtrEq(Box::new(a), Box::new(b));
+    let (x, nil) = (PExp::Temp, PExp::Nil);
+    let prog = [
+        unit(0),
+        unit(1),
+        Stm::Move(0, eq(x(0), x(1))),
+        Stm::Move(1, eq(x(0), nil)),
+    ]
+    .into_iter()
+    .reduce(seq)
+    .unwrap();
+    assert!(check_stm(&prog, &cert, 0, &cert.main), "{prog:?}");
+    for m in MODES {
+        let block = compile_block(&prog, m).expect("compiles");
+        let mut ir = State::default();
+        assert_eq!(exec(&prog, &mut ir, m), Ok(()));
+        // enough room for both: a word each
+        let mut st = State::default();
+        st.room = 2 * word_size(m) as u64;
+        assert_eq!(run_llvm(&block.instrs, &mut st, m), Ok(()), "{m:?}");
+        assert_eq!((read(&st, 0, m), read(&st, 1, m)), (0, 0), "{m:?}");
+        assert_ne!(read_ptr(&st, 0), read_ptr(&st, 1));
+        assert!(same_heap(&ir, &st, m), "{m:?}");
+        // room for one only
+        let mut st = State::default();
+        st.room = 2 * word_size(m) as u64 - 1;
+        let got = run_llvm(&block.instrs, &mut st, m);
+        assert_eq!(got, Err(LlvmEnd::OutOfMemory), "{m:?}");
     }
 }
 
@@ -1679,6 +2018,7 @@ fn a_break_jumps_out_of_the_right_loop() {
 fn random_graphs_match_the_ir() {
     let mut r = Rng(0xc0f_f10e_5eed_0001);
     let (mut finished, mut faults, mut timeouts) = (0, 0, 0);
+    let mut printing_timeouts = 0;
     for _ in 0..3000 {
         let m = MODES[r.below(4) as usize];
         let s = gen_flow(&mut r, 4, 0);
@@ -1707,9 +2047,29 @@ fn random_graphs_match_the_ir() {
                     if got == GraphEnd::Ret {
                         assert!(agree(&ir, &ll), "{m:?} {s:?}");
                     }
+                } else {
+                    // out of fuel: nothing the IR does not print with it
+                    let prefix = ir.events.starts_with(&ll.events);
+                    assert!(prefix, "{m:?} {s:?} {:?}", ll.events);
                 }
                 if want == IrEnd::Timeout {
                     assert_eq!(got, GraphEnd::Timeout, "{m:?} {s:?}");
+                    // with enough fuel the graph gets past what the IR
+                    // printed before it ran out: more fuel until it does
+                    let mut more = 16;
+                    loop {
+                        let mut far = init.clone();
+                        let end = run_graph(&g.blocks, &mut far, more, m);
+                        if far.events.starts_with(&ir.events) {
+                            break;
+                        }
+                        let short = end == GraphEnd::Timeout && more < 1 << 16;
+                        assert!(short, "{m:?} {s:?} {:?}", ir.events);
+                        more *= 4;
+                    }
+                    if !ir.events.is_empty() {
+                        printing_timeouts += 1;
+                    }
                 }
             }
             // when the IR ends, the graph ends the same way with enough fuel
@@ -1729,9 +2089,15 @@ fn random_graphs_match_the_ir() {
             }
         }
     }
-    let counts = format!("{finished} ended, {faults} faults, {timeouts} not");
+    let counts = format!(
+        "{finished} ended, {faults} faults, {timeouts} not, \
+         {printing_timeouts} out of fuel after some events"
+    );
     assert!(
-        finished > 4000 && faults > 500 && timeouts > 200,
+        finished > 4000
+            && faults > 500
+            && timeouts > 200
+            && printing_timeouts > 100,
         "{counts}"
     );
 }

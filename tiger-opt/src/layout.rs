@@ -15,8 +15,11 @@
 //! state is well-typed (`state_has`), every register below the scratch
 //! base holds what the temporary of that number holds, integer and
 //! pointer alike, the heap lays out the IR's memory, and the outside world
-//! is the same.  Code that allocates makes the heap typing grow; after it,
-//! the states agree for an extension of the heap typing (`agree_grown`).
+//! is the same.  The room left for the runtime is at most `max_int(W)`
+//! bytes (the cap is below `2^(W-1)`, `RUNTIME_SPEC.md` §6), so every new
+//! block of words fits in the address space too.  Code that allocates
+//! makes the heap typing grow; after it, the states agree for an extension
+//! of the heap typing (`agree_grown`).
 //!
 //! A program starts in states that agree (`lemma_init_agree`).
 //!
@@ -334,6 +337,7 @@ pub open spec fn agree(
         r < base ==> #[trigger] read_preg(st, r) == read_ptr(env, r)
     &&& mem_rel(c, ht, env.mem, st.heap, w)
     &&& st.world == env.world
+    &&& st.room <= max_int(w)
 }
 
 /// `st` agrees with `env` for a heap typing that extends `ht`.
@@ -496,6 +500,7 @@ pub proof fn lemma_agree_after(
         agree(c, lits, g, ht, env, st, base, w),
         state_has(c, lits, ht2, after(env, m2, wd), g),
         mem_rel(c, ht2, m2, h2, w),
+        room <= max_int(w),
     ensures
         agree(
             c,
@@ -571,9 +576,9 @@ pub proof fn lemma_agree_write(
 
 // ===== where a program starts ===========================================
 
-/// A program starts in states that agree, whatever the scratch base and
-/// the runtime's cap: no temporary or register is set, and the string
-/// literals are the same blocks of bytes.
+/// A program starts in states that agree, whatever the scratch base, for a
+/// cap on the runtime below `2^(W-1)` bytes: no temporary or register is
+/// set, and the string literals are the same blocks of bytes.
 pub proof fn lemma_init_agree(
     p: Prog,
     c: Cert,
@@ -582,6 +587,8 @@ pub proof fn lemma_init_agree(
     base: Reg,
     w: Width,
 )
+    requires
+        cap <= max_int(w),
     ensures
         agree(
             c,

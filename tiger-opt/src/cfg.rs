@@ -31,6 +31,15 @@
 //! events then are a prefix of the IR's (`ooms_after`); `lemma_cfg` says
 //! which of the two it proves.
 //!
+//! A run that never ends is observed through its events, so the timeouts
+//! keep them too (decision 41 of `OPT_HANDOFF.md`).  When the IR runs out
+//! of fuel `f`, the graph runs out of every fuel up to `f` with a prefix
+//! of the IR's events, and with enough fuel it gets past them
+//! (`times_out`, `passes`).  So the graph prints nothing the IR does not,
+//! and leaves out nothing the IR prints, unless it runs out of memory
+//! first: on every target and under every cap, what it prints is a prefix
+//! of what the IR prints.
+//!
 //! As in `codegen.rs`, the run starts from a machine state that agrees
 //! with a well-typed state of the IR, under a certificate and a heap
 //! typing; `lemma_cfg` carries the heap typing along and returns the one
@@ -247,22 +256,48 @@ pub open spec fn ooms_after(
     forall|g: nat| g >= k ==> cres_oom(#[trigger] run_cfg(bs, e, st, g, w), evs)
 }
 
-/// From block `e` in state `st`, the code runs out of fuel `f` or less.
+/// `r` is out of fuel, with events that are a prefix of `evs`.
+pub open spec fn ctimeout_within(r: CRes, evs: Seq<Event>) -> bool {
+    r matches CRes::Timeout(wd) && prefix(wd.events, evs)
+}
+
+/// From block `e` in state `st`, the code runs out of fuel `f` or less,
+/// with events that are a prefix of `evs`.
 pub open spec fn times_out(
     bs: Seq<BasicBlock>,
     e: Label,
     st: LState,
     f: nat,
+    evs: Seq<Event>,
     w: Width,
 ) -> bool {
     forall|g: nat|
-        g <= f ==> #[trigger] run_cfg(bs, e, st, g, w) == CRes::Timeout
+        g <= f ==> ctimeout_within(#[trigger] run_cfg(bs, e, st, g, w), evs)
+}
+
+/// From block `e` in state `st`, given fuel `k` or more, the code gets past
+/// the events `evs`: however it ends, its events extend them (or it has
+/// undefined behaviour, which the theorems rule out).
+pub open spec fn passes(
+    bs: Seq<BasicBlock>,
+    e: Label,
+    st: LState,
+    k: nat,
+    evs: Seq<Event>,
+    w: Width,
+) -> bool {
+    forall|g: nat|
+        g >= k ==> (#[trigger] run_cfg(bs, e, st, g, w) is UB || prefix(
+            evs,
+            cres_events(run_cfg(bs, e, st, g, w)),
+        ))
 }
 
 /// The code from block `e`, started in `st`, goes where the IR outcome `o`
 /// with fuel `f` says: it reaches `next` (or `brk[n]`) after `k` jumps in
 /// state `st2`, faults or exits the same way, in the same world, or runs
-/// out of fuel `f` or less.
+/// out of fuel `f` or less with a prefix of the IR's events, and gets past
+/// them with fuel `k` or more.
 pub open spec fn follows(
     o: Outcome,
     bs: Seq<BasicBlock>,
@@ -287,7 +322,10 @@ pub open spec fn follows(
         Outcome::Exit(c, wd) => {
             ends_after(bs, e, st, k, CRes::Exit(c, wd), w)
         },
-        Outcome::Timeout(_) => times_out(bs, e, st, f, w),
+        Outcome::Timeout(wd) => {
+            &&& times_out(bs, e, st, f, wd.events, w)
+            &&& passes(bs, e, st, k, wd.events, w)
+        },
     }
 }
 
@@ -325,7 +363,7 @@ proof fn lemma_jump(
         !(bs[l as int].term is Ret),
     ensures
         reaches(bs, l, st, 1, target(bs[l as int].term, st1, w), st1, w),
-        run_cfg(bs, l, st, 0, w) == CRes::Timeout,
+        run_cfg(bs, l, st, 0, w) == CRes::Timeout(st1.world),
 {
 }
 
@@ -361,8 +399,8 @@ proof fn lemma_reaches_trans(
 }
 
 /// The code from `e` gets to `m` in `k1` jumps, and from there it runs out
-/// of fuel `f2` or less: then it runs out of fuel `f <= f2 + k1` or less
-/// from `e`.
+/// of fuel `f2` or less with a prefix of `evs`: then it runs out of fuel
+/// `f <= f2 + k1` or less from `e`, with a prefix of `evs` too.
 proof fn lemma_reaches_timeout(
     bs: Seq<BasicBlock>,
     e: Label,
@@ -372,29 +410,76 @@ proof fn lemma_reaches_timeout(
     st1: LState,
     f2: nat,
     f: nat,
+    evs: Seq<Event>,
     w: Width,
 )
     requires
         reaches(bs, e, st, k1, m, st1, w),
-        times_out(bs, m, st1, f2, w),
+        times_out(bs, m, st1, f2, evs, w),
         f <= f2 + k1,
     ensures
-        times_out(bs, e, st, f, w),
+        times_out(bs, e, st, f, evs, w),
 {
-    assert forall|g: nat| g <= f implies #[trigger] run_cfg(bs, e, st, g, w)
-        == CRes::Timeout by {
+    assert forall|g: nat| g <= f implies ctimeout_within(
+        #[trigger] run_cfg(bs, e, st, g, w),
+        evs,
+    ) by {
         if g >= k1 {
             // { at `m` with fuel g - k1 <= f2 }
             let g1 = (g - k1) as nat;
             assert(run_cfg(bs, e, st, g, w) == run_cfg(bs, m, st1, g1, w));
-            assert(run_cfg(bs, m, st1, g1, w) == CRes::Timeout);
-        } else if !(run_cfg(bs, e, st, g, w) is Timeout) {
-            // a run that ended with g would end the same way with k1, but
-            // with k1 it is at `m` with no fuel left
-            lemma_run_cfg_mono(bs, e, st, g, k1, w);
-            assert(run_cfg(bs, e, st, k1, w) == run_cfg(bs, m, st1, 0, w));
-            assert(run_cfg(bs, m, st1, 0, w) == CRes::Timeout);
+            assert(ctimeout_within(run_cfg(bs, m, st1, g1, w), evs));
+        } else {
+            // with k1 it is at `m` with no fuel left, out of fuel with a
+            // prefix of evs
+            let r1 = run_cfg(bs, e, st, k1, w);
+            assert(r1 == run_cfg(bs, m, st1, 0, w));
+            assert(ctimeout_within(run_cfg(bs, m, st1, 0, w), evs));
+            if !(run_cfg(bs, e, st, g, w) is Timeout) {
+                // a run that ended with g would end the same way with k1
+                lemma_run_cfg_mono(bs, e, st, g, k1, w);
+            }
+            // { out of fuel with g, with a prefix of what it has with k1 }
+            lemma_run_cfg_events_mono(bs, e, st, g, k1, w);
+            let wg = run_cfg(bs, e, st, g, w)->Timeout_0;
+            let w1 = r1->Timeout_0;
+            lemma_prefix_trans(wg.events, w1.events, evs);
         }
+    }
+}
+
+/// The code from `e` gets to `m` in `k1` jumps, and from there it gets
+/// past `evs` with fuel `k`: then from `e` it does with fuel `k1 + k`.
+proof fn lemma_passes_after(
+    bs: Seq<BasicBlock>,
+    e: Label,
+    st: LState,
+    k1: nat,
+    m: Label,
+    st1: LState,
+    k: nat,
+    evs: Seq<Event>,
+    w: Width,
+)
+    requires
+        reaches(bs, e, st, k1, m, st1, w),
+        passes(bs, m, st1, k, evs, w),
+    ensures
+        passes(bs, e, st, k1 + k, evs, w),
+{
+    assert forall|g: nat| g >= k1 + k implies (#[trigger] run_cfg(
+        bs,
+        e,
+        st,
+        g,
+        w,
+    ) is UB || prefix(evs, cres_events(run_cfg(bs, e, st, g, w)))) by {
+        let g1 = (g - k1) as nat;
+        assert(run_cfg(bs, e, st, g, w) == run_cfg(bs, m, st1, g1, w));
+        assert(run_cfg(bs, m, st1, g1, w) is UB || prefix(
+            evs,
+            cres_events(run_cfg(bs, m, st1, g1, w)),
+        ));
     }
 }
 
@@ -528,8 +613,10 @@ proof fn lemma_follows_after(
             let r = CRes::Exit(c, wd);
             lemma_ends_after(bs, e, st, k1, m, st1, k, r, w);
         },
-        Outcome::Timeout(_) => {
-            lemma_reaches_timeout(bs, e, st, k1, m, st1, f2, f, w);
+        Outcome::Timeout(wd) => {
+            let evs = wd.events;
+            lemma_reaches_timeout(bs, e, st, k1, m, st1, f2, f, evs, w);
+            lemma_passes_after(bs, e, st, k1, m, st1, k, evs, w);
         },
     }
 }
@@ -770,10 +857,29 @@ pub proof fn lemma_cfg(
                 let st1 = run(blk.instrs@, st, w)->Ok_0;
                 lemma_agree_same(cert, lits, g, ht, env, st, st1, base, w);
                 lemma_jump(bs, e, st, st1, w);
-                if v == 0 || f == 0 {
-                    // the loop ends in st1, or runs out of fuel
-                    assert(grows(ht, ht));
+                assert(grows(ht, ht));
+                if v == 0 {
+                    // the loop ends in st1
                     return (1, st1, ht, false);
+                }
+                if f == 0 {
+                    // out of fuel here, in env's world, as the IR; and
+                    // from here on, every run gets past its events
+                    let ev = env.world.events;
+                    assert(ctimeout_within(run_cfg(bs, e, st, 0, w), ev));
+                    assert forall|g: nat| g >= 0 implies (#[trigger] run_cfg(
+                        bs,
+                        e,
+                        st,
+                        g,
+                        w,
+                    ) is UB || prefix(
+                        env.world.events,
+                        cres_events(run_cfg(bs, e, st, g, w)),
+                    )) by {
+                        lemma_run_cfg_events(bs, e, st, g, w);
+                    }
+                    return (0, st, ht, false);
                 }
                 // { at the body, in st1 }
                 let f1 = (f - 1) as nat;
@@ -1275,6 +1381,79 @@ pub fn compile_body(s: &Stm, mode: Mode) -> (r: Option<Cfg>)
     Some(Cfg { blocks: bs, base })
 }
 
+/// From block `e` in state `st`, given fuel `k` or more, the code runs out
+/// of memory or gets past the events `evs`.
+pub open spec fn gets_past(
+    bs: Seq<BasicBlock>,
+    e: Label,
+    st: LState,
+    k: nat,
+    evs: Seq<Event>,
+    w: Width,
+) -> bool {
+    forall|g: nat|
+        g >= k ==> (#[trigger] run_cfg(bs, e, st, g, w) is OutOfMemory
+            || prefix(evs, cres_events(run_cfg(bs, e, st, g, w))))
+}
+
+/// The graph of a well-typed statement, started in a state that agrees
+/// with the IR's, never has undefined behaviour, whatever the fuel: with
+/// `fuel + k` it has ended (or run out of memory) as `lemma_cfg` says, and
+/// with `fuel` it has ended the same way or run out of fuel.
+proof fn lemma_cfg_defined(
+    s: Stm,
+    c: Cfg,
+    mode: Mode,
+    cert: Cert,
+    lits: nat,
+    g: Seq<Ty>,
+    ht: HeapTys,
+    env: Env,
+    st: LState,
+    fuel: nat,
+    fs: Seq<Fun>,
+)
+    requires
+        cfg_ok(s, c, mode),
+        stm_ok(s, cert, lits, g),
+        agree(cert, lits, g, ht, env, st, c.base, mode.width),
+    ensures
+        run_cfg(c.blocks@, 0, st, fuel, mode.width) != CRes::UB,
+{
+    let (w, bs, base) = (mode.width, c.blocks@, c.base);
+    let end = nblocks(s) as Label;
+    let none = Seq::empty();
+    let (k, st2, ht2, oom) = lemma_cfg(
+        s,
+        bs,
+        0,
+        end,
+        none,
+        base,
+        mode,
+        cert,
+        lits,
+        g,
+        ht,
+        env,
+        st,
+        fuel,
+        fs,
+    );
+    let r = run_cfg(bs, 0, st, fuel, w);
+    if oom {
+        let ev = events_of(exec(s, env, fuel, mode, fs));
+        assert(cres_oom(run_cfg(bs, 0, st, fuel + k, w), ev));
+    } else if let Outcome::Done(env2) = exec(s, env, fuel, mode, fs) {
+        assert(run(bs[end as int].instrs@, st2, w) == LRes::Ok(st2));
+        assert(run_cfg(bs, 0, st, fuel + k, w)
+            == run_cfg(bs, end, st2, fuel, w));
+    }
+    if !(r is Timeout) {
+        lemma_run_cfg_mono(bs, 0, st, fuel, fuel + k, w);
+    }
+}
+
 /// **Correctness of the control-flow graph.**  Let the statement be
 /// well-typed under certificate `cert`, and let the graph start in a
 /// machine state that agrees with the IR's under heap typing `ht`.  Then
@@ -1286,6 +1465,11 @@ pub fn compile_body(s: &Stm, mode: Mode) -> (r: Option<Cfg>)
 /// runs out of fuel, so does the graph.  Either may instead stop because
 /// the runtime has no room for an object; its events are then a prefix of
 /// the IR's.
+///
+/// The events of a run that does not end correspond as prefixes
+/// (decision 41): with the same fuel, the graph's events are a prefix of
+/// the IR's however it stops, and when the IR runs out of fuel, the graph
+/// gets past the IR's events with enough fuel, or runs out of memory.
 pub proof fn theorem_cfg_correct(
     s: Stm,
     c: Cfg,
@@ -1315,6 +1499,10 @@ pub proof fn theorem_cfg_correct(
             &&& ll matches CRes::Fault(x, wd) ==> ir == Outcome::Fault(x, wd)
             &&& ll matches CRes::Exit(x, wd) ==> ir == Outcome::Exit(x, wd)
             &&& ll matches CRes::OutOfMemory(wd) ==> prefix(
+                wd.events,
+                events_of(ir),
+            )
+            &&& ll matches CRes::Timeout(wd) ==> prefix(
                 wd.events,
                 events_of(ir),
             )
@@ -1354,6 +1542,8 @@ pub proof fn theorem_cfg_correct(
                     w,
                 ) == CRes::Exit(x, wd)
             &&& ir is Timeout ==> ll is Timeout || ll is OutOfMemory
+            &&& ir matches Outcome::Timeout(wd) ==> exists|k: nat|
+                #[trigger] gets_past(bs, 0, st, k, wd.events, w)
         }),
 {
     let w = mode.width;
@@ -1380,13 +1570,22 @@ pub proof fn theorem_cfg_correct(
     );
     let r = run_cfg(bs, 0, st, fuel, w);
     let ir = exec(s, env, fuel, mode, fs);
+    lemma_cfg_defined(s, c, mode, cert, lits, g, ht, env, st, fuel, fs);
     if oom {
         // out of memory given fuel k or more, and so with this fuel unless
-        // it runs out of fuel first
-        assert(cres_oom(run_cfg(bs, 0, st, fuel + k, w), events_of(ir)));
-        assert(cres_oom(run_cfg(bs, 0, st, k, w), events_of(ir)));
+        // it runs out of fuel first, with a prefix of what it has then
+        let ev = events_of(ir);
+        assert(cres_oom(run_cfg(bs, 0, st, fuel + k, w), ev));
+        assert(cres_oom(run_cfg(bs, 0, st, k, w), ev));
         if !(r is Timeout) {
             lemma_run_cfg_mono(bs, 0, st, fuel, fuel + k, w);
+        } else {
+            lemma_run_cfg_events_mono(bs, 0, st, fuel, fuel + k, w);
+            let wo = run_cfg(bs, 0, st, fuel + k, w)->OutOfMemory_0;
+            lemma_prefix_trans(r->Timeout_0.events, wo.events, ev);
+        }
+        if ir is Timeout {
+            assert(gets_past(bs, 0, st, k, ev, w));
         }
         return ;
     }
@@ -1401,6 +1600,9 @@ pub proof fn theorem_cfg_correct(
             assert(run_cfg(bs, 0, st, k, w) == run_cfg(bs, end, st2, 0, w));
             if !(r is Timeout) {
                 lemma_run_cfg_mono(bs, 0, st, fuel, fuel + k, w);
+            } else {
+                // { out of fuel on the way, with a prefix of env2's events }
+                lemma_run_cfg_events_mono(bs, 0, st, fuel, fuel + k, w);
             }
         },
         Outcome::Fault(x, wd) => {
@@ -1409,6 +1611,8 @@ pub proof fn theorem_cfg_correct(
             assert(run_cfg(bs, 0, st, k, w) == e);
             if !(r is Timeout) {
                 lemma_run_cfg_mono(bs, 0, st, fuel, fuel + k, w);
+            } else {
+                lemma_run_cfg_events_mono(bs, 0, st, fuel, fuel + k, w);
             }
         },
         Outcome::Exit(x, wd) => {
@@ -1417,12 +1621,32 @@ pub proof fn theorem_cfg_correct(
             assert(run_cfg(bs, 0, st, k, w) == e);
             if !(r is Timeout) {
                 lemma_run_cfg_mono(bs, 0, st, fuel, fuel + k, w);
+            } else {
+                lemma_run_cfg_events_mono(bs, 0, st, fuel, fuel + k, w);
             }
         },
+        Outcome::Timeout(wd) => {
+            // out of fuel with a prefix of the IR's events; and with fuel k
+            // or more it gets past them, as it is never undefined
+            assert(ctimeout_within(r, wd.events));
+            assert forall|f2: nat| f2 >= k implies (#[trigger] run_cfg(
+                bs,
+                0,
+                st,
+                f2,
+                w,
+            ) is OutOfMemory || prefix(
+                wd.events,
+                cres_events(run_cfg(bs, 0, st, f2, w)),
+            )) by {
+                lemma_cfg_defined(
+                    s, c, mode, cert, lits, g, ht, env, st, f2, fs,
+                );
+            }
+            assert(gets_past(bs, 0, st, k, wd.events, w));
+        },
         _ => {
-            // no `break` leaves the statement (`brk` is empty); so it ran
-            // out of fuel, and so does the graph
-            assert(r == CRes::Timeout);
+            // no `break` leaves the statement (`brk` is empty)
         },
     }
 }

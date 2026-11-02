@@ -814,9 +814,17 @@ pub open spec fn alloc_obj(k: Alloc, vs: Seq<Val>) -> Obj {
     }
 }
 
+/// The type of the block an `Alloc` call to `d` makes: that of the pointer
+/// temporary it is assigned to.
+pub open spec fn alloc_ty(d: Option<Dst>, g: Seq<Ty>) -> Ty {
+    ptr_ty(g, d->Some_0->Ptr_0)->Some_0
+}
+
 /// An `Alloc` call keeps the state typed; the new block has the type of
-/// the temporary it is assigned to.
-proof fn lemma_alloc_call_has(
+/// the temporary it is assigned to.  When it returns, it has made the block
+/// `alloc_obj` gives at `next`, the heap typing gives it that type, and the
+/// state before its result is assigned is typed too.
+pub proof fn lemma_alloc_call_has(
     k: Alloc,
     d: Option<Dst>,
     a: Args,
@@ -837,6 +845,20 @@ proof fn lemma_alloc_call_has(
         rt_exec(Rt::Alloc(k), d, vs, env, mode.width) matches Outcome::Done(
             env2,
         ) ==> state_has(c, n, ht2, env2, g),
+        ht2 == ht.insert(env.mem.next, alloc_ty(d, g)),
+        !ht.dom().contains(env.mem.next),
+        rt_call(
+            Rt::Alloc(k),
+            vs,
+            env.mem,
+            env.world,
+            mode.width,
+        ) matches RtRes::Ret(r, m2, w2) ==> {
+            &&& m2 == alloc(env.mem, alloc_obj(k, vs))
+            &&& w2 == env.world
+            &&& r == Some(Val::Ptr(Ptr::Ref(env.mem.next)))
+            &&& state_has(c, n, ht2, after(env, m2, w2), g)
+        },
 {
     reveal(rt_call);
     let m = env.mem;

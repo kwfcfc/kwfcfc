@@ -38,10 +38,14 @@
 //! A call of the runtime library (`Instr::Call`) follows the library's
 //! specification, which is trusted (`RUNTIME_SPEC.md`).  Strings are laid
 //! out the same way in the heap and in the IR's memory, as bytes, so for
-//! the `Sys` and `Lib` functions it is the IR's `rt_call` on the heap.  A
-//! call that allocates takes the new object's bytes (`obj_bytes`) from
-//! `room`; if there are not enough, the program ends with `OutOfMemory`, as
-//! the runtime's allocator ends it when its cap is reached.  The operands
+//! the `Sys` and `Lib` functions it is the IR's `rt_call` on the heap.  The
+//! allocation functions make blocks as the layout has them:
+//! `alloc_record(n)` a block of `n` words whose contents are left
+//! unspecified (`junk`), and `init_array(n, v)` the length and then `n`
+//! copies of `v`.  A call that allocates takes the new object's bytes
+//! (`obj_bytes`, at least a word for an object of words) from `room`; if
+//! there are not enough, the program ends with `OutOfMemory`, as the
+//! runtime's allocator ends it when its cap is reached.  The operands
 //! must have the sorts of the function's parameters, and the register for
 //! the result the sort of the result: otherwise the call would not match
 //! the function's declaration, and the model makes it undefined.
@@ -50,7 +54,10 @@
 //! straight-line instructions, then a terminator (`br`, a conditional
 //! `br`, or `ret`).  `run_cfg` runs it.  LLVM has no fuel; the model uses a
 //! unit of fuel per jump, so that a run that never ends runs out of fuel
-//! for every fuel, as in the IR.
+//! for every fuel, as in the IR.  A run that runs out of fuel keeps the
+//! outside world, so the events of a run that never ends are observable
+//! too: they only grow, with the fuel and along the run
+//! (`lemma_run_cfg_events`, `lemma_run_cfg_events_mono`).
 use crate::ir::*;
 #[allow(unused_imports)] // used only in specifications and proofs
 use crate::prog::*;
@@ -150,6 +157,7 @@ pub proof fn lemma_set_reg(st: LState, r: Reg, v: int, w: Width)
         set_reg(st, r, v).ptrs == st.ptrs,
         set_reg(st, r, v).heap == st.heap,
         set_reg(st, r, v).world == st.world,
+        set_reg(st, r, v).room == st.room,
 {
     reveal(set_reg);
 }
@@ -165,6 +173,7 @@ pub proof fn lemma_set_preg(st: LState, r: Reg, p: Ptr)
         set_preg(st, r, p).ints == st.ints,
         set_preg(st, r, p).heap == st.heap,
         set_preg(st, r, p).world == st.world,
+        set_preg(st, r, p).room == st.room,
 {
     reveal(set_preg);
 }
@@ -299,11 +308,20 @@ pub enum LDst {
 }
 
 /// A function of the runtime library that compiled code calls: the IR's
-/// `Sys` and `Lib` functions.
+/// `Sys` and `Lib` functions, and the allocation functions that code
+/// generation expands the IR's `Alloc` functions into.
 #[derive(Clone, Copy, Debug)]
 pub enum LRt {
     Sys(Sys),
     Lib(Lib),
+    /// `alloc_record(n)`: a new block of `n` words, which the caller then
+    /// writes.  Their contents are unspecified (`junk`).
+    AllocRecord,
+    /// `init_array(n, v)`: a new array of `n` copies of the integer `v`,
+    /// its length first.
+    InitArray,
+    /// `init_array_ptr(n, p)`: the same with a pointer.
+    InitArrayPtr,
 }
 
 #[derive(Debug)]
@@ -454,12 +472,31 @@ pub open spec fn lrt_params(f: LRt) -> Seq<Sort> {
     match f {
         LRt::Sys(g) => rt_params(Rt::Sys(g)),
         LRt::Lib(g) => rt_params(Rt::Lib(g)),
+        LRt::AllocRecord => seq![Sort::Int],
+        LRt::InitArray => seq![Sort::Int, Sort::Int],
+        LRt::InitArrayPtr => seq![Sort::Int, Sort::Ptr],
     }
 }
 
+/// Word `i` of a new block `b` of `alloc_record` before the caller writes
+/// it: unspecified, so the proofs hold whatever the runtime leaves there.
+pub uninterp spec fn junk(b: Block, i: int) -> Val;
+
+/// The block `alloc_record(n)` makes at `b`.
+pub open spec fn fresh_words(b: Block, n: nat) -> Obj {
+    Obj::Words(Seq::new(n, |i: int| junk(b, i)))
+}
+
+/// An array of `n` copies of `v`, as the heap lays it out: its length
+/// first.
+pub open spec fn array_words(n: int, v: Val) -> Obj {
+    Obj::Words(seq![Val::Int(n)] + copies(n, v))
+}
+
 /// What runtime function `f` does on the values `vs`, the heap `h` and the
-/// outside world `wd`: the IR's specification (`rt_call`).  This is part of
-/// the trusted base: the runtime implements it.
+/// outside world `wd`.  For `Sys` and `Lib` it is the IR's specification
+/// (`rt_call`).  This is part of the trusted base: the runtime implements
+/// it.
 pub open spec fn lrt_call(
     f: LRt,
     vs: Seq<Val>,
@@ -467,18 +504,39 @@ pub open spec fn lrt_call(
     wd: World,
     w: Width,
 ) -> RtRes {
+    let n = int_arg(vs, 0);
     match f {
         LRt::Sys(g) => rt_call(Rt::Sys(g), vs, h, wd, w),
         LRt::Lib(g) => rt_call(Rt::Lib(g), vs, h, wd, w),
+        LRt::AllocRecord => if n < 0 {
+            RtRes::Fault(Fault::NegativeSize, wd)
+        } else {
+            ret_new(fresh_words(h.next, n as nat), h, wd)
+        },
+        LRt::InitArray => if n < 0 {
+            RtRes::Fault(Fault::NegativeSize, wd)
+        } else {
+            ret_new(array_words(n, Val::Int(int_arg(vs, 1))), h, wd)
+        },
+        LRt::InitArrayPtr => if n < 0 {
+            RtRes::Fault(Fault::NegativeSize, wd)
+        } else {
+            ret_new(array_words(n, Val::Ptr(ptr_arg(vs, 1))), h, wd)
+        },
     }
 }
 
 /// The bytes an object takes in the heap: a string its length word and
-/// its characters, an object of words a word each.
+/// its characters, an object of words a word each, but at least one, so
+/// that an empty record has an address of its own.
 pub open spec fn obj_bytes(o: Obj, w: Width) -> int {
     match o {
         Obj::Bytes(s) => word_bytes(w) + s.len(),
-        Obj::Words(ws) => ws.len() * word_bytes(w),
+        Obj::Words(ws) => if ws.len() == 0 {
+            word_bytes(w)
+        } else {
+            ws.len() * word_bytes(w)
+        },
     }
 }
 
@@ -690,13 +748,14 @@ pub proof fn lemma_from_ends(is: Seq<Instr>, st: LState, w: Width)
 // ===== keeping registers ================================================
 
 /// `b` reads as `a` from every register below `n`, integer or pointer, and
-/// has the same heap and world.
+/// has the same heap, world and room.
 pub open spec fn same_below(a: LState, b: LState, n: Reg, w: Width) -> bool {
     &&& forall|r: Reg|
         r < n ==> #[trigger] read_reg(a, r, w) == read_reg(b, r, w)
     &&& forall|r: Reg| r < n ==> #[trigger] read_preg(a, r) == read_preg(b, r)
     &&& b.heap == a.heap
     &&& b.world == a.world
+    &&& b.room == a.room
 }
 
 pub proof fn lemma_same_refl(a: LState, n: Reg, w: Width)
@@ -772,8 +831,8 @@ pub enum CRes {
     OutOfMemory(World),
     /// Undefined behaviour: code generation must never get here.
     UB,
-    /// Out of fuel.
-    Timeout,
+    /// Out of fuel, in this world.
+    Timeout(World),
 }
 
 /// The block a terminator jumps to.
@@ -808,7 +867,7 @@ pub open spec fn run_cfg(
             LRes::Ok(st1) => match b.term {
                 Term::Ret => CRes::Ret(st1),
                 _ => if fuel == 0 {
-                    CRes::Timeout
+                    CRes::Timeout(st1.world)
                 } else {
                     let l2 = target(b.term, st1, w);
                     run_cfg(bs, l2, st1, (fuel - 1) as nat, w)
@@ -845,6 +904,170 @@ pub proof fn lemma_run_cfg_mono(
                 let l2 = target(b.term, st1, w);
                 let (g1, g2) = ((f1 - 1) as nat, (f2 - 1) as nat);
                 lemma_run_cfg_mono(bs, l2, st1, g1, g2, w);
+            }
+        }
+    }
+}
+
+// ===== events only grow =================================================
+
+/// The events at the end of a run of instructions: those of its state or
+/// its world; none for undefined behaviour.
+pub open spec fn lres_events(r: LRes) -> Seq<Event> {
+    match r {
+        LRes::Ok(st) => st.world.events,
+        LRes::Fault(_, wd) => wd.events,
+        LRes::Exit(_, wd) => wd.events,
+        LRes::OutOfMemory(wd) => wd.events,
+        LRes::UB => Seq::empty(),
+    }
+}
+
+/// The events at the end of a run of a control-flow graph, as for
+/// `lres_events`; a run that ran out of fuel has the events so far.
+pub open spec fn cres_events(r: CRes) -> Seq<Event> {
+    match r {
+        CRes::Ret(st) => st.world.events,
+        CRes::Fault(_, wd) => wd.events,
+        CRes::Exit(_, wd) => wd.events,
+        CRes::OutOfMemory(wd) => wd.events,
+        CRes::Timeout(wd) => wd.events,
+        CRes::UB => Seq::empty(),
+    }
+}
+
+/// A call only adds events: the runtime adds at most one, and the result
+/// goes to a register.
+proof fn lemma_call_events(
+    d: Option<LDst>,
+    f: LRt,
+    args: Seq<LArg>,
+    st: LState,
+    w: Width,
+)
+    ensures
+        !(call_step(d, f, args, st, w) is UB) ==> prefix(
+            st.world.events,
+            lres_events(call_step(d, f, args, st, w)),
+        ),
+{
+    reveal(call_step);
+    reveal(set_reg);
+    reveal(set_preg);
+    let vs = larg_vals(args, st, w);
+    match f {
+        LRt::Sys(g) => lemma_rt_events(Rt::Sys(g), vs, st.heap, st.world, w),
+        LRt::Lib(g) => lemma_rt_events(Rt::Lib(g), vs, st.heap, st.world, w),
+        _ => {},
+    }
+}
+
+/// An instruction only adds events: only a call adds any.
+pub proof fn lemma_step_events(i: Instr, st: LState, w: Width)
+    ensures
+        !(step(i, st, w) is UB) ==> prefix(
+            st.world.events,
+            lres_events(step(i, st, w)),
+        ),
+{
+    reveal(set_reg);
+    reveal(set_preg);
+    if let Instr::Call(d, f, args) = i {
+        lemma_call_events(d, f, args@, st, w);
+    }
+}
+
+/// A run of instructions only adds events.
+pub proof fn lemma_run_events(is: Seq<Instr>, st: LState, w: Width)
+    ensures
+        !(run(is, st, w) is UB) ==> prefix(
+            st.world.events,
+            lres_events(run(is, st, w)),
+        ),
+    decreases is.len(),
+{
+    if is.len() > 0 {
+        lemma_step_events(is[0], st, w);
+        if let LRes::Ok(st1) = step(is[0], st, w) {
+            let rest = run(is.drop_first(), st1, w);
+            lemma_run_events(is.drop_first(), st1, w);
+            if !(rest is UB) {
+                let (e0, e1) = (st.world.events, st1.world.events);
+                lemma_prefix_trans(e0, e1, lres_events(rest));
+            }
+        }
+    }
+}
+
+/// A run of a control-flow graph only adds events: its end, whatever it
+/// is, has the events it started with first.
+pub proof fn lemma_run_cfg_events(
+    bs: Seq<BasicBlock>,
+    l: Label,
+    st: LState,
+    fuel: nat,
+    w: Width,
+)
+    ensures
+        !(run_cfg(bs, l, st, fuel, w) is UB) ==> prefix(
+            st.world.events,
+            cres_events(run_cfg(bs, l, st, fuel, w)),
+        ),
+    decreases fuel,
+{
+    if (l as int) < bs.len() {
+        let b = bs[l as int];
+        lemma_run_events(b.instrs@, st, w);
+        if let LRes::Ok(st1) = run(b.instrs@, st, w) {
+            if !(b.term is Ret) && fuel > 0 {
+                let l2 = target(b.term, st1, w);
+                let f1 = (fuel - 1) as nat;
+                let rest = run_cfg(bs, l2, st1, f1, w);
+                lemma_run_cfg_events(bs, l2, st1, f1, w);
+                if !(rest is UB) {
+                    let (e0, e1) = (st.world.events, st1.world.events);
+                    lemma_prefix_trans(e0, e1, cres_events(rest));
+                }
+            }
+        }
+    }
+}
+
+/// With more fuel, a run of a control-flow graph gets at least as far:
+/// the events it ends with extend those it ended with before.
+pub proof fn lemma_run_cfg_events_mono(
+    bs: Seq<BasicBlock>,
+    l: Label,
+    st: LState,
+    f1: nat,
+    f2: nat,
+    w: Width,
+)
+    requires
+        f1 <= f2,
+        !(run_cfg(bs, l, st, f2, w) is UB),
+    ensures
+        prefix(
+            cres_events(run_cfg(bs, l, st, f1, w)),
+            cres_events(run_cfg(bs, l, st, f2, w)),
+        ),
+    decreases f1,
+{
+    if (l as int) < bs.len() {
+        let b = bs[l as int];
+        if let LRes::Ok(st1) = run(b.instrs@, st, w) {
+            if !(b.term is Ret) {
+                let l2 = target(b.term, st1, w);
+                if f1 == 0 {
+                    // { out of fuel at the jump, in st1 }; with f2 the run
+                    // goes on from st1, or stops there too
+                    if f2 > 0 {
+                        lemma_run_cfg_events(bs, l2, st1, (f2 - 1) as nat, w);
+                    }
+                } else {
+                    let (g1, g2) = ((f1 - 1) as nat, (f2 - 1) as nat);
+                    lemma_run_cfg_events_mono(bs, l2, st1, g1, g2, w);
+                }
             }
         }
     }

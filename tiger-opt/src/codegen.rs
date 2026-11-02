@@ -2,12 +2,11 @@
 //!
 //! This part covers expressions of both sorts, loads included, and
 //! straight-line statements (`Nop`, `Move`, `PMove`, `Store`, `Seq`, and
-//! `RtCall` of the `Sys` and `Lib` functions), which become one basic
-//! block.  The proof shows that the block computes what the IR computes,
-//! faults or exits where the IR does, in the same world, and never reaches
-//! LLVM's undefined behaviour; or that it runs out of memory, with a
-//! prefix of the IR's events.  Calls of Tiger functions and the `Alloc`
-//! functions come later.
+//! `RtCall`), which become one basic block.  The proof shows that the
+//! block computes what the IR computes, faults or exits where the IR does,
+//! in the same world, and never reaches LLVM's undefined behaviour; or that
+//! it runs out of memory, with a prefix of the IR's events.  Calls of
+//! Tiger functions come later.
 //!
 //! A field or an element (`Addr`) is found by code that computes the
 //! pointer, then for an element the index, checks for `nil` and, for an
@@ -22,7 +21,14 @@
 //! straight to the register of the IR's temporary.  The runtime does on
 //! the heap what it does on the IR's memory (`layout::lemma_lib_same`), so
 //! the states still agree after it, for the heap typing extended with the
-//! new string, if any.
+//! new string, if any.  An array is a `call` of `init_array` or
+//! `init_array_ptr`, which make it as the layout has it, length first.
+//!
+//! A record is expanded (decisions 23, 40, 42 of `OPT_HANDOFF.md`): the
+//! code for the fields, `alloc_record(n)` into a scratch register `p`, a
+//! store of each field, then `x := p`.  In between, the heap has a block
+//! the IR's memory has not yet; the proof follows it word by word
+//! (`lemma_init_stores`), for whatever `alloc_record` left in it.
 //!
 //! The IR's temporaries are the registers below `base`, integer temporary
 //! `t` in integer register `t` and pointer temporary `x` in pointer
@@ -2816,12 +2822,15 @@ pub fn compile_args(a: &Args, base: Reg, n: Reg, mode: Mode) -> (r: Option<
 // ===== runtime calls ====================================================
 
 /// The function code generation calls for runtime function `f`: the same
-/// one, for `Sys` and `Lib`.  (The `Alloc` functions are expanded.)
+/// one for `Sys` and `Lib`, `init_array` or `init_array_ptr` for an array.
+/// A record is not one call: it is expanded into `alloc_record` and stores.
 pub open spec fn lrt_of(f: Rt) -> Option<LRt> {
     match f {
         Rt::Sys(g) => Some(LRt::Sys(g)),
         Rt::Lib(g) => Some(LRt::Lib(g)),
-        Rt::Alloc(_) => None,
+        Rt::Alloc(Alloc::Array) => Some(LRt::InitArray),
+        Rt::Alloc(Alloc::ArrayPtr) => Some(LRt::InitArrayPtr),
+        Rt::Alloc(Alloc::Record) => None,
     }
 }
 
@@ -2834,6 +2843,41 @@ pub open spec fn ldst_of(d: Option<Dst>) -> Option<LDst> {
     }
 }
 
+/// The sort of the values of type `t`.
+pub open spec fn ty_sort(t: Ty) -> Sort {
+    if t is Int {
+        Sort::Int
+    } else {
+        Sort::Ptr
+    }
+}
+
+pub open spec fn ty_sorts(ts: Seq<Ty>) -> Seq<Sort> {
+    ts.map_values(|t: Ty| ty_sort(t))
+}
+
+/// Arguments of the types `ts` are well-typed, and of their sorts.
+proof fn lemma_args_ok(a: Args, ts: Seq<Ty>, c: Cert, n: nat, g: Seq<Ty>)
+    requires
+        args_have(a, ts, c, n, g),
+    ensures
+        args_ok(a, c, n, g),
+        arg_sorts(a) == ty_sorts(ts),
+    decreases a,
+{
+    match a {
+        Args::Nil => {
+            assert(arg_sorts(a) =~= ty_sorts(ts));
+        },
+        Args::Cons(x, r) => {
+            // { x has type ts[0]: an integer, or a pointer of a pointer type }
+            assert(ty_sorts(ts).drop_first() =~= ty_sorts(ts.drop_first()));
+            lemma_args_ok(*r, ts.drop_first(), c, n, g);
+            assert(arg_sorts(a) =~= ty_sorts(ts));
+        },
+    }
+}
+
 /// Arguments of the types `str_tys(ss)`, those of a `Sys` or `Lib`
 /// function, are well-typed, and of the sorts `ss`.
 proof fn lemma_str_args_ok(a: Args, ss: Seq<Sort>, c: Cert, n: nat, g: Seq<Ty>)
@@ -2842,20 +2886,9 @@ proof fn lemma_str_args_ok(a: Args, ss: Seq<Sort>, c: Cert, n: nat, g: Seq<Ty>)
     ensures
         args_ok(a, c, n, g),
         arg_sorts(a) == ss,
-    decreases a,
 {
-    match a {
-        Args::Nil => {
-            assert(arg_sorts(a) =~= ss);
-        },
-        Args::Cons(x, r) => {
-            // { x has type str_ty(ss[0]): an integer, or a string }
-            assert(str_tys(ss)[0] == str_ty(ss[0]));
-            assert(str_tys(ss).drop_first() =~= str_tys(ss.drop_first()));
-            lemma_str_args_ok(*r, ss.drop_first(), c, n, g);
-            assert(arg_sorts(a) =~= ss);
-        },
-    }
+    lemma_args_ok(a, str_tys(ss), c, n, g);
+    assert(ty_sorts(str_tys(ss)) =~= ss);
 }
 
 /// Argument `k` of values of the types `str_tys(ss)`, read as a pointer,
@@ -2900,6 +2933,7 @@ proof fn lemma_call_at(
     st: LState,
 )
     requires
+        !(f is Alloc),
         lrt_of(f) == Some(lf),
         dst_has(d, rt_res_ty(f), g),
         vals_have(ht, vs, str_tys(rt_params(f))),
@@ -3001,6 +3035,100 @@ proof fn lemma_call_at(
     }
 }
 
+/// `call` of `init_array` or `init_array_ptr` on operands that hold the
+/// values `vs` of the length and the initial value, from a machine state
+/// that agrees with the IR's: it ends as the IR's call does.  The runtime
+/// makes the array as the heap lays it out, its length first, at the block
+/// the IR makes it at; then the states agree for the heap typing extended
+/// with it.  Or there is no room for it, and the program ends with the
+/// events of the IR's call.
+proof fn lemma_array_call_at(
+    d: Option<Dst>,
+    k: Alloc,
+    lf: LRt,
+    a: Args,
+    ov: Vec<LArg>,
+    vs: Seq<Val>,
+    base: Reg,
+    mode: Mode,
+    cert: Cert,
+    lits: nat,
+    g: Seq<Ty>,
+    ht: HeapTys,
+    env: Env,
+    st: LState,
+)
+    requires
+        lrt_of(Rt::Alloc(k)) == Some(lf),
+        rt_ok(Rt::Alloc(k), d, a, cert, lits, g),
+        eval_args(a, env, mode) == Evs::Vals(vs),
+        larg_sorts(ov@) == lrt_params(lf),
+        larg_vals(ov@, st, mode.width) == vs,
+        agree(cert, lits, g, ht, env, st, base, mode.width),
+    ensures
+        ends_as(
+            rt_exec(Rt::Alloc(k), d, vs, env, mode.width),
+            step(Instr::Call(ldst_of(d), lf, ov), st, mode.width),
+            cert,
+            lits,
+            g,
+            ht,
+            base,
+            mode.width,
+        ),
+{
+    let w = mode.width;
+    let (m, h) = (env.mem, st.heap);
+    let (x, t) = (d->Some_0->Ptr_0, alloc_ty(d, g));
+    reveal(call_step);
+    reveal(rt_call);
+    let ht2 = lemma_alloc_call_has(k, d, a, vs, env, mode, cert, lits, g, ht);
+    let n = int_arg(vs, 0);
+    // a negative length: NegativeSize on both sides, in the same world
+    if n >= 0 {
+        // { the IR makes n copies of v at next; the heap has the length
+        //   first, as the layout of an array of type t }
+        let v = match k {
+            Alloc::ArrayPtr => Val::Ptr(ptr_arg(vs, 1)),
+            _ => Val::Int(int_arg(vs, 1)),
+        };
+        let o = alloc_obj(k, vs);
+        assert(lay_out(cert, t, o) == array_words(n, v));
+        let h2 = alloc(h, array_words(n, v));
+        let sz = obj_bytes(array_words(n, v), w);
+        let m2 = alloc(m, o);
+        let env2 = after(env, m2, env.world);
+        let p = Ptr::Ref(m.next);
+        lemma_give(env2, d, Some(Val::Ptr(p)));
+        if sz <= st.room {
+            // { (n + 1) * S <= room <= max_int: the array fits }
+            lemma_rel_alloc(cert, ht, m, h, w, o, t);
+            let room2 = (st.room - sz) as nat;
+            lemma_agree_after(
+                cert,
+                lits,
+                g,
+                ht,
+                ht2,
+                env,
+                st,
+                m2,
+                h2,
+                env.world,
+                room2,
+                base,
+                w,
+            );
+            // { agree(env2, s2) for ht2 };  then x := the new array
+            let s2 = after_call(st, h2, st.world, room2);
+            lemma_agree_set_ptr(cert, lits, g, ht2, env2, s2, x, p, base, w);
+            let (e3, s3) = (set_ptr(env2, x, p), set_preg(s2, x, p));
+            assert(agree(cert, lits, g, ht2, e3, s3, base, w));
+        }
+        // otherwise out of memory, with the events the IR's call leaves
+    }
+}
+
 /// A runtime call, for one start state: the code for the arguments, then
 /// the `call`.
 proof fn lemma_rtcall_code_at(
@@ -3045,24 +3173,39 @@ proof fn lemma_rtcall_code_at(
 {
     let w = mode.width;
     let call = seq![Instr::Call(ldst_of(d), lf, ov)];
-    let ts = str_tys(rt_params(f));
     lemma_run_append(ia, call, st, w);
     // { the arguments have the types of f's parameters, and their sorts }
-    lemma_str_args_ok(a, rt_params(f), cert, lits, g);
+    if let Rt::Alloc(k) = f {
+        // an array: the length, then the initial value of the element type
+        let e = shape_of(cert, alloc_ty(d, g))->Some_0->Array_0;
+        lemma_args_ok(a, seq![Ty::Int, e], cert, lits, g);
+        assert(ty_sorts(seq![Ty::Int, e]) =~= lrt_params(lf));
+    } else {
+        lemma_str_args_ok(a, rt_params(f), cert, lits, g);
+    }
     assert(args_run(ia, st, ov@, eval_args(a, env, mode), base, w));
     // a fault in the arguments: the IR's, in st's world, which is env's
     if let Evs::Vals(vs) = eval_args(a, env, mode) {
         let s1 = run(ia, st, w)->Ok_0;
         // { ov = vs }: still agrees with env
         lemma_agree_same(cert, lits, g, ht, env, st, s1, base, w);
-        lemma_args_has(a, ts, cert, lits, g, ht, env, mode);
         lemma_run_one(call[0], s1, w);
-        lemma_call_at(d, f, lf, ov, vs, base, mode, cert, lits, g, ht, env, s1);
+        if let Rt::Alloc(k) = f {
+            lemma_array_call_at(
+                d, k, lf, a, ov, vs, base, mode, cert, lits, g, ht, env, s1,
+            );
+        } else {
+            let ts = str_tys(rt_params(f));
+            lemma_args_has(a, ts, cert, lits, g, ht, env, mode);
+            lemma_call_at(
+                d, f, lf, ov, vs, base, mode, cert, lits, g, ht, env, s1,
+            );
+        }
     }
 }
 
-/// `RtCall(d, f, a)` of a `Sys` or `Lib` function: the code for the
-/// arguments, then a `call` with their operands, its result to the
+/// `RtCall(d, f, a)` of a `Sys` or `Lib` function, or of an array: the code
+/// for the arguments, then a `call` with their operands, its result to the
 /// register of `d`.
 proof fn lemma_rtcall_code(
     d: Option<Dst>,
@@ -3102,6 +3245,452 @@ proof fn lemma_rtcall_code(
     }
 }
 
+// ===== records ==========================================================
+
+/// The store of operand `a` to word `k` of the block register `p` points
+/// to, at byte offset `k * S`, an immediate.
+pub open spec fn init_store(p: Reg, k: int, a: LArg, w: Width) -> Instr {
+    let off = Opd::Imm((k * word_bytes(w)) as i64);
+    match a {
+        LArg::Int(o) => Instr::Store(POpd::Reg(p), off, o),
+        LArg::Ptr(o) => Instr::PStore(POpd::Reg(p), off, o),
+    }
+}
+
+/// The stores of the operands `os` to the words of the block `p` points
+/// to, in order.
+pub open spec fn init_seq(p: Reg, os: Seq<LArg>, w: Width) -> Seq<Instr> {
+    Seq::new(os.len(), |k: int| init_store(p, k, os[k], w))
+}
+
+/// A record `x := record(a)`, after the code for the fields: the new block
+/// to a scratch register `p`, a store of each field, then `x := p`.
+pub open spec fn record_seq(
+    ia: Seq<Instr>,
+    x: Temp,
+    p: Reg,
+    os: Seq<LArg>,
+    nv: Vec<LArg>,
+    w: Width,
+) -> Seq<Instr> {
+    let call = Instr::Call(Some(LDst::Ptr(p)), LRt::AllocRecord, nv);
+    ia + seq![call] + init_seq(p, os, w) + seq![Instr::PMov(x, POpd::Reg(p))]
+}
+
+/// Block `b` of `alloc_record` with its first `k` words written with `vs`:
+/// the rest is what the runtime left there.
+pub open spec fn part_words(b: nat, vs: Seq<Val>, k: int) -> Obj {
+    Obj::Words(
+        Seq::new(
+            vs.len(),
+            |i: int|
+                if i < k {
+                    vs[i]
+                } else {
+                    junk(b, i)
+                },
+        ),
+    )
+}
+
+/// The stores, from store `k` on:
+///
+/// `{ p = b;  block b is part_words(b, vs, k);  os = vs }  stores k..n
+///  { block b is part_words(b, vs, n) }`
+///
+/// Each store is defined: `b` has `n` words, and word `k` is at byte offset
+/// `k * S`.  Nothing else changes: the registers, the world and the room
+/// are those of `s0`.
+proof fn lemma_init_stores(
+    p: Reg,
+    os: Seq<LArg>,
+    vs: Seq<Val>,
+    s0: LState,
+    h1: Heap,
+    wd: World,
+    room: nat,
+    k: int,
+    w: Width,
+)
+    requires
+        0 <= k <= os.len(),
+        larg_vals(os, s0, w) == vs,
+        read_preg(s0, p) == Ptr::Ref(h1.next),
+        os.len() * word_bytes(w) <= max_int(w),
+    ensures
+        run(
+            from(init_seq(p, os, w), k),
+            after_call(s0, alloc(h1, part_words(h1.next, vs, k)), wd, room),
+            w,
+        ) == LRes::Ok(
+            after_call(
+                s0,
+                alloc(h1, part_words(h1.next, vs, os.len() as int)),
+                wd,
+                room,
+            ),
+        ),
+    decreases os.len() - k,
+{
+    hide(wrap);
+    let is = init_seq(p, os, w);
+    let (b, n, sw) = (h1.next, os.len() as int, word_bytes(w));
+    let hk = alloc(h1, part_words(b, vs, k));
+    let st = after_call(s0, hk, wd, room);
+    if k == n {
+        lemma_from_ends(is, st, w);
+        return ;
+    }
+    lemma_run_from(is, k, st, w);
+    // { p = b, a block of n words: word k is at byte offset k * S }
+    assert(0 <= k * sw < n * sw) by (nonlinear_arith)
+        requires
+            0 <= k < n,
+            0 < sw,
+    ;
+    lemma_wrap_id(k * sw, w);
+    lemma_word_at(hk, b, k, w);
+    // { the operand holds vs[k], as in s0 }
+    assert(larg_val(os[k], st, w) == vs[k]) by {
+        assert(larg_vals(os, s0, w)[k] == larg_val(os[k], s0, w));
+    }
+    // { word k of b holds vs[k] }
+    let hk1 = alloc(h1, part_words(b, vs, k + 1));
+    let l = Loc { block: b, index: k as nat };
+    assert(write_loc(hk, l, vs[k]) == hk1) by {
+        let ws = part_words(b, vs, k)->Words_0;
+        let ws1 = part_words(b, vs, k + 1)->Words_0;
+        assert(ws.update(k, vs[k]) =~= ws1);
+        assert(hk.blocks.insert(b, Obj::Words(ws1)) =~= hk1.blocks);
+    }
+    assert(with_heap(st, hk1) == after_call(s0, hk1, wd, room));
+    lemma_init_stores(p, os, vs, s0, h1, wd, room, k + 1, w);
+}
+
+/// `p = call alloc_record(n)`: no room, or the new block of `n` unspecified
+/// words at `next`, its address in `p`, the room less its bytes, and
+/// nothing else changed.
+proof fn lemma_alloc_record_step(
+    p: Reg,
+    nv: Vec<LArg>,
+    n: nat,
+    s1: LState,
+    w: Width,
+)
+    requires
+        nv@ == seq![LArg::Int(Opd::Imm(n as i64))],
+        n * word_bytes(w) <= max_int(w),
+    ensures
+        ({
+            let b = s1.heap.next;
+            let sz = obj_bytes(fresh_words(b, n), w);
+            let call = Instr::Call(Some(LDst::Ptr(p)), LRt::AllocRecord, nv);
+            step(call, s1, w) == if sz > s1.room {
+                LRes::OutOfMemory(s1.world)
+            } else {
+                LRes::Ok(
+                    after_call(
+                        set_preg(s1, p, Ptr::Ref(b)),
+                        alloc(s1.heap, fresh_words(b, n)),
+                        s1.world,
+                        (s1.room - sz) as nat,
+                    ),
+                )
+            }
+        }),
+{
+    reveal(call_step);
+    reveal(set_preg);
+    // { the operand is the immediate n, an iW }
+    assert(n <= n * word_bytes(w)) by (nonlinear_arith)
+        requires
+            0 < word_bytes(w),
+    ;
+    lemma_wrap_id(n as int, w);
+    assert(larg_vals(nv@, s1, w) =~= seq![Val::Int(n as int)]);
+    assert(larg_sorts(nv@) =~= seq![Sort::Int]);
+}
+
+/// `x := record(a)`, for one start state: the code for the fields, then
+/// `alloc_record(n)` into `p`, a store of each field, and `x := p`.
+///
+/// Between the call and the last store, the heap has a block that the
+/// IR's memory has not yet: the states do not agree there, and the proof
+/// follows the block word by word (`lemma_init_stores`).  At the end it
+/// holds the fields, as the IR's new record does, and the states agree
+/// again for the heap typing extended with it.
+proof fn lemma_record_code_at(
+    x: Temp,
+    a: Args,
+    ia: Seq<Instr>,
+    ov: Vec<LArg>,
+    nv: Vec<LArg>,
+    p: Reg,
+    base: Reg,
+    mode: Mode,
+    cert: Cert,
+    lits: nat,
+    g: Seq<Ty>,
+    ht: HeapTys,
+    env: Env,
+    st: LState,
+    fuel: nat,
+    fs: Seq<Fun>,
+)
+    requires
+        args_code_ok(a, ia, ov@, base, base, p, mode),
+        nv@ == seq![LArg::Int(Opd::Imm(ov@.len() as i64))],
+        ov@.len() * word_bytes(mode.width) <= max_int(mode.width),
+        stm_ok(
+            Stm::RtCall(Some(Dst::Ptr(x)), Rt::Alloc(Alloc::Record), a),
+            cert,
+            lits,
+            g,
+        ),
+        agree(cert, lits, g, ht, env, st, base, mode.width),
+    ensures
+        stm_code_ok_at(
+            Stm::RtCall(Some(Dst::Ptr(x)), Rt::Alloc(Alloc::Record), a),
+            record_seq(ia, x, p, ov@, nv, mode.width),
+            base,
+            mode,
+            cert,
+            lits,
+            g,
+            ht,
+            env,
+            st,
+            fuel,
+            fs,
+        ),
+{
+    let w = mode.width;
+    let d = Some(Dst::Ptr(x));
+    let os = ov@;
+    let call = seq![Instr::Call(Some(LDst::Ptr(p)), LRt::AllocRecord, nv)];
+    let (stores, mv) = (init_seq(p, os, w), seq![Instr::PMov(x, POpd::Reg(p))]);
+    lemma_run_append(ia + call + stores, mv, st, w);
+    lemma_run_append(ia + call, stores, st, w);
+    lemma_run_append(ia, call, st, w);
+    // { the fields have the types of the record's fields }
+    let t = alloc_ty(d, g);
+    let fts = shape_of(cert, t)->Some_0->Record_0;
+    lemma_args_ok(a, fts@, cert, lits, g);
+    assert(args_run(ia, st, os, eval_args(a, env, mode), base, w));
+    // a fault in the fields: the IR's, in st's world, which is env's
+    if let Evs::Vals(vs) = eval_args(a, env, mode) {
+        let s1 = run(ia, st, w)->Ok_0;
+        // { os = vs }: still agrees with env
+        lemma_agree_same(cert, lits, g, ht, env, st, s1, base, w);
+        let ht2 = lemma_alloc_call_has(
+            Alloc::Record,
+            d,
+            a,
+            vs,
+            env,
+            mode,
+            cert,
+            lits,
+            g,
+            ht,
+        );
+        reveal(rt_call);
+        let (m, h1, b, n) = (env.mem, s1.heap, s1.heap.next, os.len());
+        let m2 = alloc(m, Obj::Words(vs));
+        let env2 = after(env, m2, env.world);
+        lemma_give(env2, d, Some(Val::Ptr(Ptr::Ref(m.next))));
+        // p = call alloc_record(n)
+        lemma_run_one(call[0], s1, w);
+        lemma_alloc_record_step(p, nv, n, s1, w);
+        let sz = obj_bytes(fresh_words(b, n), w);
+        // no room: out of memory, with the events of the IR's call
+        if sz <= s1.room {
+            // { p = b, a new block of n words;  os = vs, as they are below p }
+            let room2 = (s1.room - sz) as nat;
+            let s0 = set_preg(s1, p, Ptr::Ref(b));
+            lemma_set_preg(s1, p, Ptr::Ref(b));
+            assert forall|k: int| 0 <= k < n implies larg_val(os[k], s0, w)
+                == larg_val(os[k], s1, w) by {
+                assert(larg_below(os[k], p));
+            }
+            assert(larg_vals(os, s0, w) =~= vs) by {
+                assert forall|k: int| 0 <= k < n implies #[trigger] larg_vals(
+                    os,
+                    s0,
+                    w,
+                )[k] == vs[k] by {
+                    assert(larg_vals(os, s1, w)[k] == larg_val(os[k], s1, w));
+                }
+            }
+            // the stores: { block b holds vs }
+            assert(part_words(b, vs, 0) == fresh_words(b, n)) by {
+                let ws = part_words(b, vs, 0)->Words_0;
+                assert(ws =~= fresh_words(b, n)->Words_0);
+            }
+            lemma_init_stores(p, os, vs, s0, h1, s1.world, room2, 0, w);
+            lemma_from_ends(stores, s0, w);
+            assert(part_words(b, vs, n as int) == Obj::Words(vs)) by {
+                assert(part_words(b, vs, n as int)->Words_0 =~= vs);
+            }
+            let hn = alloc(h1, Obj::Words(vs));
+            let sn = after_call(s0, hn, s1.world, room2);
+            // { the heap lays out the IR's new record: it is its fields }
+            lemma_agree_same(cert, lits, g, ht, env, s1, s0, base, w);
+            lemma_rel_alloc(cert, ht, m, h1, w, Obj::Words(vs), t);
+            lemma_agree_after(
+                cert,
+                lits,
+                g,
+                ht,
+                ht2,
+                env,
+                s0,
+                m2,
+                hn,
+                env.world,
+                room2,
+                base,
+                w,
+            );
+            // { agree(env2, sn) for ht2 };  x := p
+            lemma_run_one(mv[0], sn, w);
+            let q = Ptr::Ref(m.next);
+            lemma_agree_set_ptr(cert, lits, g, ht2, env2, sn, x, q, base, w);
+            let (e3, s3) = (set_ptr(env2, x, q), set_preg(sn, x, q));
+            assert(agree(cert, lits, g, ht2, e3, s3, base, w));
+        }
+    }
+}
+
+/// `x := record(a)`: the code for the fields, then `alloc_record(n)` into
+/// a scratch register `p`, a store of each field, and `x := p`.
+proof fn lemma_record_code(
+    x: Temp,
+    a: Args,
+    ia: Seq<Instr>,
+    ov: Vec<LArg>,
+    nv: Vec<LArg>,
+    p: Reg,
+    base: Reg,
+    mode: Mode,
+)
+    requires
+        args_code_ok(a, ia, ov@, base, base, p, mode),
+        nv@ == seq![LArg::Int(Opd::Imm(ov@.len() as i64))],
+        ov@.len() * word_bytes(mode.width) <= max_int(mode.width),
+    ensures
+        stm_code_ok(
+            Stm::RtCall(Some(Dst::Ptr(x)), Rt::Alloc(Alloc::Record), a),
+            record_seq(ia, x, p, ov@, nv, mode.width),
+            base,
+            mode,
+        ),
+{
+    let w = mode.width;
+    let s = Stm::RtCall(Some(Dst::Ptr(x)), Rt::Alloc(Alloc::Record), a);
+    let is = record_seq(ia, x, p, ov@, nv, w);
+    assert forall|cert: Cert, lits: nat, g: Seq<Ty>, ht: HeapTys, env: Env,
+        st: LState, f2: nat, fs: Seq<Fun>|
+        stm_ok(s, cert, lits, g) && agree(cert, lits, g, ht, env, st, base, w)
+        implies #[trigger] stm_code_ok_at(
+        s, is, base, mode, cert, lits, g, ht, env, st, f2, fs,
+    ) by {
+        lemma_record_code_at(
+            x, a, ia, ov, nv, p, base, mode, cert, lits, g, ht, env, st, f2, fs,
+        );
+    }
+}
+
+/// Compile `x := record(a)` (decisions 23, 40, 42): the code for the
+/// fields, `alloc_record(n)` into the scratch register `p`, a store of
+/// each field, then `x := p`.  `None` if registers run out, or if the
+/// record's bytes are not an `iW` (no such record fits in memory).
+fn compile_record(x: Temp, a: &Args, base: Reg, mode: Mode) -> (r: Option<
+    Vec<Instr>,
+>)
+    requires
+        args_below(*a, base),
+    ensures
+        r matches Some(is) ==> stm_code_ok(
+            Stm::RtCall(Some(Dst::Ptr(x)), Rt::Alloc(Alloc::Record), *a),
+            is@,
+            base,
+            mode,
+        ),
+{
+    let w = mode.width;
+    let ca = compile_args(a, base, base, mode)?;
+    let p = ca.next;
+    let n = ca.opds.len();
+    let s = word_size(w);
+    if n > 0x1000_0000 {
+        return None;
+    }
+    let bytes = (n as i64) * s;
+    if !fits(bytes, w) {
+        return None;
+    }
+    let ghost (ia, os) = (ca.instrs@, ca.opds@);
+    let mut nv: Vec<LArg> = Vec::new();
+    nv.push(LArg::Int(Opd::Imm(n as i64)));
+    proof {
+        assert(nv@ =~= seq![LArg::Int(Opd::Imm(os.len() as i64))]);
+        lemma_record_code(x, *a, ia, ca.opds, nv, p, base, mode);
+    }
+    let ghost head = ia + seq![
+        Instr::Call(Some(LDst::Ptr(p)), LRt::AllocRecord, nv),
+    ];
+    let mut is = ca.instrs;
+    is.push(Instr::Call(Some(LDst::Ptr(p)), LRt::AllocRecord, nv));
+    let ops = ca.opds;
+    let mut k: usize = 0;
+    while k < n
+        invariant
+            k <= n,
+            n == ops@.len(),
+            ops@ == os,
+            s as int == word_bytes(w),
+            bytes as int == n * word_bytes(w),
+            n <= 0x1000_0000,
+            is@ == head + init_seq(p, os, w).subrange(0, k as int),
+        decreases n - k,
+    {
+        proof {
+            assert(k * word_bytes(w) <= n * word_bytes(w)) by (nonlinear_arith)
+                requires
+                    k <= n,
+                    0 < word_bytes(w),
+            ;
+        }
+        let off = Opd::Imm((k as i64) * s);
+        let i = match ops[k] {
+            LArg::Int(o) => Instr::Store(POpd::Reg(p), off, o),
+            LArg::Ptr(o) => Instr::PStore(POpd::Reg(p), off, o),
+        };
+        proof {
+            assert(i == init_store(p, k as int, os[k as int], w));
+        }
+        let ghost before = is@;
+        is.push(i);
+        proof {
+            let all = init_seq(p, os, w);
+            assert(all.subrange(0, k + 1) =~= all.subrange(0, k as int).push(
+                i,
+            ));
+            assert(is@ =~= before.push(i));
+        }
+        k += 1;
+    }
+    let ghost before = is@;
+    is.push(Instr::PMov(x, POpd::Reg(p)));
+    proof {
+        let all = init_seq(p, os, w);
+        assert(all.subrange(0, n as int) =~= all);
+        assert(is@ =~= record_seq(ia, x, p, os, nv, w));
+    }
+    Some(is)
+}
+
 // ===== straight-line statements =========================================
 
 /// Statements without control flow: they compile to one basic block.  A
@@ -3114,7 +3703,7 @@ pub open spec fn straight(s: Stm) -> bool
         Stm::Move(_, _) => true,
         Stm::PMove(_, _) => true,
         Stm::Store(_, _) => true,
-        Stm::RtCall(_, f, _) => lrt_of(f) is Some,
+        Stm::RtCall(_, _, _) => true,
         Stm::Seq(a, b) => straight(*a) && straight(*b),
         _ => false,
     }
@@ -3122,7 +3711,7 @@ pub open spec fn straight(s: Stm) -> bool
 
 /// Statements that compile to a control-flow graph (`cfg.rs`):
 /// straight-line code, `If`, `While` and `Break`.  Calls of Tiger
-/// functions and of the `Alloc` functions come later.
+/// functions come later.
 pub open spec fn cfg_stm(s: Stm) -> bool
     decreases s,
 {
@@ -3131,7 +3720,7 @@ pub open spec fn cfg_stm(s: Stm) -> bool
         Stm::Move(_, _) => true,
         Stm::PMove(_, _) => true,
         Stm::Store(_, _) => true,
-        Stm::RtCall(_, f, _) => lrt_of(f) is Some,
+        Stm::RtCall(_, _, _) => true,
         Stm::Break(_) => true,
         Stm::Seq(a, b) => cfg_stm(*a) && cfg_stm(*b),
         Stm::If(_, a, b) => cfg_stm(*a) && cfg_stm(*b),
@@ -3161,7 +3750,9 @@ pub fn lrt_of_exec(f: Rt) -> (r: Option<LRt>)
     match f {
         Rt::Sys(g) => Some(LRt::Sys(g)),
         Rt::Lib(g) => Some(LRt::Lib(g)),
-        Rt::Alloc(_) => None,
+        Rt::Alloc(Alloc::Array) => Some(LRt::InitArray),
+        Rt::Alloc(Alloc::ArrayPtr) => Some(LRt::InitArrayPtr),
+        Rt::Alloc(Alloc::Record) => None,
     }
 }
 
@@ -3174,7 +3765,7 @@ pub fn is_straight(s: &Stm) -> (r: bool)
         Stm::Nop | Stm::Move(_, _) | Stm::PMove(_, _) | Stm::Store(_, _) => {
             true
         },
-        Stm::RtCall(_, f, _) => lrt_of_exec(*f).is_some(),
+        Stm::RtCall(_, _, _) => true,
         Stm::Seq(a, b) => is_straight(a) && is_straight(b),
         _ => false,
     }
@@ -3189,7 +3780,7 @@ pub fn is_cfg_stm(s: &Stm) -> (r: bool)
         Stm::Nop | Stm::Move(_, _) | Stm::PMove(_, _) | Stm::Store(_, _) => {
             true
         },
-        Stm::RtCall(_, f, _) => lrt_of_exec(*f).is_some(),
+        Stm::RtCall(_, _, _) => true,
         Stm::Break(_) => true,
         Stm::Seq(a, b) | Stm::If(_, a, b) => is_cfg_stm(a) && is_cfg_stm(b),
         Stm::While(_, b) => is_cfg_stm(b),
@@ -3842,7 +4433,20 @@ pub fn compile_stm(s: &Stm, base: Reg, mode: Mode) -> (r: Option<Vec<Instr>>)
             Some(is)
         },
         Stm::RtCall(d, f, a) => {
-            // `straight` leaves out the `Alloc` functions
+            if let Rt::Alloc(Alloc::Record) = f {
+                // expanded into an allocation and stores; a well-typed
+                // record goes to a pointer temporary
+                let x = match d {
+                    Some(Dst::Ptr(x)) => *x,
+                    _ => return None,
+                };
+                let is = compile_record(x, a, base, mode)?;
+                proof {
+                    let r = Rt::Alloc(Alloc::Record);
+                    assert(*s == Stm::RtCall(Some(Dst::Ptr(x)), r, *a));
+                }
+                return Some(is);
+            }
             let lf = lrt_of_exec(*f)?;
             let ca = compile_args(a, base, base, mode)?;
             let ld = match d {
