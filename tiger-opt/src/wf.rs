@@ -28,7 +28,7 @@ use vstd::prelude::*;
 
 verus! {
 
-// ===== well-formed programs ==============================================================
+// ===== well-formed programs =============================================
 
 /// Main and every function body: no `break` leaves it, and every call in it
 /// names a function of `fs` with one argument per parameter.
@@ -38,7 +38,8 @@ pub open spec fn body_ok(s: Stm, fs: Seq<Fun>) -> bool {
 
 pub open spec fn wf_prog(p: Prog) -> bool {
     &&& body_ok(p.main, p.funs@)
-    &&& forall|k: int| 0 <= k < p.funs@.len() ==> #[trigger] body_ok(p.funs@[k].body, p.funs@)
+    &&& forall|k: int| 0 <= k < p.funs@.len()
+        ==> #[trigger] body_ok(p.funs@[k].body, p.funs@)
 }
 
 /// Check a program, typically the output of lowering.
@@ -54,7 +55,8 @@ pub fn check_prog(p: &Prog) -> (r: bool)
         invariant
             i <= p.funs@.len(),
             body_ok(p.main, p.funs@),
-            forall|k: int| 0 <= k < i ==> #[trigger] body_ok(p.funs@[k].body, p.funs@),
+            forall|k: int| 0 <= k < i
+                ==> #[trigger] body_ok(p.funs@[k].body, p.funs@),
         decreases p.funs@.len() - i,
     {
         let body = &p.funs[i].body;
@@ -70,7 +72,7 @@ pub fn check_prog(p: &Prog) -> (r: bool)
     true
 }
 
-// ===== what well-formedness means for a run ===============================================
+// ===== what well-formedness means for a run =============================
 
 /// The arguments give one value each, of the sort of its expression.
 pub proof fn lemma_eval_args_sorts(a: Args, env: Env, mode: Mode)
@@ -103,7 +105,14 @@ pub proof fn lemma_eval_args_sorts(a: Args, env: Env, mode: Mode)
 
 /// A statement whose `break`s need at most `d` enclosing loops leaves by a
 /// `break` only with fewer than `d` loops still to leave.
-pub proof fn lemma_break_depth(s: Stm, d: nat, env: Env, fuel: nat, mode: Mode, fs: Seq<Fun>)
+pub proof fn lemma_break_depth(
+    s: Stm,
+    d: nat,
+    env: Env,
+    fuel: nat,
+    mode: Mode,
+    fs: Seq<Fun>,
+)
     requires
         break_depth(s) <= d,
     ensures
@@ -143,7 +152,11 @@ pub proof fn theorem_wf_no_break(p: Prog, env: Env, fuel: nat, mode: Mode)
     ensures
         !(exec(p.main, env, fuel, mode, p.funs@) is Break),
         forall|k: int|
-            0 <= k < p.funs@.len() ==> !(#[trigger] exec(p.funs@[k].body, env, fuel, mode, p.funs@) is Break),
+            0 <= k < p.funs@.len()
+                ==> !(
+                    #[trigger] exec(p.funs@[k].body, env, fuel, mode, p.funs@)
+                        is Break
+                ),
 {
     lemma_break_depth(p.main, 0, env, fuel, mode, p.funs@);
     assert forall|k: int| 0 <= k < p.funs@.len() implies !(#[trigger] exec(
@@ -158,7 +171,7 @@ pub proof fn theorem_wf_no_break(p: Prog, env: Env, fuel: nat, mode: Mode)
     }
 }
 
-// ===== passes keep well-formedness ========================================================
+// ===== passes keep well-formedness ======================================
 
 /// `r` keeps what `s` guarantees: its `break`s need no more loops, and it
 /// makes no call that `s` could not make.
@@ -180,7 +193,10 @@ pub proof fn lemma_keeps_trans(s: Stm, q: Stm, r: Stm)
     ensures
         keeps_wf(s, r),
 {
-    assert forall|fs: Seq<Fun>| calls_ok(s, fs) implies #[trigger] calls_ok(r, fs) by {
+    assert forall|fs: Seq<Fun>| calls_ok(s, fs) implies #[trigger] calls_ok(
+        r,
+        fs,
+    ) by {
         assert(calls_ok(q, fs));
     }
 }
@@ -197,7 +213,10 @@ pub proof fn lemma_keeps_seq(a: Stm, a2: Stm, b: Stm, b2: Stm)
         keeps_wf(a, a2),
         keeps_wf(b, b2),
     ensures
-        keeps_wf(Stm::Seq(Box::new(a), Box::new(b)), Stm::Seq(Box::new(a2), Box::new(b2))),
+        keeps_wf(
+            Stm::Seq(Box::new(a), Box::new(b)),
+            Stm::Seq(Box::new(a2), Box::new(b2)),
+        ),
 {
     let s = Stm::Seq(Box::new(a), Box::new(b));
     assert forall|fs: Seq<Fun>| calls_ok(s, fs) implies #[trigger] calls_ok(
@@ -221,7 +240,10 @@ pub proof fn lemma_keeps_if(c: Exp, c2: Exp, a: Stm, a2: Stm, b: Stm, b2: Stm)
         keeps_wf(a, a2),
         keeps_wf(b, b2),
     ensures
-        keeps_wf(Stm::If(c, Box::new(a), Box::new(b)), Stm::If(c2, Box::new(a2), Box::new(b2))),
+        keeps_wf(
+            Stm::If(c, Box::new(a), Box::new(b)),
+            Stm::If(c2, Box::new(a2), Box::new(b2)),
+        ),
 {
     let s = Stm::If(c, Box::new(a), Box::new(b));
     assert forall|fs: Seq<Fun>| calls_ok(s, fs) implies #[trigger] calls_ok(

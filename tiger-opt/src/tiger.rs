@@ -101,7 +101,7 @@ use vstd::prelude::*;
 
 verus! {
 
-// ===== comparisons =======================================================================
+// ===== comparisons ======================================================
 
 pub open spec fn gt(a: Exp, b: Exp) -> Exp {
     mk_bin(BinOp::Eq, mk_bin(BinOp::Le, a, b), Exp::Const(0))
@@ -194,7 +194,7 @@ pub fn mk_ptr_ne(p: PExp, q: PExp) -> (r: Exp)
     )
 }
 
-// ===== loops =============================================================================
+// ===== loops ============================================================
 
 /// How a loop ends when its body does not finish normally: `Break(0, ·)`
 /// ends the loop, a deeper `Break` leaves with one level fewer, and a fault
@@ -210,7 +210,7 @@ pub open spec fn exit_loop(o: Outcome) -> Outcome {
     }
 }
 
-// ----- while with statements in the condition -----------------------------------------------
+// ----- while with statements in the condition ---------------------------
 
 pub open spec fn while_pre(pre: Stm, c: Exp, body: Stm) -> Stm {
     Stm::While(
@@ -229,7 +229,15 @@ pub open spec fn while_pre(pre: Stm, c: Exp, body: Stm) -> Stm {
 /// otherwise runs `body`.  A `break` in `body` ends the loop; one in `pre`
 /// belongs to an enclosing loop, so `pre` leaves by `Break(n + 1, ·)` and
 /// the loop by `Break(n, ·)`.
-pub open spec fn tiger_while(pre: Stm, c: Exp, body: Stm, env: Env, fuel: nat, mode: Mode, fs: Seq<Fun>) -> Outcome
+pub open spec fn tiger_while(
+    pre: Stm,
+    c: Exp,
+    body: Stm,
+    env: Env,
+    fuel: nat,
+    mode: Mode,
+    fs: Seq<Fun>,
+) -> Outcome
     decreases fuel,
 {
     if fuel == 0 {
@@ -243,7 +251,8 @@ pub open spec fn tiger_while(pre: Stm, c: Exp, body: Stm, env: Env, fuel: nat, m
                     Outcome::Done(env1)
                 } else {
                     match exec(body, env1, g, mode, fs) {
-                        Outcome::Done(env2) => tiger_while(pre, c, body, env2, g, mode, fs),
+                        Outcome::Done(env2) =>
+                            tiger_while(pre, c, body, env2, g, mode, fs),
                         o => exit_loop(o),
                     }
                 },
@@ -254,9 +263,18 @@ pub open spec fn tiger_while(pre: Stm, c: Exp, body: Stm, env: Env, fuel: nat, m
 }
 
 /// `while_pre` runs exactly as Tiger's `while`.
-pub proof fn lemma_while_pre(pre: Stm, c: Exp, body: Stm, env: Env, fuel: nat, mode: Mode, fs: Seq<Fun>)
+pub proof fn lemma_while_pre(
+    pre: Stm,
+    c: Exp,
+    body: Stm,
+    env: Env,
+    fuel: nat,
+    mode: Mode,
+    fs: Seq<Fun>,
+)
     ensures
-        exec(while_pre(pre, c, body), env, fuel, mode, fs) == tiger_while(pre, c, body, env, fuel, mode, fs),
+        exec(while_pre(pre, c, body), env, fuel, mode, fs)
+            == tiger_while(pre, c, body, env, fuel, mode, fs),
     decreases fuel,
 {
     let w = while_pre(pre, c, body);
@@ -265,13 +283,8 @@ pub proof fn lemma_while_pre(pre: Stm, c: Exp, body: Stm, env: Env, fuel: nat, m
     if fuel > 0 {
         let g = (fuel - 1) as nat;
         // { the loop runs `pre; test` with fuel `g` }
-        assert(exec(Stm::Seq(Box::new(pre), Box::new(test)), env, g, mode, fs) == match exec(
-            pre,
-            env,
-            g,
-            mode,
-            fs,
-        ) {
+        assert(exec(Stm::Seq(Box::new(pre), Box::new(test)), env, g, mode, fs)
+            == match exec(pre, env, g, mode, fs) {
             Outcome::Done(env1) => exec(test, env1, g, mode, fs),
             o => o,
         });
@@ -279,9 +292,20 @@ pub proof fn lemma_while_pre(pre: Stm, c: Exp, body: Stm, env: Env, fuel: nat, m
             if let Ev::Val(v) = eval(c, env1, mode) {
                 if v == 0 {
                     // { `Break(0)` ends the loop in `env1` }
-                    assert(exec(Stm::Break(0), env1, g, mode, fs) == Outcome::Break(0, env1));
-                    assert(exec(test, env1, g, mode, fs) == Outcome::Break(0, env1));
-                } else if let Outcome::Done(env2) = exec(body, env1, g, mode, fs) {
+                    assert(
+                        exec(Stm::Break(0), env1, g, mode, fs)
+                            == Outcome::Break(0, env1)
+                    );
+                    assert(
+                        exec(test, env1, g, mode, fs) == Outcome::Break(0, env1)
+                    );
+                } else if let Outcome::Done(env2) = exec(
+                    body,
+                    env1,
+                    g,
+                    mode,
+                    fs,
+                ) {
                     // { the next iteration starts in `env2` }
                     lemma_while_pre(pre, c, body, env2, g, mode, fs);
                 }
@@ -295,28 +319,48 @@ pub proof fn lemma_while_pre(pre: Stm, c: Exp, body: Stm, env: Env, fuel: nat, m
 /// fuel, for the final test.
 pub proof fn lemma_while_no_pre(c: Exp, body: Stm, mode: Mode)
     ensures
-        equiv(Stm::While(c, Box::new(body)), while_pre(Stm::Nop, c, body), mode),
+        equiv(
+            Stm::While(c, Box::new(body)),
+            while_pre(Stm::Nop, c, body),
+            mode,
+        ),
 {
     let p = Stm::While(c, Box::new(body));
     let q = while_pre(Stm::Nop, c, body);
     assert forall|fs: Seq<Fun>, env: Env, f: nat|
         #![trigger exec(p, env, f, mode, fs)]
-        exists|f2: nat| #[trigger] approx(exec(p, env, f, mode, fs), exec(q, env, f2, mode, fs)) by {
+        exists|f2: nat| #[trigger] approx(
+            exec(p, env, f, mode, fs),
+            exec(q, env, f2, mode, fs),
+        ) by {
         lemma_no_pre_fwd(c, body, env, f, mode, fs);
     }
     intro_matches(p, q, mode);
     assert forall|fs: Seq<Fun>, env: Env, f: nat|
         #![trigger exec(q, env, f, mode, fs)]
-        exists|f2: nat| #[trigger] approx(exec(q, env, f, mode, fs), exec(p, env, f2, mode, fs)) by {
+        exists|f2: nat| #[trigger] approx(
+            exec(q, env, f, mode, fs),
+            exec(p, env, f2, mode, fs),
+        ) by {
         lemma_no_pre_bwd(c, body, env, f, mode, fs);
     }
     intro_matches(q, p, mode);
 }
 
 /// `while_pre` with fuel `f + 1` gets as far as `While(c, body)` with `f`.
-proof fn lemma_no_pre_fwd(c: Exp, body: Stm, env: Env, f: nat, mode: Mode, fs: Seq<Fun>)
+proof fn lemma_no_pre_fwd(
+    c: Exp,
+    body: Stm,
+    env: Env,
+    f: nat,
+    mode: Mode,
+    fs: Seq<Fun>,
+)
     ensures
-        approx(exec(Stm::While(c, Box::new(body)), env, f, mode, fs), exec(while_pre(Stm::Nop, c, body), env, f + 1, mode, fs)),
+        approx(
+            exec(Stm::While(c, Box::new(body)), env, f, mode, fs),
+            exec(while_pre(Stm::Nop, c, body), env, f + 1, mode, fs),
+        ),
     decreases f,
 {
     let p = Stm::While(c, Box::new(body));
@@ -336,10 +380,28 @@ proof fn lemma_no_pre_fwd(c: Exp, body: Stm, env: Env, f: nat, mode: Mode, fs: S
                     },
                     Outcome::Timeout(w) => {
                         // the rest of `q` only adds events
-                        if let Outcome::Done(env2) = exec(body, env, f, mode, fs) {
-                            lemma_while_pre(Stm::Nop, c, body, env2, f, mode, fs);
+                        if let Outcome::Done(env2) = exec(
+                            body,
+                            env,
+                            f,
+                            mode,
+                            fs,
+                        ) {
+                            lemma_while_pre(
+                                Stm::Nop,
+                                c,
+                                body,
+                                env2,
+                                f,
+                                mode,
+                                fs,
+                            );
                             lemma_events_grow(q, env2, f, mode, fs);
-                            lemma_prefix_trans(w.events, env2.world.events, events_of(exec(q, env2, f, mode, fs)));
+                            lemma_prefix_trans(
+                                w.events,
+                                env2.world.events,
+                                events_of(exec(q, env2, f, mode, fs)),
+                            );
                         }
                     },
                     _ => {},
@@ -353,9 +415,19 @@ proof fn lemma_no_pre_fwd(c: Exp, body: Stm, env: Env, f: nat, mode: Mode, fs: S
 }
 
 /// `While(c, body)` gets as far as `while_pre` with the same fuel.
-proof fn lemma_no_pre_bwd(c: Exp, body: Stm, env: Env, f: nat, mode: Mode, fs: Seq<Fun>)
+proof fn lemma_no_pre_bwd(
+    c: Exp,
+    body: Stm,
+    env: Env,
+    f: nat,
+    mode: Mode,
+    fs: Seq<Fun>,
+)
     ensures
-        approx(exec(while_pre(Stm::Nop, c, body), env, f, mode, fs), exec(Stm::While(c, Box::new(body)), env, f, mode, fs)),
+        approx(
+            exec(while_pre(Stm::Nop, c, body), env, f, mode, fs),
+            exec(Stm::While(c, Box::new(body)), env, f, mode, fs),
+        ),
     decreases f,
 {
     let p = Stm::While(c, Box::new(body));
@@ -390,7 +462,7 @@ pub fn mk_while_pre(pre: Stm, c: Exp, body: Stm) -> (r: Stm)
     )
 }
 
-// ----- for ----------------------------------------------------------------------------------
+// ----- for --------------------------------------------------------------
 
 /// After the body: `if i == h then Break(0) else i := i + 1`.
 pub open spec fn for_next(i: Temp, h: Temp) -> Stm {
@@ -410,7 +482,13 @@ pub open spec fn for_while(i: Temp, h: Temp, body: Stm) -> Stm {
     Stm::While(Exp::Const(1), Box::new(for_step(i, h, body)))
 }
 
-pub open spec fn for_loop(i: Temp, h: Temp, lo: Exp, hi: Exp, body: Stm) -> Stm {
+pub open spec fn for_loop(
+    i: Temp,
+    h: Temp,
+    lo: Exp,
+    hi: Exp,
+    body: Stm,
+) -> Stm {
     Stm::Seq(
         Box::new(Stm::Move(i, lo)),
         Box::new(
@@ -484,7 +562,16 @@ pub open spec fn tiger_for_from(
             Outcome::Done(env1) => if v == u {
                 Outcome::Done(env1)
             } else {
-                tiger_for_from(i, v + 1, u, body, set_temp(env1, i, v + 1), g, mode, fs)
+                tiger_for_from(
+                    i,
+                    v + 1,
+                    u,
+                    body,
+                    set_temp(env1, i, v + 1),
+                    g,
+                    mode,
+                    fs,
+                )
             },
             o => exit_loop(o),
         }
@@ -502,7 +589,16 @@ proof fn lemma_in_i64(v: int, w: Width)
 /// `for_next` with `i` = `v` <= `u` = `h`: it ends the loop if `v = u`, and
 /// otherwise sets `i` to `v + 1`.  Since `v < u <= MAX`, the increment
 /// neither wraps around nor overflows.
-proof fn lemma_for_next(i: Temp, h: Temp, v: int, u: int, env: Env, fuel: nat, mode: Mode, fs: Seq<Fun>)
+proof fn lemma_for_next(
+    i: Temp,
+    h: Temp,
+    v: int,
+    u: int,
+    env: Env,
+    fuel: nat,
+    mode: Mode,
+    fs: Seq<Fun>,
+)
     requires
         i != h,
         in_range(v, mode.width),
@@ -525,9 +621,14 @@ proof fn lemma_for_next(i: Temp, h: Temp, v: int, u: int, env: Env, fuel: nat, m
     assert(eval(ti, env, mode) == Ev::Val(v));
     assert(eval(Exp::Temp(h), env, mode) == Ev::Val(u));
     // { the test reads v == u }
-    assert(eval(mk_bin(BinOp::Eq, ti, Exp::Temp(h)), env, mode) == Ev::Val(bool_val(v == u)));
+    assert(
+        eval(mk_bin(BinOp::Eq, ti, Exp::Temp(h)), env, mode)
+            == Ev::Val(bool_val(v == u))
+    );
     if v == u {
-        assert(exec(Stm::Break(0), env, fuel, mode, fs) == Outcome::Break(0, env));
+        assert(
+            exec(Stm::Break(0), env, fuel, mode, fs) == Outcome::Break(0, env)
+        );
     } else {
         let inc = mk_bin(BinOp::Add, ti, one);
         lemma_wrap_id(1, w);
@@ -535,14 +636,27 @@ proof fn lemma_for_next(i: Temp, h: Temp, v: int, u: int, env: Env, fuel: nat, m
         lemma_wrap_id(v + 1, w);
         // { i + 1 is v + 1 }
         assert(eval(inc, env, mode) == Ev::Val(v + 1));
-        assert(exec(Stm::Move(i, inc), env, fuel, mode, fs) == Outcome::Done(set_temp(env, i, v + 1)));
+        assert(
+            exec(Stm::Move(i, inc), env, fuel, mode, fs)
+                == Outcome::Done(set_temp(env, i, v + 1))
+        );
         lemma_in_i64(v + 1, w);
         lemma_set_temp(env, i, v + 1, w);
     }
 }
 
 /// The loop of `for_loop`, entered with `i` = `v` <= `u` = `h`.
-proof fn lemma_for_while(i: Temp, h: Temp, v: int, u: int, body: Stm, env: Env, fuel: nat, mode: Mode, fs: Seq<Fun>)
+proof fn lemma_for_while(
+    i: Temp,
+    h: Temp,
+    v: int,
+    u: int,
+    body: Stm,
+    env: Env,
+    fuel: nat,
+    mode: Mode,
+    fs: Seq<Fun>,
+)
     requires
         i != h,
         !writes(body, i),
@@ -553,14 +667,16 @@ proof fn lemma_for_while(i: Temp, h: Temp, v: int, u: int, body: Stm, env: Env, 
         read_temp(env, i, mode.width) == v,
         read_temp(env, h, mode.width) == u,
     ensures
-        exec(for_while(i, h, body), env, fuel, mode, fs) == tiger_for_from(i, v, u, body, env, fuel, mode, fs),
+        exec(for_while(i, h, body), env, fuel, mode, fs)
+            == tiger_for_from(i, v, u, body, env, fuel, mode, fs),
     decreases fuel,
 {
     lemma_wrap_id(1, mode.width);
     if fuel > 0 {
         let g = (fuel - 1) as nat;
         // { the loop runs `body; for_next` with fuel `g` }
-        assert(exec(for_step(i, h, body), env, g, mode, fs) == match exec(body, env, g, mode, fs) {
+        assert(exec(for_step(i, h, body), env, g, mode, fs)
+            == match exec(body, env, g, mode, fs) {
             Outcome::Done(env1) => exec(for_next(i, h), env1, g, mode, fs),
             o => o,
         });
@@ -571,7 +687,17 @@ proof fn lemma_for_while(i: Temp, h: Temp, v: int, u: int, body: Stm, env: Env, 
             lemma_for_next(i, h, v, u, env1, g, mode, fs);
             if v != u {
                 // { i = v + 1, h = u }
-                lemma_for_while(i, h, v + 1, u, body, set_temp(env1, i, v + 1), g, mode, fs);
+                lemma_for_while(
+                    i,
+                    h,
+                    v + 1,
+                    u,
+                    body,
+                    set_temp(env1, i, v + 1),
+                    g,
+                    mode,
+                    fs,
+                );
             }
         }
     }
@@ -579,30 +705,56 @@ proof fn lemma_for_while(i: Temp, h: Temp, v: int, u: int, body: Stm, env: Env, 
 
 /// `for_loop` runs exactly as Tiger's `for`, provided `body` assigns
 /// neither the counter `i` nor the bound `h`.
-pub proof fn lemma_for(i: Temp, h: Temp, lo: Exp, hi: Exp, body: Stm, env: Env, fuel: nat, mode: Mode, fs: Seq<Fun>)
+pub proof fn lemma_for(
+    i: Temp,
+    h: Temp,
+    lo: Exp,
+    hi: Exp,
+    body: Stm,
+    env: Env,
+    fuel: nat,
+    mode: Mode,
+    fs: Seq<Fun>,
+)
     requires
         i != h,
         !writes(body, i),
         !writes(body, h),
     ensures
-        exec(for_loop(i, h, lo, hi, body), env, fuel, mode, fs) == tiger_for(i, h, lo, hi, body, env, fuel, mode, fs),
+        exec(for_loop(i, h, lo, hi, body), env, fuel, mode, fs)
+            == tiger_for(i, h, lo, hi, body, env, fuel, mode, fs),
 {
     let w = mode.width;
     let test = mk_bin(BinOp::Le, Exp::Temp(i), Exp::Temp(h));
-    let enter = Stm::If(test, Box::new(for_while(i, h, body)), Box::new(Stm::Nop));
+    let enter = Stm::If(
+        test,
+        Box::new(for_while(i, h, body)),
+        Box::new(Stm::Nop),
+    );
     let rest = Stm::Seq(Box::new(Stm::Move(h, hi)), Box::new(enter));
     lemma_eval_in_range(lo, env, mode);
     if let Ev::Val(l) = eval(lo, env, mode) {
         let env1 = set_temp(env, i, l);
         // { i = l }
-        assert(exec(Stm::Move(i, lo), env, fuel, mode, fs) == Outcome::Done(env1));
-        assert(exec(for_loop(i, h, lo, hi, body), env, fuel, mode, fs) == exec(rest, env1, fuel, mode, fs));
+        assert(
+            exec(Stm::Move(i, lo), env, fuel, mode, fs) == Outcome::Done(env1)
+        );
+        assert(
+            exec(for_loop(i, h, lo, hi, body), env, fuel, mode, fs)
+                == exec(rest, env1, fuel, mode, fs)
+        );
         lemma_eval_in_range(hi, env1, mode);
         if let Ev::Val(u) = eval(hi, env1, mode) {
             let env2 = set_temp(env1, h, u);
             // { i = l, h = u }
-            assert(exec(Stm::Move(h, hi), env1, fuel, mode, fs) == Outcome::Done(env2));
-            assert(exec(rest, env1, fuel, mode, fs) == exec(enter, env2, fuel, mode, fs));
+            assert(
+                exec(Stm::Move(h, hi), env1, fuel, mode, fs)
+                    == Outcome::Done(env2)
+            );
+            assert(
+                exec(rest, env1, fuel, mode, fs)
+                    == exec(enter, env2, fuel, mode, fs)
+            );
             lemma_for_enter(i, h, l, u, env, w);
             assert(eval(Exp::Temp(i), env2, mode) == Ev::Val(l));
             assert(eval(Exp::Temp(h), env2, mode) == Ev::Val(u));
@@ -610,7 +762,9 @@ pub proof fn lemma_for(i: Temp, h: Temp, lo: Exp, hi: Exp, body: Stm, env: Env, 
             if l <= u {
                 lemma_for_while(i, h, l, u, body, env2, fuel, mode, fs);
             } else {
-                assert(exec(Stm::Nop, env2, fuel, mode, fs) == Outcome::Done(env2));
+                assert(
+                    exec(Stm::Nop, env2, fuel, mode, fs) == Outcome::Done(env2)
+                );
             }
         }
     }
@@ -643,12 +797,20 @@ pub fn mk_for(i: Temp, h: Temp, lo: Exp, hi: Exp, body: Stm) -> (r: Stm)
         Box::new(body),
         Box::new(
             Stm::If(
-                Exp::BinOp(BinOp::Eq, Box::new(Exp::Temp(i)), Box::new(Exp::Temp(h))),
+                Exp::BinOp(
+                    BinOp::Eq,
+                    Box::new(Exp::Temp(i)),
+                    Box::new(Exp::Temp(h)),
+                ),
                 Box::new(Stm::Break(0)),
                 Box::new(
                     Stm::Move(
                         i,
-                        Exp::BinOp(BinOp::Add, Box::new(Exp::Temp(i)), Box::new(Exp::Const(1))),
+                        Exp::BinOp(
+                            BinOp::Add,
+                            Box::new(Exp::Temp(i)),
+                            Box::new(Exp::Const(1)),
+                        ),
                     ),
                 ),
             ),
@@ -661,7 +823,11 @@ pub fn mk_for(i: Temp, h: Temp, lo: Exp, hi: Exp, body: Stm) -> (r: Stm)
                 Box::new(Stm::Move(h, hi)),
                 Box::new(
                     Stm::If(
-                        Exp::BinOp(BinOp::Le, Box::new(Exp::Temp(i)), Box::new(Exp::Temp(h))),
+                        Exp::BinOp(
+                            BinOp::Le,
+                            Box::new(Exp::Temp(i)),
+                            Box::new(Exp::Temp(h)),
+                        ),
                         Box::new(Stm::While(Exp::Const(1), Box::new(step))),
                         Box::new(Stm::Nop),
                     ),

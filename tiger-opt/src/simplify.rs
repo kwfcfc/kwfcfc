@@ -26,7 +26,13 @@ verus! {
 
 /// Contract shared by every rewrite rule: when it fires, its result
 /// evaluates like the input, is no larger, and keeps the types.
-pub open spec fn rule_ok(op: BinOp, a: Exp, b: Exp, r: Option<Exp>, mode: Mode) -> bool {
+pub open spec fn rule_ok(
+    op: BinOp,
+    a: Exp,
+    b: Exp,
+    r: Option<Exp>,
+    mode: Mode,
+) -> bool {
     r matches Some(e) ==> {
         &&& exp_equiv(mk_bin(op, a, b), e, mode)
         &&& size_e(e) <= size_e(mk_bin(op, a, b))
@@ -68,7 +74,8 @@ proof fn lemma_mul_bound(a: int, b: int)
         -0x8000_0000_0000_0000 <= a <= 0x7fff_ffff_ffff_ffff,
         -0x8000_0000_0000_0000 <= b <= 0x7fff_ffff_ffff_ffff,
     ensures
-        -0x4000_0000_0000_0000_0000_0000_0000_0000 <= a * b <= 0x4000_0000_0000_0000_0000_0000_0000_0000,
+        -0x4000_0000_0000_0000_0000_0000_0000_0000 <= a * b
+            <= 0x4000_0000_0000_0000_0000_0000_0000_0000,
 {
     let m: int = 0x8000_0000_0000_0000;
     assert(abs(a) <= m && abs(b) <= m);
@@ -103,7 +110,8 @@ fn fits_wide(v: i128, w: Width) -> (r: bool)
 /// of range (then the node is left alone).
 pub fn try_fold(op: BinOp, a: i64, b: i64, mode: Mode) -> (r: Option<i64>)
     ensures
-        r matches Some(v) ==> eval_binop(op, a as int, b as int, mode) == Ev::Val(v as int),
+        r matches Some(v)
+            ==> eval_binop(op, a as int, b as int, mode) == Ev::Val(v as int),
 {
     let (a, b) = (a as i128, b as i128);
     let wide: i128 = match op {
@@ -143,7 +151,11 @@ proof fn lemma_fold(op: BinOp, x: i64, y: i64, v: i64, mode: Mode)
         eval_binop(op, x as int, y as int, mode) == Ev::Val(v as int),
         in_range(v as int, mode.width),
     ensures
-        exp_equiv(mk_bin(op, Exp::Const(x), Exp::Const(y)), Exp::Const(v), mode),
+        exp_equiv(
+            mk_bin(op, Exp::Const(x), Exp::Const(y)),
+            Exp::Const(v),
+            mode,
+        ),
 {
     reveal_with_fuel(eval, 2);
     lemma_wrap_id(x as int, mode.width);
@@ -178,14 +190,17 @@ pub fn rule_fold(op: BinOp, a: &Exp, b: &Exp, mode: Mode) -> (r: Option<Exp>)
 /// `x + 0`, `x - 0`, `x * 1`, `x / 1` evaluate like `x`, faults included.
 proof fn lemma_unit_right(op: BinOp, a: Exp, b: Exp, mode: Mode)
     requires
-        (op == BinOp::Add && is_const(b, 0)) || (op == BinOp::Sub && is_const(b, 0)) || (op
-            == BinOp::Mul && is_const(b, 1)) || (op == BinOp::Div && is_const(b, 1)),
+        (op == BinOp::Add && is_const(b, 0))
+            || (op == BinOp::Sub && is_const(b, 0))
+            || (op == BinOp::Mul && is_const(b, 1))
+            || (op == BinOp::Div && is_const(b, 1)),
     ensures
         exp_equiv(mk_bin(op, a, b), a, mode),
 {
     reveal_with_fuel(eval, 3);
     lemma_small_consts(mode.width);
-    assert forall|env: Env| #[trigger] eval(a, env, mode) == eval(mk_bin(op, a, b), env, mode) by {
+    assert forall|env: Env| #[trigger] eval(a, env, mode)
+        == eval(mk_bin(op, a, b), env, mode) by {
         lemma_eval_in_range(a, env, mode);
         if let Ev::Val(x) = eval(a, env, mode) {
             lemma_trunc_div_one(x);
@@ -196,13 +211,15 @@ proof fn lemma_unit_right(op: BinOp, a: Exp, b: Exp, mode: Mode)
 /// `0 + x`, `1 * x` evaluate like `x`.
 proof fn lemma_unit_left(op: BinOp, a: Exp, b: Exp, mode: Mode)
     requires
-        (op == BinOp::Add && is_const(a, 0)) || (op == BinOp::Mul && is_const(a, 1)),
+        (op == BinOp::Add && is_const(a, 0))
+            || (op == BinOp::Mul && is_const(a, 1)),
     ensures
         exp_equiv(mk_bin(op, a, b), b, mode),
 {
     reveal_with_fuel(eval, 3);
     lemma_small_consts(mode.width);
-    assert forall|env: Env| #[trigger] eval(b, env, mode) == eval(mk_bin(op, a, b), env, mode) by {
+    assert forall|env: Env| #[trigger] eval(b, env, mode)
+        == eval(mk_bin(op, a, b), env, mode) by {
         lemma_eval_in_range(b, env, mode);
     }
 }
@@ -210,7 +227,8 @@ proof fn lemma_unit_left(op: BinOp, a: Exp, b: Exp, mode: Mode)
 /// `x * 0`, `0 * x`, `x - x` are `0` -- if `x` cannot fault.
 proof fn lemma_zero(op: BinOp, a: Exp, b: Exp, mode: Mode)
     requires
-        (op == BinOp::Mul && (is_const(a, 0) || is_const(b, 0))) || (op == BinOp::Sub && a == b),
+        (op == BinOp::Mul && (is_const(a, 0) || is_const(b, 0)))
+            || (op == BinOp::Sub && a == b),
         total(a, mode),
         total(b, mode),
     ensures
@@ -257,7 +275,12 @@ proof fn lemma_rel_self(op: BinOp, a: Exp, mode: Mode, v: i64)
     }
 }
 
-pub fn rule_identity(op: BinOp, a: &Exp, b: &Exp, mode: Mode) -> (r: Option<Exp>)
+pub fn rule_identity(
+    op: BinOp,
+    a: &Exp,
+    b: &Exp,
+    mode: Mode,
+) -> (r: Option<Exp>)
     ensures
         rule_ok(op, *a, *b, r, mode),
 {
@@ -286,7 +309,11 @@ pub fn rule_identity(op: BinOp, a: &Exp, b: &Exp, mode: Mode) -> (r: Option<Exp>
             lemma_keeps_exp_operands(op, *a, *b);
         }
         Some(copy_exp(b))
-    } else if mul && (a_zero || b_zero) && is_total(a, mode) && is_total(b, mode) {
+    } else if mul
+        && (a_zero || b_zero)
+        && is_total(a, mode)
+        && is_total(b, mode)
+    {
         // x * 0, 0 * x
         proof {
             lemma_zero(op, *a, *b, mode);
@@ -303,7 +330,8 @@ pub fn rule_identity(op: BinOp, a: &Exp, b: &Exp, mode: Mode) -> (r: Option<Exp>
             Some(Exp::Const(0))
         } else {
             // x rel x
-            let v: i64 = if matches!(op, BinOp::Le | BinOp::Eq) { 1 } else { 0 };
+            let v: i64 =
+                if matches!(op, BinOp::Le | BinOp::Eq) { 1 } else { 0 };
             proof {
                 lemma_rel_self(op, *a, mode, v);
                 lemma_keeps_exp_const(mk_bin(op, *a, *b), v);
@@ -320,7 +348,11 @@ pub fn rule_identity(op: BinOp, a: &Exp, b: &Exp, mode: Mode) -> (r: Option<Exp>
 proof fn lemma_reassoc_size(x: Exp, c1: i64, c2: i64, c: i64)
     ensures
         size_e(mk_bin(BinOp::Add, x, Exp::Const(c))) < size_e(
-            mk_bin(BinOp::Add, mk_bin(BinOp::Add, x, Exp::Const(c1)), Exp::Const(c2)),
+            mk_bin(
+                BinOp::Add,
+                mk_bin(BinOp::Add, x, Exp::Const(c1)),
+                Exp::Const(c2),
+            ),
         ),
 {
     reveal_with_fuel(size_e, 3);
@@ -337,12 +369,20 @@ proof fn lemma_reassoc(x: Exp, c1: i64, c2: i64, c: i64, mode: Mode)
         c as int == c1 as int + c2 as int,
     ensures
         exp_equiv(
-            mk_bin(BinOp::Add, mk_bin(BinOp::Add, x, Exp::Const(c1)), Exp::Const(c2)),
+            mk_bin(
+                BinOp::Add,
+                mk_bin(BinOp::Add, x, Exp::Const(c1)),
+                Exp::Const(c2),
+            ),
             mk_bin(BinOp::Add, x, Exp::Const(c)),
             mode,
         ),
         size_e(mk_bin(BinOp::Add, x, Exp::Const(c))) < size_e(
-            mk_bin(BinOp::Add, mk_bin(BinOp::Add, x, Exp::Const(c1)), Exp::Const(c2)),
+            mk_bin(
+                BinOp::Add,
+                mk_bin(BinOp::Add, x, Exp::Const(c1)),
+                Exp::Const(c2),
+            ),
         ),
 {
     lemma_reassoc_size(x, c1, c2, c);
@@ -356,7 +396,8 @@ proof fn lemma_reassoc(x: Exp, c1: i64, c2: i64, c: i64, mode: Mode)
     let inner = mk_bin(BinOp::Add, x, k1);
     let orig = mk_bin(BinOp::Add, inner, k2);
     let new = mk_bin(BinOp::Add, x, k);
-    assert forall|env: Env| #[trigger] eval(new, env, mode) == eval(orig, env, mode) by {
+    assert forall|env: Env| #[trigger] eval(new, env, mode)
+        == eval(orig, env, mode) by {
         assert(eval(k1, env, mode) == Ev::Val(c1 as int));
         assert(eval(k2, env, mode) == Ev::Val(c2 as int));
         assert(eval(k, env, mode) == Ev::Val(c as int));
@@ -385,17 +426,30 @@ pub fn rule_reassoc(op: BinOp, a: &Exp, b: &Exp, mode: Mode) -> (r: Option<Exp>)
     if !matches!(mode.overflow, Overflow::Wrap) {
         return None;
     }
-    if let (BinOp::Add, Exp::BinOp(BinOp::Add, x, c1), Exp::Const(c2)) = (op, a, b) {
+    if let (BinOp::Add, Exp::BinOp(BinOp::Add, x, c1), Exp::Const(c2)) = (
+        op,
+        a,
+        b,
+    ) {
         if let Exp::Const(c1) = &**c1 {
             let c = (*c1 as i128) + (*c2 as i128);
-            if fits(*c1, mode.width) && fits(*c2, mode.width) && fits_wide(c, mode.width) {
+            if fits(*c1, mode.width)
+                && fits(*c2, mode.width)
+                && fits_wide(c, mode.width)
+            {
                 let c = c as i64;
                 proof {
                     lemma_reassoc(**x, *c1, *c2, c, mode);
                     lemma_keeps_exp_reassoc(**x, *c1, *c2, c);
                     assert(*a == mk_bin(BinOp::Add, **x, Exp::Const(*c1)));
                 }
-                return Some(Exp::BinOp(BinOp::Add, Box::new(copy_exp(x)), Box::new(Exp::Const(c))));
+                return Some(
+                    Exp::BinOp(
+                        BinOp::Add,
+                        Box::new(copy_exp(x)),
+                        Box::new(Exp::Const(c)),
+                    ),
+                );
             }
         }
     }

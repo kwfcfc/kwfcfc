@@ -5,13 +5,13 @@
 //! the checker on what lowering would produce for Tiger code, and on
 //! programs that break one rule each.
 use tiger_opt::ir::{
-    Addr, Alloc, Arg, BinOp, Dst, Exp, Fun, Lib, PExp, Prog, Rt, Stm, Sys,
-    args_of,
+    args_of, Addr, Alloc, Arg, BinOp, Dst, Exp, Fun, Lib, PExp, Prog, Rt, Stm,
+    Sys,
 };
 use tiger_opt::pipeline::Pass;
 use tiger_opt::prog::optimize_prog;
 use tiger_opt::sem::{Mode, Overflow, Width};
-use tiger_opt::shape::{Cert, FunTys, Shape, Ty, check_shapes};
+use tiger_opt::shape::{check_shapes, Cert, FunTys, Shape, Ty};
 use tiger_opt::tiger::{mk_gt, mk_ptr_ne};
 
 // ----- constructors --------------------------------------------------------
@@ -104,8 +104,19 @@ fn new_array(x: u32, n: i64, v: Arg) -> Stm {
 /// the types `g`.
 fn main_ok(shapes: Vec<Shape>, g: Vec<Ty>, s: Stm) -> bool {
     let strs = vec![b"a".to_vec(), b"b".to_vec()];
-    let p = Prog { strs, funs: vec![], main: s };
-    check_shapes(&p, &Cert { shapes, funs: vec![], main: g })
+    let p = Prog {
+        strs,
+        funs: vec![],
+        main: s,
+    };
+    check_shapes(
+        &p,
+        &Cert {
+            shapes,
+            funs: vec![],
+            main: g,
+        },
+    )
 }
 
 // ----- records, arrays and nil ---------------------------------------------
@@ -194,9 +205,8 @@ fn nil_has_the_record_types_only() {
 #[test]
 fn pointers_are_compared_within_one_type() {
     // two record types with the same fields, and an array type
-    let shapes = || {
-        vec![record(vec![Ty::Int]), record(vec![Ty::Int]), array(Ty::Int)]
-    };
+    let shapes =
+        || vec![record(vec![Ty::Int]), record(vec![Ty::Int]), array(Ty::Int)];
     let (a, b, ints) = (Ty::Ref(0), Ty::Ref(1), Ty::Ref(2));
     let g = vec![a, a, b, ints, ints, Ty::Str, Ty::Str];
     let ok = |e: Exp| main_ok(shapes(), g.clone(), mv(0, e));
@@ -252,7 +262,14 @@ fn id(params: Vec<Ty>, result: Ty) -> (Fun, FunTys) {
         body: Stm::Nop,
         result: ptr(pt(0)),
     };
-    (fun, FunTys { params, ptrs: vec![Ty::Ref(0)], result })
+    (
+        fun,
+        FunTys {
+            params,
+            ptrs: vec![Ty::Ref(0)],
+            result,
+        },
+    )
 }
 
 /// Two record types with the same fields, the function `fun`, and `main`
@@ -260,9 +277,20 @@ fn id(params: Vec<Ty>, result: Ty) -> (Fun, FunTys) {
 fn with_fun(f: (Fun, FunTys), main: Stm) -> bool {
     let shapes = vec![record(vec![Ty::Int]), record(vec![Ty::Int])];
     let (fun, ft) = f;
-    let p = Prog { strs: vec![], funs: vec![fun], main };
+    let p = Prog {
+        strs: vec![],
+        funs: vec![fun],
+        main,
+    };
     let g = vec![Ty::Ref(0), Ty::Ref(1)];
-    check_shapes(&p, &Cert { shapes, funs: vec![ft], main: g })
+    check_shapes(
+        &p,
+        &Cert {
+            shapes,
+            funs: vec![ft],
+            main: g,
+        },
+    )
 }
 
 #[test]
@@ -290,9 +318,20 @@ fn calls_follow_the_types_of_the_function() {
 #[test]
 fn the_certificate_covers_every_function_and_temporary() {
     let (fun, _) = id(vec![Ty::Ref(0)], Ty::Ref(0));
-    let p = Prog { strs: vec![], funs: vec![fun], main: Stm::Nop };
+    let p = Prog {
+        strs: vec![],
+        funs: vec![fun],
+        main: Stm::Nop,
+    };
     let shapes = vec![record(vec![Ty::Int])];
-    assert!(!check_shapes(&p, &Cert { shapes, funs: vec![], main: vec![] }));
+    assert!(!check_shapes(
+        &p,
+        &Cert {
+            shapes,
+            funs: vec![],
+            main: vec![]
+        }
+    ));
     // a pointer temporary without a type, or with the type `int`
     let ok = |g: Vec<Ty>| main_ok(list(), g, pmv(1, nil()));
     assert!(ok(vec![Ty::Int, Ty::Ref(0)]));
@@ -325,8 +364,11 @@ fn lists(swap: bool) -> (Prog, Cert) {
         body: new_record(1, vec![int(t(0)), ptr(pt(0))]),
         result: ptr(pt(1)),
     };
-    let cons_tys =
-        FunTys { params: vec![Ty::Int, l], ptrs: vec![l, l], result: l };
+    let cons_tys = FunTys {
+        params: vec![Ty::Int, l],
+        ptrs: vec![l, l],
+        result: l,
+    };
     let hd = load(field(pt(0), 0));
     let step = block(vec![
         mv(0, Exp::BinOp(BinOp::Add, Box::new(t(0)), Box::new(hd))),
@@ -340,7 +382,11 @@ fn lists(swap: bool) -> (Prog, Cert) {
         ]),
         result: int(t(0)),
     };
-    let sum_tys = FunTys { params: vec![l], ptrs: vec![l], result: Ty::Int };
+    let sum_tys = FunTys {
+        params: vec![l],
+        ptrs: vec![l],
+        result: Ty::Int,
+    };
     let inner = if swap {
         vec![ptr(nil()), int(c(2))]
     } else {
@@ -355,10 +401,18 @@ fn lists(swap: bool) -> (Prog, Cert) {
         call(into(0), 1, vec![ptr(pload(elem(pt(0), c(0))))]),
         Stm::If(mk_gt(t(0), c(2)), Box::new(print), Box::new(Stm::Nop)),
     ]);
-    let p = Prog { strs: vec![b"big\n".to_vec()], funs: vec![cons, sum], main };
+    let p = Prog {
+        strs: vec![b"big\n".to_vec()],
+        funs: vec![cons, sum],
+        main,
+    };
     let shapes = vec![record(vec![Ty::Int, l]), array(l)];
     let funs = vec![cons_tys, sum_tys];
-    let cert = Cert { shapes, funs, main: vec![ls, l, l] };
+    let cert = Cert {
+        shapes,
+        funs,
+        main: vec![ls, l, l],
+    };
     (p, cert)
 }
 

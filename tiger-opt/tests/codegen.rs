@@ -149,7 +149,11 @@ fn run_llvm(is: &[Instr], st: &mut State, m: Mode) -> Result<(), LlvmEnd> {
                 st.regs.insert(d, t as i64);
             }
             Instr::Select(d, c, a, b) => {
-                let v = if val(st, c) != 0 { val(st, a) } else { val(st, b) };
+                let v = if val(st, c) != 0 {
+                    val(st, a)
+                } else {
+                    val(st, b)
+                };
                 st.regs.insert(d, v as i64);
             }
             Instr::Guard(c, f) => {
@@ -181,11 +185,28 @@ impl Rng {
     }
 }
 
-const OPS: [BinOp; 8] =
-    [BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::Div, BinOp::Lt, BinOp::Le, BinOp::Eq, BinOp::Ne];
+const OPS: [BinOp; 8] = [
+    BinOp::Add,
+    BinOp::Sub,
+    BinOp::Mul,
+    BinOp::Div,
+    BinOp::Lt,
+    BinOp::Le,
+    BinOp::Eq,
+    BinOp::Ne,
+];
 
-const VALUES: [i64; 9] =
-    [0, 1, -1, 2, 7, i64::MAX, i64::MIN, i32::MAX as i64, i32::MIN as i64];
+const VALUES: [i64; 9] = [
+    0,
+    1,
+    -1,
+    2,
+    7,
+    i64::MAX,
+    i64::MIN,
+    i32::MAX as i64,
+    i32::MIN as i64,
+];
 
 fn gen_exp(r: &mut Rng, depth: u32) -> Exp {
     match if depth == 0 { r.below(2) } else { r.below(4) } {
@@ -209,24 +230,47 @@ fn gen_stm(r: &mut Rng, depth: u32) -> Stm {
     match if depth == 0 { r.below(2) } else { r.below(3) } {
         0 => Stm::Move(r.below(4) as u32, gen_exp(r, 3)),
         1 => Stm::Nop,
-        _ => Stm::Seq(Box::new(gen_stm(r, depth - 1)), Box::new(gen_stm(r, depth - 1))),
+        _ => Stm::Seq(
+            Box::new(gen_stm(r, depth - 1)),
+            Box::new(gen_stm(r, depth - 1)),
+        ),
     }
 }
 
 const MODES: [Mode; 4] = [
-    Mode { width: Width::W64, overflow: Overflow::Wrap },
-    Mode { width: Width::W64, overflow: Overflow::Trap },
-    Mode { width: Width::W32, overflow: Overflow::Wrap },
-    Mode { width: Width::W32, overflow: Overflow::Trap },
+    Mode {
+        width: Width::W64,
+        overflow: Overflow::Wrap,
+    },
+    Mode {
+        width: Width::W64,
+        overflow: Overflow::Trap,
+    },
+    Mode {
+        width: Width::W32,
+        overflow: Overflow::Wrap,
+    },
+    Mode {
+        width: Width::W32,
+        overflow: Overflow::Trap,
+    },
 ];
 
 #[test]
 fn min_div_minus_one_never_reaches_sdiv() {
     for m in MODES {
-        let min = if bits(m) == 32 { i32::MIN as i64 } else { i64::MIN };
+        let min = if bits(m) == 32 {
+            i32::MIN as i64
+        } else {
+            i64::MIN
+        };
         let s = Stm::Move(
             0,
-            Exp::BinOp(BinOp::Div, Box::new(Exp::Temp(1)), Box::new(Exp::Const(-1))),
+            Exp::BinOp(
+                BinOp::Div,
+                Box::new(Exp::Temp(1)),
+                Box::new(Exp::Const(-1)),
+            ),
         );
         let block = compile_block(&s, m).unwrap();
         let mut st = State::default();
@@ -237,7 +281,9 @@ fn min_div_minus_one_never_reaches_sdiv() {
                 assert_eq!(got, Ok(()));
                 assert_eq!(read(&st, 0, m), min as i128);
             }
-            Overflow::Trap => assert_eq!(got, Err(LlvmEnd::Fault(Fault::Overflow))),
+            Overflow::Trap => {
+                assert_eq!(got, Err(LlvmEnd::Fault(Fault::Overflow)))
+            }
         }
     }
 }
@@ -265,7 +311,11 @@ fn random_blocks_match_the_ir() {
                     assert_eq!(got, Ok(()), "{m:?} {s:?}");
                     // the program's temporaries agree
                     for t in 0..block.base {
-                        assert_eq!(read(&ir, t, m), read(&ll, t, m), "{m:?} {s:?}");
+                        assert_eq!(
+                            read(&ir, t, m),
+                            read(&ll, t, m),
+                            "{m:?} {s:?}"
+                        );
                     }
                 }
                 Err(f) => {
@@ -358,7 +408,11 @@ fn run_graph(
                     Opd::Reg(r) => read(st, r, m),
                     Opd::Imm(i) => wrap(i as i128, m),
                 };
-                if v != 0 { t } else { e }
+                if v != 0 {
+                    t
+                } else {
+                    e
+                }
             }
         };
         if left == 0 {
@@ -505,5 +559,8 @@ fn random_graphs_match_the_ir() {
         }
     }
     let counts = format!("{finished} ended, {faults} faults, {timeouts} not");
-    assert!(finished > 4000 && faults > 500 && timeouts > 200, "{counts}");
+    assert!(
+        finished > 4000 && faults > 500 && timeouts > 200,
+        "{counts}"
+    );
 }

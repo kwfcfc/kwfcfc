@@ -1,18 +1,18 @@
 //! Running passes in sequence.
 //!
 //! `run_pipeline` returns the program after every pass, and proves that each
-//! step is equivalent to the previous one, that every intermediate program is equivalent to
-//! the input, and that code size stays within the product of the per-pass
-//! growth factors.
+//! step is equivalent to the previous one, that every intermediate program is
+//! equivalent to the input, and that code size stays within the product of the
+//! per-pass growth factors.
 use crate::fold::*;
 use crate::ir::*;
 #[allow(unused_imports)] // used only in specifications and proofs
 use crate::refine::*;
 use crate::sem::*;
-use crate::simplify::*;
-use crate::unroll::*;
 #[allow(unused_imports)] // used only in specifications and proofs
 use crate::shape::*;
+use crate::simplify::*;
+use crate::unroll::*;
 #[allow(unused_imports)] // used only in specifications and proofs
 use crate::wf::*;
 use vstd::prelude::*;
@@ -88,7 +88,12 @@ pub fn run_pass(pass: Pass, s: Stm, mode: Mode) -> (r: Stm)
 /// Step `i` of a trace is correct: it is equivalent to its predecessor,
 /// keeps its well-formedness and types, and grows it by at most the
 /// pass's factor.
-pub open spec fn step_ok(passes: Seq<Pass>, trace: Seq<Stm>, i: int, mode: Mode) -> bool {
+pub open spec fn step_ok(
+    passes: Seq<Pass>,
+    trace: Seq<Stm>,
+    i: int,
+    mode: Mode,
+) -> bool {
     &&& equiv(trace[i], trace[i + 1], mode)
     &&& keeps_wf(trace[i], trace[i + 1])
     &&& keeps_shapes(trace[i], trace[i + 1])
@@ -96,7 +101,12 @@ pub open spec fn step_ok(passes: Seq<Pass>, trace: Seq<Stm>, i: int, mode: Mode)
 }
 
 /// The first `i` passes together are correct.
-pub open spec fn prefix_ok(passes: Seq<Pass>, trace: Seq<Stm>, i: int, mode: Mode) -> bool {
+pub open spec fn prefix_ok(
+    passes: Seq<Pass>,
+    trace: Seq<Stm>,
+    i: int,
+    mode: Mode,
+) -> bool {
     &&& equiv(trace[0], trace[i], mode)
     &&& keeps_wf(trace[0], trace[i])
     &&& keeps_shapes(trace[0], trace[i])
@@ -110,9 +120,11 @@ pub fn run_pipeline(passes: &Vec<Pass>, s: Stm, mode: Mode) -> (trace: Vec<Stm>)
         trace.len() == passes.len() + 1,
         trace[0] == s,
         // every step is correct ...
-        forall|i: int| 0 <= i < passes.len() ==> #[trigger] step_ok(passes@, trace@, i, mode),
+        forall|i: int| 0 <= i < passes.len()
+            ==> #[trigger] step_ok(passes@, trace@, i, mode),
         // ... hence so is every prefix of the pipeline
-        forall|i: int| 0 <= i < trace.len() ==> #[trigger] prefix_ok(passes@, trace@, i, mode),
+        forall|i: int| 0 <= i < trace.len()
+            ==> #[trigger] prefix_ok(passes@, trace@, i, mode),
 {
     let ghost s0 = s;
     let mut trace: Vec<Stm> = Vec::new();
@@ -134,8 +146,10 @@ pub fn run_pipeline(passes: &Vec<Pass>, s: Stm, mode: Mode) -> (trace: Vec<Stm>)
             trace.len() == i + 1,
             trace[0] == s0,
             cur == trace[i as int],
-            forall|j: int| 0 <= j < i ==> #[trigger] step_ok(passes@, trace@, j, mode),
-            forall|j: int| 0 <= j <= i ==> #[trigger] prefix_ok(passes@, trace@, j, mode),
+            forall|j: int| 0 <= j < i
+                ==> #[trigger] step_ok(passes@, trace@, j, mode),
+            forall|j: int| 0 <= j <= i
+                ==> #[trigger] prefix_ok(passes@, trace@, j, mode),
         decreases passes.len() - i,
     {
         let ghost prev = cur;

@@ -87,8 +87,17 @@ pub fn fold_stm(s: Stm, mode: Mode) -> (r: Stm)
             if matches!(a2, Stm::Nop) {
                 proof {
                     lemma_seq_nop_left(b2, mode);
-                    lemma_lockstep_trans(Stm::Seq(Box::new(a0), Box::new(b0)), mid, b2, mode);
-                    lemma_keeps_trans(Stm::Seq(Box::new(a0), Box::new(b0)), mid, b2);
+                    lemma_lockstep_trans(
+                        Stm::Seq(Box::new(a0), Box::new(b0)),
+                        mid,
+                        b2,
+                        mode,
+                    );
+                    lemma_keeps_trans(
+                        Stm::Seq(Box::new(a0), Box::new(b0)),
+                        mid,
+                        b2,
+                    );
                     lemma_keeps_shapes_trans(
                         Stm::Seq(Box::new(a0), Box::new(b0)),
                         mid,
@@ -99,8 +108,17 @@ pub fn fold_stm(s: Stm, mode: Mode) -> (r: Stm)
             } else if matches!(b2, Stm::Nop) {
                 proof {
                     lemma_seq_nop_right(a2, mode);
-                    lemma_lockstep_trans(Stm::Seq(Box::new(a0), Box::new(b0)), mid, a2, mode);
-                    lemma_keeps_trans(Stm::Seq(Box::new(a0), Box::new(b0)), mid, a2);
+                    lemma_lockstep_trans(
+                        Stm::Seq(Box::new(a0), Box::new(b0)),
+                        mid,
+                        a2,
+                        mode,
+                    );
+                    lemma_keeps_trans(
+                        Stm::Seq(Box::new(a0), Box::new(b0)),
+                        mid,
+                        a2,
+                    );
                     lemma_keeps_shapes_trans(
                         Stm::Seq(Box::new(a0), Box::new(b0)),
                         mid,

@@ -840,7 +840,13 @@ pub open spec fn rt_exec(
 
 // ----- statements -----------------------------------------------------------
 
-pub open spec fn exec(s: Stm, env: Env, fuel: nat, mode: Mode, fs: Seq<Fun>) -> Outcome
+pub open spec fn exec(
+    s: Stm,
+    env: Env,
+    fuel: nat,
+    mode: Mode,
+    fs: Seq<Fun>,
+) -> Outcome
     decreases fuel, s,
 {
     match s {
@@ -884,7 +890,8 @@ pub open spec fn exec(s: Stm, env: Env, fuel: nat, mode: Mode, fs: Seq<Fun>) -> 
                 Outcome::Timeout(env.world)
             } else {
                 match exec(*b, env, (fuel - 1) as nat, mode, fs) {
-                    Outcome::Done(env1) => exec(s, env1, (fuel - 1) as nat, mode, fs),
+                    Outcome::Done(env1) =>
+                        exec(s, env1, (fuel - 1) as nat, mode, fs),
                     // `Break(0)` ends this loop; others go on outwards
                     Outcome::Break(n, env1) => if n == 0 {
                         Outcome::Done(env1)
@@ -904,10 +911,17 @@ pub open spec fn exec(s: Stm, env: Env, fuel: nat, mode: Mode, fs: Seq<Fun>) -> 
                 Outcome::Timeout(env.world)
             } else {
                 let fun = fs[k as int];
-                match exec(fun.body, entry(fun, vs, env), (fuel - 1) as nat, mode, fs) {
+                match exec(
+                    fun.body,
+                    entry(fun, vs, env),
+                    (fuel - 1) as nat,
+                    mode,
+                    fs,
+                ) {
                     Outcome::Done(env1) => returned(fun, env, d, env1, mode),
                     // no `break` leaves the body of a well-formed program
-                    Outcome::Break(_, env1) => returned(fun, env, d, env1, mode),
+                    Outcome::Break(_, env1) =>
+                        returned(fun, env, d, env1, mode),
                     o => o,
                 }
             },
@@ -928,7 +942,9 @@ pub proof fn lemma_set_temp(env: Env, t: Temp, v: int, w: Width)
         i64::MIN <= v <= i64::MAX,
     ensures
         read_temp(set_temp(env, t, v), t, w) == wrap(v, w),
-        forall|r: Temp| r != t ==> #[trigger] read_temp(set_temp(env, t, v), r, w) == read_temp(env, r, w),
+        forall|r: Temp| r != t
+            ==> #[trigger] read_temp(set_temp(env, t, v), r, w)
+                == read_temp(env, r, w),
         set_temp(env, t, v).mem == env.mem,
 {
     reveal(set_temp);
@@ -1119,7 +1135,8 @@ pub open spec fn total(e: Exp, mode: Mode) -> bool
     match e {
         Exp::Const(_) => true,
         Exp::Temp(_) => true,
-        Exp::BinOp(op, a, b) => op_total(op, mode) && total(*a, mode) && total(*b, mode),
+        Exp::BinOp(op, a, b) =>
+            op_total(op, mode) && total(*a, mode) && total(*b, mode),
         Exp::Load(_) => false,
         Exp::PtrEq(p, q) => ptotal(*p) && ptotal(*q),
     }
@@ -1142,7 +1159,8 @@ pub fn is_total(e: &Exp, mode: Mode) -> (r: bool)
         Exp::Temp(_) => true,
         Exp::BinOp(op, a, b) => {
             let op_ok = match op {
-                BinOp::Add | BinOp::Sub | BinOp::Mul => matches!(mode.overflow, Overflow::Wrap),
+                BinOp::Add | BinOp::Sub | BinOp::Mul =>
+                    matches!(mode.overflow, Overflow::Wrap),
                 BinOp::Div => false,
                 _ => true,
             };
@@ -1178,7 +1196,10 @@ pub proof fn lemma_wrap_id(v: int, w: Width)
     ensures
         wrap(v, w) == v,
 {
-    vstd::arithmetic::div_mod::lemma_small_mod((v - min_int(w)) as nat, modulus(w) as nat);
+    vstd::arithmetic::div_mod::lemma_small_mod(
+        (v - min_int(w)) as nat,
+        modulus(w) as nat,
+    );
 }
 
 /// With wrapping overflow, `finish` is `wrap`.
@@ -1259,11 +1280,19 @@ pub open spec fn end_env(o: Outcome) -> Option<Env> {
 }
 
 /// A statement that does not assign `t` leaves it as it was.
-pub proof fn lemma_no_write(s: Stm, t: Temp, env: Env, fuel: nat, mode: Mode, fs: Seq<Fun>)
+pub proof fn lemma_no_write(
+    s: Stm,
+    t: Temp,
+    env: Env,
+    fuel: nat,
+    mode: Mode,
+    fs: Seq<Fun>,
+)
     requires
         !writes(s, t),
     ensures
-        end_env(exec(s, env, fuel, mode, fs)) matches Some(env2) ==> read_temp(env2, t, mode.width)
+        end_env(exec(s, env, fuel, mode, fs)) matches Some(env2)
+            ==> read_temp(env2, t, mode.width)
             == read_temp(env, t, mode.width),
     decreases fuel, s,
 {
@@ -1324,7 +1353,13 @@ pub proof fn lemma_no_write(s: Stm, t: Temp, env: Env, fuel: nat, mode: Mode, fs
 
 /// A run never takes back events: it ends with the events it started with,
 /// and maybe more.
-pub proof fn lemma_events_grow(s: Stm, env: Env, fuel: nat, mode: Mode, fs: Seq<Fun>)
+pub proof fn lemma_events_grow(
+    s: Stm,
+    env: Env,
+    fuel: nat,
+    mode: Mode,
+    fs: Seq<Fun>,
+)
     ensures
         prefix(env.world.events, events_of(exec(s, env, fuel, mode, fs))),
     decreases fuel, s,
@@ -1340,7 +1375,11 @@ pub proof fn lemma_events_grow(s: Stm, env: Env, fuel: nat, mode: Mode, fs: Seq<
             lemma_events_grow(*a, env, fuel, mode, fs);
             if let Outcome::Done(env1) = exec(*a, env, fuel, mode, fs) {
                 lemma_events_grow(*b, env1, fuel, mode, fs);
-                lemma_prefix_trans(ev, env1.world.events, events_of(exec(*b, env1, fuel, mode, fs)));
+                lemma_prefix_trans(
+                    ev,
+                    env1.world.events,
+                    events_of(exec(*b, env1, fuel, mode, fs)),
+                );
             }
         },
         Stm::If(_, a, b) => {
@@ -1353,7 +1392,11 @@ pub proof fn lemma_events_grow(s: Stm, env: Env, fuel: nat, mode: Mode, fs: Seq<
                 lemma_events_grow(*b, env, f1, mode, fs);
                 if let Outcome::Done(env1) = exec(*b, env, f1, mode, fs) {
                     lemma_events_grow(s, env1, f1, mode, fs);
-                    lemma_prefix_trans(ev, env1.world.events, events_of(exec(s, env1, f1, mode, fs)));
+                    lemma_prefix_trans(
+                        ev,
+                        env1.world.events,
+                        events_of(exec(s, env1, f1, mode, fs)),
+                    );
                 }
             }
         },
@@ -1363,8 +1406,16 @@ pub proof fn lemma_events_grow(s: Stm, env: Env, fuel: nat, mode: Mode, fs: Seq<
                     let fun = fs[k as int];
                     let env0 = entry(fun, vs, env);
                     lemma_entry_world(fun, vs, env);
-                    lemma_events_grow(fun.body, env0, (fuel - 1) as nat, mode, fs);
-                    if let Some(env1) = end_env(exec(fun.body, env0, (fuel - 1) as nat, mode, fs)) {
+                    lemma_events_grow(
+                        fun.body,
+                        env0,
+                        (fuel - 1) as nat,
+                        mode,
+                        fs,
+                    );
+                    if let Some(env1) = end_env(
+                        exec(fun.body, env0, (fuel - 1) as nat, mode, fs),
+                    ) {
                         if let VEv::Val(v) = eval_arg(fun.result, env1, mode) {
                             let back = after(env, env1.mem, env1.world);
                             lemma_give(back, d, Some(v));
@@ -1384,7 +1435,14 @@ pub proof fn lemma_events_grow(s: Stm, env: Env, fuel: nat, mode: Mode, fs: Seq<
 
 /// More fuel never loses progress: a finished run stays the same, and a run
 /// that ran out of fuel gets at least as far.
-pub proof fn lemma_exec_mono(s: Stm, env: Env, f1: nat, f2: nat, mode: Mode, fs: Seq<Fun>)
+pub proof fn lemma_exec_mono(
+    s: Stm,
+    env: Env,
+    f1: nat,
+    f2: nat,
+    mode: Mode,
+    fs: Seq<Fun>,
+)
     requires
         f1 <= f2,
     ensures
@@ -1395,12 +1453,17 @@ pub proof fn lemma_exec_mono(s: Stm, env: Env, f1: nat, f2: nat, mode: Mode, fs:
         Stm::Seq(a, b) => {
             lemma_exec_mono(*a, env, f1, f2, mode, fs);
             match exec(*a, env, f1, mode, fs) {
-                Outcome::Done(env1) => lemma_exec_mono(*b, env1, f1, f2, mode, fs),
+                Outcome::Done(env1) =>
+                    lemma_exec_mono(*b, env1, f1, f2, mode, fs),
                 Outcome::Timeout(w) => {
                     // the rest after `a` only adds events
                     if let Outcome::Done(env2) = exec(*a, env, f2, mode, fs) {
                         lemma_events_grow(*b, env2, f2, mode, fs);
-                        lemma_prefix_trans(w.events, env2.world.events, events_of(exec(*b, env2, f2, mode, fs)));
+                        lemma_prefix_trans(
+                            w.events,
+                            env2.world.events,
+                            events_of(exec(*b, env2, f2, mode, fs)),
+                        );
                     }
                 },
                 _ => {},
@@ -1418,10 +1481,17 @@ pub proof fn lemma_exec_mono(s: Stm, env: Env, f1: nat, f2: nat, mode: Mode, fs:
                         let (g1, g2) = ((f1 - 1) as nat, (f2 - 1) as nat);
                         lemma_exec_mono(*b, env, g1, g2, mode, fs);
                         match exec(*b, env, g1, mode, fs) {
-                            Outcome::Done(env1) => lemma_exec_mono(s, env1, g1, g2, mode, fs),
+                            Outcome::Done(env1) =>
+                                lemma_exec_mono(s, env1, g1, g2, mode, fs),
                             Outcome::Timeout(w) => {
                                 // the rest of the loop only adds events
-                                if let Outcome::Done(env2) = exec(*b, env, g2, mode, fs) {
+                                if let Outcome::Done(env2) = exec(
+                                    *b,
+                                    env,
+                                    g2,
+                                    mode,
+                                    fs,
+                                ) {
                                     lemma_events_grow(s, env2, g2, mode, fs);
                                     lemma_prefix_trans(
                                         w.events,
@@ -1444,9 +1514,17 @@ pub proof fn lemma_exec_mono(s: Stm, env: Env, f1: nat, f2: nat, mode: Mode, fs:
                     let env0 = entry(fun, vs, env);
                     let (g1, g2) = ((f1 - 1) as nat, (f2 - 1) as nat);
                     lemma_exec_mono(fun.body, env0, g1, g2, mode, fs);
-                    if let Outcome::Timeout(w) = exec(fun.body, env0, g1, mode, fs) {
+                    if let Outcome::Timeout(w) = exec(
+                        fun.body,
+                        env0,
+                        g1,
+                        mode,
+                        fs,
+                    ) {
                         // returning only adds the callee's events
-                        if let Some(env2) = end_env(exec(fun.body, env0, g2, mode, fs)) {
+                        if let Some(env2) = end_env(
+                            exec(fun.body, env0, g2, mode, fs),
+                        ) {
                             let r = eval_arg(fun.result, env2, mode);
                             if let VEv::Val(v) = r {
                                 let back = after(env, env2.mem, env2.world);
