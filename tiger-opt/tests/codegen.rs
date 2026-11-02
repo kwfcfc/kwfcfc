@@ -1,18 +1,19 @@
 //! Executable checks of code generation: straight-line blocks, and
 //! control-flow graphs of structured statements.  Code generation does not
-//! handle memory yet, so the programs only use integer temporaries.
+//! handle memory yet, so the programs use integer and pointer temporaries,
+//! `nil` and string literals, but no loads or stores.
 //!
 //! The proofs cover `codegen` and `cfg` against the LLVM model in
 //! `src/lir.rs`.  This test runs generated code on an independent
 //! interpreter written from the LLVM Language Reference (wrapping
 //! `add`/`sub`/`mul`, the `*.with.overflow` intrinsics, `sdiv` and its
-//! undefined cases, `icmp`, `select`, `br`, `ret`), and compares the
-//! result with a direct interpreter of the IR.
+//! undefined cases, `icmp` on integers and on pointers, `select`, `br`,
+//! `ret`), and compares the result with a direct interpreter of the IR.
 use std::collections::HashMap;
 use tiger_opt::cfg::compile_body;
 use tiger_opt::codegen::compile_block;
-use tiger_opt::ir::{BinOp, Exp, Stm};
-use tiger_opt::lir::{Arith, BasicBlock, Instr, Opd, Pred, Term};
+use tiger_opt::ir::{BinOp, Exp, PExp, Stm};
+use tiger_opt::lir::{Arith, BasicBlock, Instr, Opd, POpd, Pred, Term};
 use tiger_opt::sem::{Fault, Mode, Overflow, Width};
 
 fn bits(m: Mode) -> u32 {
@@ -31,13 +32,34 @@ fn wrap(v: i128, m: Mode) -> i128 {
 #[derive(Clone, Debug, PartialEq, Default)]
 struct State {
     regs: HashMap<u32, i64>,
+    /// Pointer temporaries (the IR) or `ptr` slots (LLVM), as addresses:
+    /// `0` is `nil` or `null`, and `literal(k)` is string literal `k`.
+    ptrs: HashMap<u32, u64>,
 }
 
 fn read(st: &State, r: u32, m: Mode) -> i128 {
     wrap(*st.regs.get(&r).unwrap_or(&0) as i128, m)
 }
 
+fn read_ptr(st: &State, r: u32) -> u64 {
+    *st.ptrs.get(&r).unwrap_or(&0)
+}
+
+/// The address of string literal `k`: in LLVM, of its global constant.
+fn literal(k: u32) -> u64 {
+    0x1000 + 0x10 * k as u64
+}
+
 // ----- the IR, directly ------------------------------------------------------
+
+fn peval(p: &PExp, st: &State) -> u64 {
+    match p {
+        PExp::Nil => 0,
+        PExp::Temp(x) => read_ptr(st, *x),
+        PExp::Str(k) => literal(*k),
+        PExp::Load(_) => unreachable!("memory is not compiled"),
+    }
+}
 
 fn eval(e: &Exp, st: &State, m: Mode) -> Result<i128, Fault> {
     let fin = |v: i128| {
@@ -67,7 +89,8 @@ fn eval(e: &Exp, st: &State, m: Mode) -> Result<i128, Fault> {
                 BinOp::Ne => (x != y) as i128,
             }
         }
-        _ => unreachable!("memory is not compiled"),
+        Exp::PtrEq(p, q) => (peval(p, st) == peval(q, st)) as i128,
+        Exp::Load(_) => unreachable!("memory is not compiled"),
     })
 }
 
@@ -77,6 +100,10 @@ fn exec(s: &Stm, st: &mut State, m: Mode) -> Result<(), Fault> {
         Stm::Move(t, e) => {
             let v = eval(e, st, m)?;
             st.regs.insert(*t, v as i64);
+        }
+        Stm::PMove(x, p) => {
+            let v = peval(p, st);
+            st.ptrs.insert(*x, v);
         }
         Stm::Seq(a, b) => {
             exec(a, st, m)?;
@@ -100,6 +127,12 @@ fn run_llvm(is: &[Instr], st: &mut State, m: Mode) -> Result<(), LlvmEnd> {
         Opd::Reg(r) => read(st, r, m),
         // an iW constant
         Opd::Imm(c) => wrap(c as i128, m),
+    };
+    let pval = |st: &State, o: POpd| match o {
+        POpd::Reg(r) => read_ptr(st, r),
+        POpd::Null => 0,
+        // the address of the literal's global constant
+        POpd::Str(k) => literal(k),
     };
     let min = -(1i128 << (bits(m) - 1));
     for i in is {
@@ -161,9 +194,16 @@ fn run_llvm(is: &[Instr], st: &mut State, m: Mode) -> Result<(), LlvmEnd> {
                     return Err(LlvmEnd::Fault(f));
                 }
             }
-            Instr::PMov(..)
-            | Instr::PtrEq(..)
-            | Instr::Load(..)
+            Instr::PMov(d, p) => {
+                let v = pval(st, p);
+                st.ptrs.insert(d, v);
+            }
+            Instr::PtrEq(d, a, b) => {
+                // icmp eq ptr: the same address
+                let t = pval(st, a) == pval(st, b);
+                st.regs.insert(d, t as i64);
+            }
+            Instr::Load(..)
             | Instr::PLoad(..)
             | Instr::Store(..)
             | Instr::PStore(..) => unreachable!("memory is not compiled"),
@@ -208,10 +248,20 @@ const VALUES: [i64; 9] = [
     i32::MIN as i64,
 ];
 
+/// `nil`, a pointer temporary or one of three string literals.
+fn gen_pexp(r: &mut Rng) -> PExp {
+    match r.below(3) {
+        0 => PExp::Nil,
+        1 => PExp::Temp(r.below(4) as u32),
+        _ => PExp::Str(r.below(3) as u32),
+    }
+}
+
 fn gen_exp(r: &mut Rng, depth: u32) -> Exp {
-    match if depth == 0 { r.below(2) } else { r.below(4) } {
+    match if depth == 0 { r.below(3) } else { r.below(5) } {
         0 => Exp::Const(VALUES[r.below(9) as usize]),
         1 => Exp::Temp(r.below(4) as u32),
+        2 => Exp::PtrEq(Box::new(gen_pexp(r)), Box::new(gen_pexp(r))),
         // division by -1 and by 0, often
         3 => Exp::BinOp(
             BinOp::Div,
@@ -227,14 +277,27 @@ fn gen_exp(r: &mut Rng, depth: u32) -> Exp {
 }
 
 fn gen_stm(r: &mut Rng, depth: u32) -> Stm {
-    match if depth == 0 { r.below(2) } else { r.below(3) } {
+    match if depth == 0 { r.below(3) } else { r.below(4) } {
         0 => Stm::Move(r.below(4) as u32, gen_exp(r, 3)),
         1 => Stm::Nop,
+        2 => Stm::PMove(r.below(4) as u32, gen_pexp(r)),
         _ => Stm::Seq(
             Box::new(gen_stm(r, depth - 1)),
             Box::new(gen_stm(r, depth - 1)),
         ),
     }
+}
+
+/// A start state: integer temporaries 0 to 3 hold random values, pointer
+/// temporaries 0 to 3 `nil` or a string literal.
+fn gen_init(r: &mut Rng) -> State {
+    let mut init = State::default();
+    for t in 0..4 {
+        init.regs.insert(t, VALUES[r.below(9) as usize]);
+        let p = [0, literal(0), literal(1)][r.below(3) as usize];
+        init.ptrs.insert(t, p);
+    }
+    init
 }
 
 const MODES: [Mode; 4] = [
@@ -297,10 +360,7 @@ fn random_blocks_match_the_ir() {
         let s = gen_stm(&mut r, 3);
         let block = compile_block(&s, m).expect("registers");
         for _ in 0..3 {
-            let mut init = State::default();
-            for t in 0..4 {
-                init.regs.insert(t, VALUES[r.below(9) as usize]);
-            }
+            let init = gen_init(&mut r);
             let mut ir = init.clone();
             let mut ll = init.clone();
             let want = exec(&s, &mut ir, m);
@@ -316,6 +376,11 @@ fn random_blocks_match_the_ir() {
                             read(&ll, t, m),
                             "{m:?} {s:?}"
                         );
+                        assert_eq!(
+                            read_ptr(&ir, t),
+                            read_ptr(&ll, t),
+                            "{m:?} {s:?}"
+                        );
                     }
                 }
                 Err(f) => {
@@ -326,6 +391,35 @@ fn random_blocks_match_the_ir() {
         }
     }
     assert!(ok > 3000 && faults > 1000, "{ok} ok, {faults} faults");
+}
+
+#[test]
+fn pointers_are_moved_and_compared() {
+    // x0 := "s0"; x1 := x0; x2 := nil;
+    // t0 := x1 = "s0"; t1 := x1 = x2; t2 := nil = x2; t3 := "s0" = "s1"
+    let (x, lit) = (PExp::Temp, PExp::Str);
+    let eq = |a: PExp, b: PExp| Exp::PtrEq(Box::new(a), Box::new(b));
+    let prog = [
+        Stm::PMove(0, lit(0)),
+        Stm::PMove(1, x(0)),
+        Stm::PMove(2, PExp::Nil),
+        Stm::Move(0, eq(x(1), lit(0))),
+        Stm::Move(1, eq(x(1), x(2))),
+        Stm::Move(2, eq(PExp::Nil, x(2))),
+        Stm::Move(3, eq(lit(0), lit(1))),
+    ]
+    .into_iter()
+    .reduce(seq)
+    .unwrap();
+    for m in MODES {
+        let block = compile_block(&prog, m).expect("compiles");
+        let mut st = State::default();
+        st.ptrs.insert(2, literal(1));
+        assert_eq!(run_llvm(&block.instrs, &mut st, m), Ok(()));
+        let ts: Vec<i128> = (0..4).map(|t| read(&st, t, m)).collect();
+        assert_eq!(ts, [1, 0, 1, 0]);
+        assert_eq!((read_ptr(&st, 1), read_ptr(&st, 2)), (literal(0), 0));
+    }
 }
 
 // ----- control flow ----------------------------------------------------------
@@ -444,6 +538,7 @@ fn bin(op: BinOp, a: Exp, b: Exp) -> Exp {
 fn gen_flow(r: &mut Rng, depth: u32, loops: u32) -> Stm {
     let pick = if depth == 0 { r.below(2) } else { r.below(7) };
     match pick {
+        0 if r.below(4) == 0 => Stm::PMove(r.below(4) as u32, gen_pexp(r)),
         0 => Stm::Move(r.below(4) as u32, gen_exp(r, 2)),
         1 if loops > 0 => {
             let n = r.below(loops as u64) as u32;
@@ -516,12 +611,12 @@ fn random_graphs_match_the_ir() {
         let s = gen_flow(&mut r, 4, 0);
         let g = compile_body(&s, m).expect("compiles");
         for _ in 0..3 {
-            let mut init = State::default();
-            for t in 0..4 {
-                init.regs.insert(t, VALUES[r.below(9) as usize]);
-            }
+            let init = gen_init(&mut r);
             let agree = |a: &State, b: &State| {
-                (0..g.base).all(|t| read(a, t, m) == read(b, t, m))
+                (0..g.base).all(|t| {
+                    read(a, t, m) == read(b, t, m)
+                        && read_ptr(a, t) == read_ptr(b, t)
+                })
             };
             for fuel in [0, 1, 3, 10, 40] {
                 let (mut ir, mut ll) = (init.clone(), init.clone());

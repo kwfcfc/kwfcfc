@@ -191,6 +191,44 @@ pub proof fn lemma_agree_set(
     }
 }
 
+/// Writing the same pointer to pointer temporary `x` and pointer register
+/// `x` keeps agreement, when the pointer has the temporary's type.
+pub proof fn lemma_agree_set_ptr(
+    c: Cert,
+    lits: nat,
+    g: Seq<Ty>,
+    ht: HeapTys,
+    env: Env,
+    st: LState,
+    x: Temp,
+    p: Ptr,
+    base: Reg,
+    w: Width,
+)
+    requires
+        agree(c, lits, g, ht, env, st, base, w),
+        ptr_ty(g, x) matches Some(t) ==> val_has(ht, Val::Ptr(p), t),
+    ensures
+        agree(c, lits, g, ht, set_ptr(env, x, p), set_preg(st, x, p), base, w),
+{
+    reveal(set_preg);
+    let (env2, st2) = (set_ptr(env, x, p), set_preg(st, x, p));
+    // { x now holds p, of its type; the other temporaries are as they were }
+    assert forall|y: Temp| #[trigger] temp_has(ht, env2, g, y) by {
+        assert(temp_has(ht, env, g, y));
+    }
+    assert forall|r: Reg| r < base implies #[trigger] read_reg(st2, r, w)
+        == read_temp(env2, r, w) by {
+        assert(read_reg(st, r, w) == read_temp(env, r, w));
+    }
+    assert forall|r: Reg| r < base implies #[trigger] read_preg(st2, r)
+        == read_ptr(env2, r) by {
+        if r != x {
+            assert(read_preg(st, r) == read_ptr(env, r));
+        }
+    }
+}
+
 // ===== where a program starts ===========================================
 
 /// A program starts in states that agree, whatever the scratch base: no

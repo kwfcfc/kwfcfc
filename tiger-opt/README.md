@@ -20,8 +20,8 @@ The optimiser is optional. It is proved to produce an IR program
 *equivalent* to its input, so a correct codegen gives LLVM IR with the same
 behaviour whether or not the optimiser runs. Codegen is verified against
 a model of the LLVM subset it emits (`src/lir.rs`). So far it covers
-integer code with structured control flow, without calls or memory;
-lowering from the AST does not exist yet.
+integer and pointer code with structured control flow, without calls or
+memory; lowering from the AST does not exist yet.
 
 ## The IR
 
@@ -424,8 +424,8 @@ does it. Arithmetic carries no `nsw`, so it wraps.
 
 A function is a control-flow graph: basic blocks of instructions, each
 ended by a terminator. `run_cfg` runs it, with a unit of fuel per jump so
-that a loop that never ends runs out of every fuel. Codegen does not
-emit the pointer and memory instructions yet.
+that a loop that never ends runs out of every fuel. Codegen emits `PMov`
+and `PtrEq`, but not the loads and stores yet.
 
 `src/layout.rs` says how a machine state represents a state of the IR.
 The heap has the IR's blocks under the same numbers, each laid out by its
@@ -439,9 +439,14 @@ what the temporary of that number holds, integer and pointer alike, the
 heap lays out the IR's memory, and the outside world is the same. A
 program starts in agreeing states (`lemma_init_agree`).
 
-`src/codegen.rs` translates integer expressions that do not touch memory
-or pointers, and straight-line statements (`Nop`, `Move`, `Seq`), to one
-basic block. Under `Trap`, `+ - *` use the overflow intrinsics and a
+`src/codegen.rs` translates expressions that do not read memory, and
+straight-line statements (`Nop`, `Move`, `PMove`, `Seq`), to one basic
+block. A pointer expression is an operand without code: `nil` is `null`,
+pointer temporary `x` is pointer register `x`, and string literal `k` is
+its global constant. A comparison of pointers is `icmp eq ptr`, and
+`PMove` a copy into a pointer register; the pointer has the temporary's
+type, so the IR's state stays well-typed (`lemma_agree_set_ptr`). Under
+`Trap`, `+ - *` use the overflow intrinsics and a
 guard. Division guards against zero,
 then replaces a divisor of `-1` by `1` with `select` before the `sdiv`,
 and selects `0 - x` for `x / -1`. That negation wraps or traps like any
@@ -531,16 +536,20 @@ prefix first), and `getchar` at the end of the input. If `FoldBranches`
 dropped `print`, both random tests would fail.
 
 `tests/codegen.rs` runs generated code on a separate interpreter written
-from the LLVM Language Reference, on integer code. That interpreter
-reports `sdiv`'s undefined cases. The test compares its results with the
-IR on random straight-line programs in all four modes. If the `select`
-that keeps `-1` away from `sdiv` is removed, the test reports
-`sdiv overflow`. Another test runs control-flow graphs of random
-structured programs (nested loops, `break`s out of one or two loops,
-loops that only a `break` or the fuel ends) and checks each claim of
-`theorem_cfg_correct` against the IR, with several fuels. It fails if
-the `while` block's branch targets are swapped, or if `Break(n)` always
-leaves the innermost loop.
+from the LLVM Language Reference, on integer code and on pointers without
+memory (`null`, string literals as the addresses of global constants,
+`icmp eq ptr`). That interpreter reports `sdiv`'s undefined cases. The
+test compares its results with the IR on random straight-line programs
+in all four modes. If the `select` that keeps `-1` away from `sdiv` is
+removed, the test reports `sdiv overflow`. Another test runs
+control-flow graphs of random structured programs (nested loops,
+`break`s out of one or two loops, loops that only a `break` or the fuel
+ends) and checks each claim of `theorem_cfg_correct` against the IR,
+with several fuels. It fails if the `while` block's branch targets are
+swapped, or if `Break(n)` always leaves the innermost loop. Both random
+tests, and a hand-written one, fail if a string literal is compiled as
+`null`, or if a comparison of pointers compares its left operand with
+itself.
 
 `tests/shape.rs` checks `check_shapes` against the type checker's rules,
 one rule at a time: a list type that refers to itself, fields and
@@ -560,11 +569,12 @@ against its certificate.
   structured control flow, calls of Tiger functions and the runtime
   library. Variables of enclosing functions and escaping variables are
   not in it yet. There is no lowering from the checked AST yet.
-- Codegen covers integer code with structured control flow, without
-  memory or calls; the model has the memory instructions, but codegen
-  does not emit them yet. It compiles a statement, not yet a function
-  with parameters. The emitter from the model to inkwell is not written yet:
-  it waits for LLVM in the dev shell (nixos-26.11).
+- Codegen covers integer and pointer code with structured control flow,
+  without memory or calls; the model has the load and store
+  instructions, but codegen does not emit them yet. It compiles a
+  statement, not yet a function with parameters. The emitter from the
+  model to inkwell is not written yet: it waits for LLVM in the dev shell
+  (nixos-26.11).
 - The model's memory is unbounded; the runtime's heap cap and the stack
   are resource assumptions (`RUNTIME_SPEC.md` §6).
 - The trusted base is Verus/Z3, the `vstd` axioms, and the claim that

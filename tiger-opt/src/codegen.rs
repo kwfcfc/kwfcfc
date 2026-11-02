@@ -1,18 +1,22 @@
 //! Verified translation from the IR to the LLVM model (`lir`).
 //!
-//! This part covers integer expressions that do not read memory or compare
-//! pointers, and straight-line statements (`Nop`, `Move`, `Seq`), which
-//! become one basic block.  The proof shows that the block computes what
-//! the IR computes, faults where the IR faults, and never reaches LLVM's
-//! undefined behaviour.  Memory and pointers come later; `exp_below` and
-//! `stm_below` are false for code that uses them, so it is never compiled.
+//! This part covers expressions that do not read memory: integer
+//! expressions, pointer expressions (`nil`, pointer temporaries and string
+//! literals) and comparisons of pointers; and straight-line statements
+//! (`Nop`, `Move`, `PMove`, `Seq`), which become one basic block.  The
+//! proof shows that the block computes what the IR computes, faults where
+//! the IR faults, and never reaches LLVM's undefined behaviour.  Memory
+//! comes later; `exp_below`, `pexp_below` and `stm_below` are false for
+//! code that reads or writes it, so it is never compiled.
 //!
-//! The IR's temporaries are the registers below `base`; an expression's
-//! intermediate values go to fresh scratch registers from `base` up, which
-//! every statement reuses.
+//! The IR's temporaries are the registers below `base`, integer temporary
+//! `t` in integer register `t` and pointer temporary `x` in pointer
+//! register `x`; an expression's intermediate values go to fresh scratch
+//! registers from `base` up, which every statement reuses.
 //!
 //! The proofs are Hoare-style.  Correctness of a piece of code is a triple
-//! (`computes`, `exp_code_ok`, `stm_code_ok`); instructions are reasoned
+//! (`computes`, `pcomputes`, `exp_code_ok`, `pexp_code_ok`,
+//! `stm_code_ok`); instructions are reasoned
 //! about with three rules (`rule_write`, `rule_write2`, `rule_guard`); and
 //! the operator proofs are proof outlines: one rule per instruction, with
 //! the assertion that holds after it in a comment.
@@ -46,8 +50,8 @@ verus! {
 
 // ===== registers ========================================================
 
-/// All temporaries of `e` are below `n`, and `e` neither reads memory nor
-/// compares pointers (which code generation does not handle yet).
+/// All temporaries of `e` are below `n`, and `e` does not read memory
+/// (which code generation does not handle yet).
 pub open spec fn exp_below(e: Exp, n: Reg) -> bool
     decreases e,
 {
@@ -56,7 +60,16 @@ pub open spec fn exp_below(e: Exp, n: Reg) -> bool
         Exp::Temp(t) => t < n,
         Exp::BinOp(_, a, b) => exp_below(*a, n) && exp_below(*b, n),
         Exp::Load(_) => false,
-        Exp::PtrEq(_, _) => false,
+        Exp::PtrEq(p, q) => pexp_below(*p, n) && pexp_below(*q, n),
+    }
+}
+
+/// All temporaries of `p` are below `n`, and `p` does not read memory.
+pub open spec fn pexp_below(p: PExp, n: Reg) -> bool {
+    match p {
+        PExp::Temp(x) => x < n,
+        PExp::Load(_) => false,
+        _ => true,
     }
 }
 
@@ -92,7 +105,7 @@ pub open spec fn stm_below(s: Stm, n: Reg) -> bool
     match s {
         Stm::Nop => true,
         Stm::Move(t, e) => t < n && exp_below(e, n),
-        Stm::PMove(_, _) => false,
+        Stm::PMove(x, p) => x < n && pexp_below(p, n),
         Stm::Store(_, _) => false,
         Stm::Seq(a, b) => stm_below(*a, n) && stm_below(*b, n),
         Stm::If(c, a, b) => {
@@ -109,6 +122,13 @@ pub open spec fn opd_below(o: Opd, n: Reg) -> bool {
     match o {
         Opd::Reg(r) => r < n,
         Opd::Imm(_) => true,
+    }
+}
+
+pub open spec fn popd_below(o: POpd, n: Reg) -> bool {
+    match o {
+        POpd::Reg(r) => r < n,
+        _ => true,
     }
 }
 
@@ -382,6 +402,69 @@ pub open spec fn exp_code_ok(
     &&& base <= n <= n2
     &&& opd_below(o, n2)
     &&& exp_computes(e, is, o, base, n, mode)
+}
+
+/// The Hoare triple of code that computes a pointer, for one start state
+/// `st`:
+///
+/// - if `r` is a pointer `x`:  `{ st } is { o = x, same_below(st, ·, n) }`
+/// - if `r` is a fault `f`:    `{ st } is { fault f }`
+pub open spec fn pcomputes(
+    is: Seq<Instr>,
+    st: LState,
+    o: POpd,
+    r: PEv,
+    n: Reg,
+    w: Width,
+) -> bool {
+    match r {
+        PEv::Val(x) => {
+            &&& run(is, st, w) is Ok
+            &&& popd_val(o, run(is, st, w)->Ok_0) == x
+            &&& same_below(st, run(is, st, w)->Ok_0, n, w)
+        },
+        PEv::Err(f) => run(is, st, w) == LRes::Fault(f),
+    }
+}
+
+/// Pointer expression `p` is well-typed: it is `nil`, or has a type.
+pub open spec fn p_ok(p: PExp, c: Cert, n: nat, g: Seq<Ty>) -> bool {
+    p is Nil || pty(p, c, n, g) is Some
+}
+
+/// From every machine state that agrees below `base` with a state of the
+/// IR in which `p` is well-typed, `is` computes `p` into `o` and keeps the
+/// registers below `n`.
+pub open spec fn pexp_computes(
+    p: PExp,
+    is: Seq<Instr>,
+    o: POpd,
+    base: Reg,
+    n: Reg,
+    mode: Mode,
+) -> bool {
+    let w = mode.width;
+    forall|cert: Cert, lits: nat, g: Seq<Ty>, ht: HeapTys, env: Env,
+        st: LState|
+        #![trigger agree(cert, lits, g, ht, env, st, base, w)]
+        p_ok(p, cert, lits, g) && agree(cert, lits, g, ht, env, st, base, w)
+            ==> pcomputes(is, st, o, peval(p, env, mode), n, w)
+}
+
+/// `is` computes `p` into `o` (`pexp_computes`); the temporaries of `p`
+/// are below `base`, and the scratch registers from `n` up to `n2`.
+pub open spec fn pexp_code_ok(
+    p: PExp,
+    is: Seq<Instr>,
+    o: POpd,
+    base: Reg,
+    n: Reg,
+    n2: Reg,
+    mode: Mode,
+) -> bool {
+    &&& base <= n <= n2
+    &&& popd_below(o, n2)
+    &&& pexp_computes(p, is, o, base, n, mode)
 }
 
 /// `is` computes `oa op ob` into `o` (operands below `n`), from every
@@ -982,6 +1065,112 @@ proof fn lemma_bin_code(
     }
 }
 
+// ===== pointer code =====================================================
+
+/// The operand of a pointer expression that needs no code.
+pub open spec fn pleaf(p: PExp) -> POpd {
+    match p {
+        PExp::Temp(x) => POpd::Reg(x),
+        PExp::Str(k) => POpd::Str(k),
+        _ => POpd::Null,
+    }
+}
+
+/// `nil`, a pointer temporary below `base` and a string literal need no
+/// code: they are `null`, the pointer register of the same number, and the
+/// global constant of the literal.
+proof fn lemma_pleaf_code(p: PExp, base: Reg, n: Reg, mode: Mode)
+    requires
+        pexp_below(p, base),
+        !(p is Load),
+        base <= n,
+    ensures
+        pexp_code_ok(p, Seq::empty(), pleaf(p), base, n, n, mode),
+{
+    let w = mode.width;
+    let none = Seq::<Instr>::empty();
+    assert forall|cert: Cert, lits: nat, g: Seq<Ty>, ht: HeapTys, env: Env,
+        st: LState|
+        #![trigger agree(cert, lits, g, ht, env, st, base, w)]
+        p_ok(p, cert, lits, g) && agree(cert, lits, g, ht, env, st, base, w)
+        implies pcomputes(none, st, pleaf(p), peval(p, env, mode), n, w) by {
+        if let PExp::Temp(x) = p {
+            // { pointer register x holds pointer temporary x }
+            assert(read_preg(st, x) == read_ptr(env, x));
+        }
+        lemma_same_refl(st, n, w);
+    }
+}
+
+/// Code for `p == q` on pointers: the code for `p`, then for `q`, then
+/// `icmp eq ptr` into `d`.  As for `a op b`, the code for `q` keeps the
+/// result of `p` and the registers below `base`.
+proof fn lemma_ptr_eq_code(
+    p: PExp,
+    q: PExp,
+    ip: Seq<Instr>,
+    iq: Seq<Instr>,
+    op: POpd,
+    oq: POpd,
+    d: Reg,
+    base: Reg,
+    n: Reg,
+    n1: Reg,
+    mode: Mode,
+)
+    requires
+        pexp_code_ok(p, ip, op, base, n, n1, mode),
+        pexp_code_ok(q, iq, oq, base, n1, d, mode),
+        d < u32::MAX,
+    ensures
+        exp_code_ok(
+            Exp::PtrEq(Box::new(p), Box::new(q)),
+            ip + iq + seq![Instr::PtrEq(d, op, oq)],
+            Opd::Reg(d),
+            base,
+            n,
+            (d + 1) as Reg,
+            mode,
+        ),
+{
+    let w = mode.width;
+    let cmp = seq![Instr::PtrEq(d, op, oq)];
+    let is = ip + iq + cmp;
+    let e = Exp::PtrEq(Box::new(p), Box::new(q));
+    assert forall|cert: Cert, lits: nat, g: Seq<Ty>, ht: HeapTys, env: Env,
+        st: LState|
+        #![trigger agree(cert, lits, g, ht, env, st, base, w)]
+        exp_ok(e, cert, lits, g) && agree(cert, lits, g, ht, env, st, base, w)
+        implies computes(is, st, Opd::Reg(d), eval(e, env, mode), n, w) by {
+        lemma_run_append(ip + iq, cmp, st, w);
+        lemma_run_append(ip, iq, st, w);
+        // { p_ok(p), p_ok(q) }
+        assert(pcomputes(ip, st, op, peval(p, env, mode), n, w));
+        if let PEv::Val(x) = peval(p, env, mode) {
+            let s1 = run(ip, st, w)->Ok_0;
+            // { op = x, same_below(st, ·, n) }: still agrees with env
+            lemma_same_mono(st, s1, n, base, w);
+            lemma_agree_same(cert, lits, g, ht, env, st, s1, base, w);
+            assert(pcomputes(iq, s1, oq, peval(q, env, mode), n1, w));
+            if let PEv::Val(y) = peval(q, env, mode) {
+                let s2 = run(iq, s1, w)->Ok_0;
+                // { op = x (it is below n1), oq = y, same_below(st, ·, n) }
+                assert(popd_val(op, s2) == x) by {
+                    if let POpd::Reg(r) = op {
+                        assert(read_preg(s1, r) == read_preg(s2, r));
+                    }
+                }
+                lemma_same_mono(s1, s2, n1, n, w);
+                lemma_same_trans(st, s1, s2, n, w);
+                lemma_from_ends(cmp, s2, w);
+                let s3 = rule_write(cmp, 0, d, bool_val(x == y), st, s2, n, w);
+                // { d = [x = y] }, as the IR compares
+                lemma_from_ends(cmp, s3, w);
+            }
+        }
+    }
+}
+
 // ===== the expression compiler ==========================================
 
 pub struct ExpCode {
@@ -989,6 +1178,46 @@ pub struct ExpCode {
     pub opd: Opd,
     /// First scratch register not used.
     pub next: Reg,
+}
+
+pub struct PExpCode {
+    pub instrs: Vec<Instr>,
+    pub opd: POpd,
+    /// First scratch register not used.
+    pub next: Reg,
+}
+
+/// Compile `p`, whose temporaries are below `base`, with scratch registers
+/// from `n` up.
+#[allow(unused_variables)]  // `mode` appears only in the contract
+pub fn compile_pexp(p: &PExp, base: Reg, n: Reg, mode: Mode) -> (r: Option<
+    PExpCode,
+>)
+    requires
+        pexp_below(*p, base),
+        base <= n,
+    ensures
+        r matches Some(c) ==> pexp_code_ok(
+            *p,
+            c.instrs@,
+            c.opd,
+            base,
+            n,
+            c.next,
+            mode,
+        ),
+{
+    let opd = match p {
+        PExp::Nil => POpd::Null,
+        PExp::Temp(x) => POpd::Reg(*x),
+        PExp::Str(k) => POpd::Str(*k),
+        // not reached: `pexp_below` is false for it
+        PExp::Load(_) => return None,
+    };
+    proof {
+        lemma_pleaf_code(*p, base, n, mode);
+    }
+    Some(PExpCode { instrs: Vec::new(), opd, next: n })
 }
 
 /// Code for an operator on operands below `n`, with scratch registers
@@ -1151,8 +1380,42 @@ pub fn compile_exp(e: &Exp, base: Reg, n: Reg, mode: Mode) -> (r: Option<
             }
             Some(ExpCode { instrs: is, opd: o, next: n3 })
         },
-        // not reached: `exp_below` is false for these
-        Exp::Load(_) | Exp::PtrEq(_, _) => None,
+        Exp::PtrEq(p, q) => {
+            let cp = compile_pexp(p, base, n, mode)?;
+            let cq = compile_pexp(q, base, cp.next, mode)?;
+            let d = cq.next;
+            if d == u32::MAX {
+                return None;
+            }
+            let ghost (ip, iq) = (cp.instrs@, cq.instrs@);
+            let cmp = Instr::PtrEq(d, cp.opd, cq.opd);
+            proof {
+                lemma_ptr_eq_code(
+                    **p,
+                    **q,
+                    ip,
+                    iq,
+                    cp.opd,
+                    cq.opd,
+                    d,
+                    base,
+                    n,
+                    cp.next,
+                    mode,
+                );
+                assert(*e == Exp::PtrEq(Box::new(**p), Box::new(**q)));
+            }
+            let mut is = cp.instrs;
+            let mut iq2 = cq.instrs;
+            is.append(&mut iq2);
+            is.push(cmp);
+            proof {
+                assert(is@ =~= ip + iq + seq![cmp]);
+            }
+            Some(ExpCode { instrs: is, opd: Opd::Reg(d), next: d + 1 })
+        },
+        // not reached: `exp_below` is false for it
+        Exp::Load(_) => None,
     }
 }
 
@@ -1165,6 +1428,7 @@ pub open spec fn straight(s: Stm) -> bool
     match s {
         Stm::Nop => true,
         Stm::Move(_, _) => true,
+        Stm::PMove(_, _) => true,
         Stm::Seq(a, b) => straight(*a) && straight(*b),
         _ => false,
     }
@@ -1179,6 +1443,7 @@ pub open spec fn cfg_stm(s: Stm) -> bool
     match s {
         Stm::Nop => true,
         Stm::Move(_, _) => true,
+        Stm::PMove(_, _) => true,
         Stm::Break(_) => true,
         Stm::Seq(a, b) => cfg_stm(*a) && cfg_stm(*b),
         Stm::If(_, a, b) => cfg_stm(*a) && cfg_stm(*b),
@@ -1206,7 +1471,7 @@ pub fn is_straight(s: &Stm) -> (r: bool)
     decreases *s,
 {
     match s {
-        Stm::Nop | Stm::Move(_, _) => true,
+        Stm::Nop | Stm::Move(_, _) | Stm::PMove(_, _) => true,
         Stm::Seq(a, b) => is_straight(a) && is_straight(b),
         _ => false,
     }
@@ -1218,7 +1483,7 @@ pub fn is_cfg_stm(s: &Stm) -> (r: bool)
     decreases *s,
 {
     match s {
-        Stm::Nop | Stm::Move(_, _) | Stm::Break(_) => true,
+        Stm::Nop | Stm::Move(_, _) | Stm::PMove(_, _) | Stm::Break(_) => true,
         Stm::Seq(a, b) | Stm::If(_, a, b) => is_cfg_stm(a) && is_cfg_stm(b),
         Stm::While(_, b) => is_cfg_stm(b),
         _ => false,
@@ -1323,6 +1588,51 @@ proof fn lemma_move_code(
     }
 }
 
+/// `x := p` for a pointer temporary `x`: the code for `p`, then a copy
+/// into `x`.  The pointer has `x`'s type, so the IR's state stays
+/// well-typed.
+proof fn lemma_pmove_code(
+    x: Temp,
+    p: PExp,
+    ip: Seq<Instr>,
+    o: POpd,
+    base: Reg,
+    n2: Reg,
+    mode: Mode,
+)
+    requires
+        pexp_code_ok(p, ip, o, base, base, n2, mode),
+    ensures
+        stm_code_ok(Stm::PMove(x, p), ip + seq![Instr::PMov(x, o)], base, mode),
+{
+    let w = mode.width;
+    let s = Stm::PMove(x, p);
+    let mv = seq![Instr::PMov(x, o)];
+    let is = ip + mv;
+    assert forall|cert: Cert, lits: nat, g: Seq<Ty>, ht: HeapTys, env: Env,
+        st: LState, f: nat, fs: Seq<Fun>|
+        stm_ok(s, cert, lits, g) && agree(cert, lits, g, ht, env, st, base, w)
+        implies #[trigger] stm_code_ok_at(
+        s, is, base, mode, cert, lits, g, ht, env, st, f, fs,
+    ) by {
+        lemma_run_append(ip, mv, st, w);
+        // { x has a pointer type t, and p has type t }
+        let t = ptr_ty(g, x)->Some_0;
+        lemma_p_has(p, t, cert, lits, g, ht, env, mode);
+        assert(pcomputes(ip, st, o, peval(p, env, mode), base, w));
+        if let PEv::Val(v) = peval(p, env, mode) {
+            let s1 = run(ip, st, w)->Ok_0;
+            // { o = v, agree(env, ·) },  v has type t
+            lemma_agree_same(cert, lits, g, ht, env, st, s1, base, w);
+            lemma_run_one(mv[0], s1, w);
+            // { x = v }: agrees with the IR's  env[x := v]
+            lemma_agree_set_ptr(cert, lits, g, ht, env, s1, x, v, base, w);
+            let (env2, s2) = (set_ptr(env, x, v), set_preg(s1, x, v));
+            lemma_agree_grown(cert, lits, g, ht, env2, s2, base, w);
+        }
+    }
+}
+
 /// `a; b`: the code for `a`, then for `b`.
 proof fn lemma_seq_code(
     a: Stm,
@@ -1397,6 +1707,19 @@ pub fn compile_stm(s: &Stm, base: Reg, mode: Mode) -> (r: Option<Vec<Instr>>)
             }
             Some(is)
         },
+        Stm::PMove(x, p) => {
+            let cp = compile_pexp(p, base, base, mode)?;
+            let ghost ip = cp.instrs@;
+            proof {
+                lemma_pmove_code(*x, *p, ip, cp.opd, base, cp.next, mode);
+            }
+            let mut is = cp.instrs;
+            is.push(Instr::PMov(*x, cp.opd));
+            proof {
+                assert(is@ =~= ip + seq![Instr::PMov(*x, cp.opd)]);
+            }
+            Some(is)
+        },
         Stm::Seq(a, b) => {
             let ia = compile_stm(a, base, mode)?;
             let ib = compile_stm(b, base, mode)?;
@@ -1430,6 +1753,22 @@ fn max_reg(x: Reg, y: Reg) -> (r: Reg)
     }
 }
 
+/// A register bound for the temporaries of `p`.
+fn pexp_bound(p: &PExp) -> (r: Option<Reg>)
+    ensures
+        r matches Some(n) ==> pexp_below(*p, n),
+{
+    match p {
+        PExp::Temp(x) => if *x < u32::MAX {
+            Some(*x + 1)
+        } else {
+            None
+        },
+        PExp::Load(_) => None,
+        _ => Some(0),
+    }
+}
+
 /// A register bound for the temporaries of `e`.
 fn exp_bound(e: &Exp) -> (r: Option<Reg>)
     ensures
@@ -1452,7 +1791,11 @@ fn exp_bound(e: &Exp) -> (r: Option<Reg>)
             }
             Some(m)
         },
-        Exp::Load(_) | Exp::PtrEq(_, _) => None,
+        Exp::PtrEq(p, q) => {
+            let (x, y) = (pexp_bound(p)?, pexp_bound(q)?);
+            Some(max_reg(x, y))
+        },
+        Exp::Load(_) => None,
     }
 }
 
@@ -1474,6 +1817,13 @@ pub fn stm_bound(s: &Stm) -> (r: Option<Reg>)
                 lemma_exp_below_mono(*e, x, m);
             }
             Some(m)
+        },
+        Stm::PMove(x, p) => {
+            let y = pexp_bound(p)?;
+            if *x == u32::MAX {
+                return None;
+            }
+            Some(max_reg(y, *x + 1))
         },
         Stm::Seq(a, b) => {
             let (x, y) = (stm_bound(a)?, stm_bound(b)?);
