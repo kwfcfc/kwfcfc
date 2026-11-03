@@ -33,8 +33,9 @@ The shell provides:
 - Verus (=verus=, =cargo verus=), the upstream binary release wrapped to
   use the toolchain above instead of rustup.
 
-LLVM and inkwell for the backend are not in the shell yet; they will be
-added with nixos-26.11.
+LLVM 22 and inkwell for the backend are not in the shell yet; they come
+with the emitter crate =tiger-codegen=. The move to LLVM 23 waits for
+nixos-26.11.
 
 Build and test the whole workspace from the repository root:
 
@@ -54,8 +55,7 @@ cd tiger-opt && cargo verus verify
 - [X] Lexer
 - [X] Parser
 - [ ] Semantic analysis
-- [-] Verified IR, optimiser and code generation (integer fragment;
-  code generation for straight-line code only; no lowering from the AST
-  yet)
+- [X] Verified IR, optimiser and code generation to a model of LLVM IR
+- [ ] Lowering from the checked AST to the IR
 - [ ] LLVM IR generation (inkwell)
 - [ ] Runtime library

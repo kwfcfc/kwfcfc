@@ -88,10 +88,13 @@
 //! saves each earlier argument in a temporary before the statements of a
 //! later one, which may change the earlier one's temporaries or fault.
 //!
-//! Variables of enclosing functions, and escaping variables, are not in
-//! the IR yet.  A nested function's access to an enclosing function's
-//! variable will be an IR construct of its own; static links, a display or
-//! lambda lifting are then choices of code generation, invisible in the IR.
+//! Variables of enclosing functions, and escaping variables, are
+//! lowering's job, and the IR needs nothing for them.  A nested function
+//! becomes a function of the `Prog`.  The escaping variables of a function
+//! live in a record, its frame, and a nested function takes a pointer to
+//! the frame of the function enclosing it as an extra parameter, its
+//! static link.  A variable of an enclosing function is a field of that
+//! function's frame, reached by loads along the static links.
 use crate::ir::*;
 #[allow(unused_imports)] // used only in specifications and proofs
 use crate::refine::*;
