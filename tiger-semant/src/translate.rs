@@ -18,15 +18,28 @@
 //! the certificate (`tiger_opt::shape::Cert`), which this module builds
 //! beside the program: a shape for each record and array type, numbered in
 //! the order lowering meets them.
+//!
+//! Nested functions become functions of the program, and the IR knows
+//! nothing of nesting: following Appel, every function takes a static link
+//! as its parameter 0, a pointer to the frame record of the function it is
+//! declared in.  A function's frame record holds its static link in field
+//! 0 (main's has none), then its escaping parameters and variables, in the
+//! order they are declared.  The function makes it on entry, if anything
+//! uses it, with a placeholder for each variable not declared yet: `0`,
+//! `nil` for a record, and for a string or an array a pointer temporary
+//! that is never assigned, which holds null.  Scoping guarantees that a
+//! variable is written before it is read.  A variable of an enclosing
+//! function is a field of that function's frame record, reached by loads of
+//! field 0 along the static links, and so is the static link a call passes.
 use std::collections::HashMap;
 use std::mem;
 
 use tiger_ast::ast::Opcode;
 use tiger_opt::ir::{
-    Addr, Alloc, Arg, Args, BinOp, Dst, Exp, FunId, Lib, PExp, Prog, Rt, Stm,
-    Temp,
+    Addr, Alloc, Arg, Args, BinOp, Dst, Exp, Fun, FunId, Lib, PExp, Prog, Rt,
+    Stm, Temp,
 };
-use tiger_opt::shape::{Cert, Shape, Ty};
+use tiger_opt::shape::{Cert, FunTys, Shape, Ty};
 use tiger_opt::tiger::{mk_for, mk_ge, mk_gt, mk_ptr_ne, mk_while_pre};
 
 use crate::types::{Type, TypeId, TypeStore};
@@ -75,6 +88,13 @@ impl Frag {
 pub(crate) enum Access {
     Int(Temp),
     Ptr(Temp, Ty),
+    /// An escaping variable: a field of the frame record of the function
+    /// at `depth` (main is 0).
+    Frame {
+        depth: usize,
+        field: u32,
+        ty: Ty,
+    },
     /// A variable of type `unit` has no storage.
     Unit,
     /// Nor has one of type `BREAK`: its initializer never finishes.
@@ -85,7 +105,12 @@ pub(crate) enum Access {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Callee {
     Rt(Rt),
-    Fun(FunId),
+    /// Function `id`, declared in the function at `depth`, whose frame
+    /// record is its static link.
+    Fun {
+        id: FunId,
+        depth: usize,
+    },
 }
 
 /// A variable, as the target of an assignment or to be read.
@@ -117,25 +142,40 @@ pub(crate) enum Operands {
     Ptr,
 }
 
-/// The temporaries of the function being lowered.
+/// The static link: pointer temporary 0 of every function.
+const LINK: Temp = 0;
+
+/// A function being lowered, or main.
 #[derive(Default)]
 struct Level {
     ints: Temp,
     /// The type of each pointer temporary.
     ptrs: Vec<Ty>,
+    /// The parameters and their types, the static link first (main has
+    /// none).
+    params: Vec<(Dst, Ty)>,
+    /// The shape of the frame record, once anything needs its type.
+    shape: Option<u32>,
+    /// The temporary that points to the frame record, once anything uses
+    /// it: then the function makes the record on entry.
+    fp: Option<Temp>,
+    /// The fields of the frame record, and where their initial values are:
+    /// the static link and the escaping parameters have theirs, and each
+    /// variable holds a placeholder until it is declared.
+    fields: Vec<(Ty, Option<Dst>)>,
 }
 
 #[derive(Default)]
 pub(crate) struct Translate {
     strs: Vec<Vec<u8>>,
     str_ids: HashMap<Vec<u8>, u32>,
+    /// The shapes; a frame record's is filled when its function ends.
     shapes: Vec<Option<Shape>>,
     shape_ids: HashMap<TypeId, u32>,
-    /// The function being lowered is last; main is first.
+    /// The function being lowered is last; main is first, at depth 0.
     levels: Vec<Level>,
-    next_fun: FunId,
-    /// Whether the program declares functions (lowered in stage L2).
-    pub has_funs: bool,
+    /// The functions and their types, filled when each ends.
+    funs: Vec<Option<(Fun, FunTys)>>,
 }
 
 impl Translate {
@@ -172,9 +212,16 @@ impl Translate {
         }
     }
 
-    /// Storage for a new variable of type `ty`.
-    pub fn local(&mut self, types: &TypeStore, ty: TypeId) -> Access {
+    /// Storage for a new variable of type `ty`: a field of the frame
+    /// record if it escapes.
+    pub fn local(
+        &mut self,
+        types: &TypeStore,
+        ty: TypeId,
+        escape: bool,
+    ) -> Access {
         match self.ty(types, ty) {
+            Some(ty) if escape => self.frame_field(ty, None),
             Some(Ty::Int) => Access::Int(self.int_temp()),
             Some(ty) => Access::Ptr(self.ptr_temp(ty), ty),
             None if types.actual(ty) == TypeId::BREAK => Access::Never,
@@ -218,37 +265,189 @@ impl Translate {
         k
     }
 
-    /// A new function: its number, for calls.
-    pub fn new_fun(&mut self) -> FunId {
-        self.has_funs = true;
-        self.next_fun += 1;
-        self.next_fun - 1
+    // ----- functions and frames -----------------------------------------
+
+    /// The depth of the function being lowered: 0 for main.
+    pub fn depth(&self) -> usize {
+        self.levels.len() - 1
     }
 
-    /// Lower a function body with temporaries of its own.  Functions are
-    /// put in the program in stage L2; until then the body is dropped.
+    /// The shape of the frame record of the function at `depth`.
+    fn frame_shape(&mut self, depth: usize) -> u32 {
+        if let Some(k) = self.levels[depth].shape {
+            return k;
+        }
+        let k = self.shapes.len() as u32;
+        self.shapes.push(None);
+        self.levels[depth].shape = Some(k);
+        k
+    }
+
+    /// The temporary that points to the frame record of the function
+    /// being lowered.
+    fn fp(&mut self) -> Temp {
+        if let Some(fp) = self.level().fp {
+            return fp;
+        }
+        let shape = self.frame_shape(self.depth());
+        let fp = self.ptr_temp(Ty::Ref(shape));
+        self.level().fp = Some(fp);
+        fp
+    }
+
+    /// A new field of type `ty` of the frame record of the function being
+    /// lowered, starting with the value of `init`, or a placeholder.
+    fn frame_field(&mut self, ty: Ty, init: Option<Dst>) -> Access {
+        let depth = self.depth();
+        let fields = &mut self.level().fields;
+        fields.push((ty, init));
+        let field = (fields.len() - 1) as u32;
+        Access::Frame { depth, field, ty }
+    }
+
+    /// A pointer to the frame record of the function at `depth`: the one
+    /// being lowered, or one it is nested in, found by loading field 0, the
+    /// static link, of each frame record in between.
+    fn frame_ptr(&mut self, depth: usize) -> PExp {
+        let here = self.depth();
+        if depth == here {
+            return PExp::Temp(self.fp());
+        }
+        (depth + 1..here).fold(PExp::Temp(LINK), |p, _| {
+            PExp::Load(Box::new(Addr::Field(p, 0)))
+        })
+    }
+
+    /// A new function, declared in the one being lowered.
+    pub fn new_fun(&mut self) -> Callee {
+        self.funs.push(None);
+        let id = (self.funs.len() - 1) as FunId;
+        let depth = self.depth();
+        Callee::Fun { id, depth }
+    }
+
+    /// Lower the body of a function declared in the one being lowered,
+    /// with temporaries of its own, the static link first.
     pub fn begin_fun(&mut self) {
-        self.levels.push(Level::default());
+        let shape = self.frame_shape(self.depth());
+        let link = Ty::Ref(shape);
+        self.levels.push(Level {
+            ptrs: vec![link],
+            params: vec![(Dst::Ptr(LINK), link)],
+            fields: vec![(link, Some(Dst::Ptr(LINK)))],
+            ..Level::default()
+        });
     }
 
-    pub fn end_fun(&mut self, _body: Frag) {
-        self.levels.pop();
+    /// A parameter of type `ty` of the function being lowered: a field of
+    /// its frame record if it escapes, holding the argument.
+    pub fn param(
+        &mut self,
+        types: &TypeStore,
+        ty: TypeId,
+        escape: bool,
+    ) -> Access {
+        let ty = self.ty(types, ty).expect("a parameter has a value");
+        let d = self.dst(ty);
+        self.level().params.push((d, ty));
+        if escape {
+            self.frame_field(ty, Some(d))
+        } else {
+            dst_access(d, ty)
+        }
+    }
+
+    /// End the function that `callee` names, whose body is `body`, with a
+    /// result of type `result`, if any.  A procedure returns `0`.
+    pub fn end_fun(&mut self, callee: Callee, body: Frag, result: Option<Ty>) {
+        let Callee::Fun { id, .. } = callee else {
+            unreachable!("a Tiger function")
+        };
+        let mut pre = self.enter_frame();
+        pre.extend(body.pre);
+        let result_ty = result.unwrap_or(Ty::Int);
+        let value = match body.val {
+            Val::Never => self.zero(result_ty),
+            Val::Unit => Arg::Int(Exp::Const(0)),
+            val => arg(val),
+        };
+        let level = self.end_level();
+        let (params, param_tys) = level.params.into_iter().unzip();
+        let fun = Fun {
+            params,
+            body: stm(pre),
+            result: value,
+        };
+        let tys = FunTys {
+            params: param_tys,
+            ptrs: level.ptrs,
+            result: result_ty,
+        };
+        self.funs[id as usize] = Some((fun, tys));
+    }
+
+    /// The statements that make the frame record of the function being
+    /// lowered on entry, if anything uses it.
+    fn enter_frame(&mut self) -> Vec<Stm> {
+        let Some(fp) = self.level().fp else {
+            return vec![];
+        };
+        let fields = self.level().fields.clone();
+        let values = fields
+            .into_iter()
+            .map(|(ty, init)| match init {
+                Some(d) => dst_arg(d),
+                None => self.zero(ty),
+            })
+            .collect();
+        let alloc = Rt::Alloc(Alloc::Record);
+        vec![Stm::RtCall(Some(Dst::Ptr(fp)), alloc, args(values))]
+    }
+
+    /// A placeholder of type `ty`, never read: `0`, `nil` for a record, and
+    /// for a string or an array a new pointer temporary, never assigned.
+    fn zero(&mut self, ty: Ty) -> Arg {
+        match ty {
+            Ty::Int => Arg::Int(Exp::Const(0)),
+            Ty::Ref(r)
+                if matches!(
+                    self.shapes[r as usize],
+                    Some(Shape::Record(_))
+                ) =>
+            {
+                Arg::Ptr(PExp::Nil)
+            }
+            _ => Arg::Ptr(PExp::Temp(self.ptr_temp(ty))),
+        }
+    }
+
+    /// Leave the function being lowered, filling the shape of its frame
+    /// record.
+    fn end_level(&mut self) -> Level {
+        let level = self.levels.pop().unwrap();
+        if let Some(k) = level.shape {
+            let tys = level.fields.iter().map(|&(ty, _)| ty).collect();
+            self.shapes[k as usize] = Some(Shape::Record(tys));
+        }
+        level
     }
 
     /// The program whose main statement is `body`, and its certificate.
     pub fn finish(mut self, body: Frag) -> (Prog, Cert) {
-        let mut pre = body.pre;
+        let mut pre = self.enter_frame();
+        pre.extend(body.pre);
         self.discard(&mut pre, body.val);
-        let main = self.levels.pop().unwrap();
+        let main = self.end_level();
         let shapes = self.shapes.into_iter().map(Option::unwrap).collect();
+        let (funs, fun_tys) = self.funs.into_iter().map(Option::unwrap).unzip();
         let prog = Prog {
             strs: self.strs,
-            funs: vec![],
+            funs,
             main: stm(pre),
         };
         let cert = Cert {
             shapes,
-            funs: vec![],
+            funs: fun_tys,
             main: main.ptrs,
         };
         (prog, cert)
@@ -424,11 +623,14 @@ impl Translate {
             Ok(x) => x,
             Err(pre) => return Frag::never(pre),
         };
-        let args = args(vals.into_iter().map(arg).collect());
+        let mut values: Vec<Arg> = vals.into_iter().map(arg).collect();
         let dst = result.map(|ty| self.dst(ty));
         pre.push(match callee {
-            Callee::Rt(rt) => Stm::RtCall(dst, rt, args),
-            Callee::Fun(f) => Stm::Call(dst, f, args),
+            Callee::Rt(rt) => Stm::RtCall(dst, rt, args(values)),
+            Callee::Fun { id, depth } => {
+                values.insert(0, Arg::Ptr(self.frame_ptr(depth)));
+                Stm::Call(dst, id, args(values))
+            }
         });
         let val = match (dst, result) {
             (Some(d), Some(ty)) => dst_val(d, ty),
@@ -542,25 +744,42 @@ impl Translate {
         }
     }
 
-    /// The counter of a `for` loop.
-    pub fn for_var(&mut self) -> Access {
-        Access::Int(self.int_temp())
+    /// The counter of a `for` loop, a new integer temporary, and where the
+    /// body reads the loop variable: the counter itself, or, if it escapes,
+    /// a field of the frame record.
+    pub fn for_var(&mut self, escape: bool) -> (Temp, Access) {
+        let i = self.int_temp();
+        let var = if escape {
+            self.frame_field(Ty::Int, None)
+        } else {
+            Access::Int(i)
+        };
+        (i, var)
     }
 
-    /// `for i := lo to hi do body`, counting in `i`, from `for_var`.  Its
-    /// bounds are outside the loop.
-    pub fn for_(&mut self, i: &Access, lo: Frag, hi: Frag, body: Frag) -> Frag {
+    /// `for var := lo to hi do body`, counting in `i`, from `for_var`.  Its
+    /// bounds are outside the loop.  An escaping variable gets the counter
+    /// at the start of each iteration.
+    pub fn for_(
+        &mut self,
+        i: Temp,
+        var: &Access,
+        lo: Frag,
+        hi: Frag,
+        body: Frag,
+    ) -> Frag {
         let (mut pre, vals) = match self.operands(vec![lo, hi]) {
             Ok(x) => x,
             Err(pre) => return Frag::never(pre),
         };
         let [lo, hi] = <[Val; 2]>::try_from(vals).unwrap();
-        let Access::Int(i) = *i else {
-            unreachable!("a loop counter is an integer temporary")
-        };
         let h = self.int_temp();
-        let body = self.block(body, None);
-        pre.push(mk_for(i, h, int_exp(lo), int_exp(hi), body));
+        let mut stms = vec![];
+        if let Access::Frame { .. } = var {
+            self.store_var(&mut stms, var, Val::Int(Exp::Temp(i)));
+        }
+        stms.push(self.block(body, None));
+        pre.push(mk_for(i, h, int_exp(lo), int_exp(hi), stm(stms)));
         Frag {
             pre,
             val: Val::Unit,
@@ -584,6 +803,10 @@ impl Translate {
         match *access {
             Access::Int(t) => pre.push(Stm::Move(t, int_exp(val))),
             Access::Ptr(t, _) => pre.push(Stm::PMove(t, ptr_exp(val))),
+            Access::Frame { depth, field, .. } => {
+                let place = Addr::Field(self.frame_ptr(depth), field);
+                pre.push(Stm::Store(place, arg(val)));
+            }
             Access::Unit | Access::Never => self.discard(pre, val),
         }
     }
@@ -639,6 +862,10 @@ impl Translate {
             Place::Var(Access::Int(t)) => Frag::of(Val::Int(Exp::Temp(t))),
             Place::Var(Access::Ptr(t, ty)) => {
                 Frag::of(Val::Ptr(PExp::Temp(t), ty))
+            }
+            Place::Var(Access::Frame { depth, field, ty }) => {
+                let place = Addr::Field(self.frame_ptr(depth), field);
+                Frag::of(load(place, ty))
             }
             Place::Var(Access::Unit) => Frag::unit(),
             Place::Var(Access::Never) => Frag::never(vec![]),
@@ -762,6 +989,22 @@ fn arg(val: Val) -> Arg {
     match val {
         Val::Int(e) => Arg::Int(e),
         val => Arg::Ptr(ptr_exp(val)),
+    }
+}
+
+/// A variable in temporary `d`, of type `ty`.
+fn dst_access(d: Dst, ty: Ty) -> Access {
+    match d {
+        Dst::Int(t) => Access::Int(t),
+        Dst::Ptr(t) => Access::Ptr(t, ty),
+    }
+}
+
+/// The value in temporary `d`, as an argument.
+fn dst_arg(d: Dst) -> Arg {
+    match d {
+        Dst::Int(t) => Arg::Int(Exp::Temp(t)),
+        Dst::Ptr(t) => Arg::Ptr(PExp::Temp(t)),
     }
 }
 

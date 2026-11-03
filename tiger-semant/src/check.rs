@@ -10,7 +10,7 @@ use tiger_opt::shape::{self, Cert};
 use crate::diagnostic::{Diagnostic, DiagnosticKind as Kind, DuplicateKind};
 use crate::env::{ScopedEnv, ValueEntry, base_types, base_values};
 use crate::escape::find_escapes;
-use crate::translate::{Access, Callee, Frag, Operands, Place, Translate};
+use crate::translate::{Access, Frag, Operands, Place, Translate};
 use crate::types::{Type, TypeId, TypeStore};
 
 type Result<T> = std::result::Result<T, Diagnostic>;
@@ -44,16 +44,12 @@ pub struct Lowered {
 }
 
 /// Check `program` and lower it to the IR, after setting its escape flags
-/// ([`find_escapes`]). The IR comes when the check succeeds.
-///
-/// Programs that declare functions are not lowered yet (stage L2).
+/// ([`find_escapes`]), which decide what goes in frame records. The IR
+/// comes when the check succeeds.
 pub fn lower(program: &mut Expr) -> (CheckReport, Option<Lowered>) {
     find_escapes(program);
     let (report, tr, body) = run(program);
     let lowered = body.map(|body| {
-        if tr.has_funs {
-            unimplemented!("functions are lowered in stage L2");
-        }
         let (prog, cert) = tr.finish(body);
         Lowered { prog, cert }
     });
@@ -211,10 +207,11 @@ impl Checker {
             .collect()
     }
 
-    /// Bind a new variable of type `ty`, stored in a new place.
-    fn bind_var(&mut self, name: &str, ty: TypeId, assignable: bool) -> Access {
-        let access = self.tr.local(&self.types, ty);
-        self.bind(name, ty, assignable, access.clone());
+    /// Bind a new variable of type `ty`, stored in a new place: the frame
+    /// record if it escapes.
+    fn bind_var(&mut self, name: &str, ty: TypeId, escape: bool) -> Access {
+        let access = self.tr.local(&self.types, ty, escape);
+        self.bind(name, ty, true, access.clone());
         access
     }
 
@@ -406,24 +403,25 @@ impl Checker {
             }
             Expr::For {
                 iter_id,
+                escape,
                 iter_init,
                 iter_end,
                 body,
                 pos,
-                ..
             } => {
                 // The loop variable and this loop's break target are only
                 // in scope in the body, not in either bound.
                 let lo = self.check_expr(iter_init, TypeId::INT, *pos)?;
                 let hi = self.check_expr(iter_end, TypeId::INT, *pos)?;
-                let (i, body) = self.with_scope(|this| {
-                    let i = this.tr.for_var();
-                    this.bind(iter_id, TypeId::INT, false, i.clone());
+                let (i, var, body) = self.with_scope(|this| {
+                    let (i, var) = this.tr.for_var(*escape);
+                    this.bind(iter_id, TypeId::INT, false, var.clone());
                     let body = this.body(body, true)?;
                     this.expect(body.ty, TypeId::UNIT, *pos)?;
-                    Ok((i, body.frag))
+                    Ok((i, var, body.frag))
                 })?;
-                ExpTy::ok(TypeId::UNIT, self.tr.for_(&i, lo, hi, body))
+                let frag = self.tr.for_(i, &var, lo, hi, body);
+                ExpTy::ok(TypeId::UNIT, frag)
             }
             Expr::Break(pos) => {
                 ensure(self.in_loop, || Kind::BreakOutsideLoop.at(*pos))?;
@@ -550,7 +548,7 @@ impl Checker {
             (None, ty) => ty,
         };
         self.expect(init.ty, ty, var.pos)?;
-        let access = self.bind_var(&var.name, ty, true);
+        let access = self.bind_var(&var.name, ty, var.escape);
         Ok(self.tr.var_dec(&access, init.frag))
     }
 
@@ -620,8 +618,10 @@ impl Checker {
             .iter()
             .map(|dec| self.signature(dec))
             .collect::<Result<Vec<_>>>()?;
+        let mut callees = vec![];
         for (dec, (params, result)) in decs.iter().zip(signatures.clone()) {
-            let callee = Callee::Fun(self.tr.new_fun());
+            let callee = self.tr.new_fun();
+            callees.push(callee);
             let entry = ValueEntry::Function {
                 params,
                 result,
@@ -629,11 +629,13 @@ impl Checker {
             };
             self.venv.insert(dec.name.clone(), entry);
         }
-        for (dec, (params, result)) in decs.iter().zip(&signatures) {
+        let groups = decs.iter().zip(&signatures).zip(callees);
+        for ((dec, (params, result)), callee) in groups {
             self.tr.begin_fun();
             let body = self.with_scope(|this| {
                 for (param, &ty) in dec.params.iter().zip(params) {
-                    this.bind_var(&param.name, ty, true);
+                    let access = this.tr.param(&this.types, ty, param.escape);
+                    this.bind(&param.name, ty, true, access);
                 }
                 // A nested function cannot break out of its caller's loop.
                 let body = this.body(&dec.body, false)?;
@@ -650,7 +652,8 @@ impl Checker {
                 })?;
                 Ok(body.frag)
             })?;
-            self.tr.end_fun(body);
+            let result = self.tr.ty(&self.types, *result);
+            self.tr.end_fun(callee, body, result);
         }
         Ok(())
     }

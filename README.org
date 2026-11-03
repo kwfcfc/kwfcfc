@@ -60,7 +60,6 @@ cd tiger-opt && cargo verus verify
 - [X] Type checking
 - [X] Escape analysis
 - [X] Verified IR, optimiser and code generation to a model of LLVM IR
-- [-] Lowering from the checked AST to the IR (the main expression; not
-  functions yet)
+- [X] Lowering from the checked AST to the IR
 - [ ] LLVM IR generation (inkwell)
 - [ ] Runtime library

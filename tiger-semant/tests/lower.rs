@@ -1,6 +1,6 @@
-//! Lowering to the IR, without function declarations (stage L1): each
-//! program passes the two checkers of `tiger-opt` and runs on an
-//! interpreter of the IR, against its expected output and end.
+//! Lowering to the IR: each program passes the two checkers of `tiger-opt`
+//! and runs on an interpreter of the IR, against its expected output and
+//! end.
 mod support;
 
 use std::fs;
@@ -8,6 +8,7 @@ use std::path::Path;
 
 use support::lowered;
 use tiger_opt::sem::Fault;
+use tiger_opt::shape::{Shape, Ty};
 use tiger_testkit::interp::End;
 
 /// Run `source` on `input`; it must end as `end`, with output `output`.
@@ -363,12 +364,181 @@ fn unit_variables_have_no_storage() {
     );
 }
 
+// ----- functions ---------------------------------------------------------
+
+#[test]
+fn functions_and_recursion() {
+    expect(
+        r#"
+        let function fact(n: int): int =
+                if n = 0 then 1 else n * fact(n - 1)
+            function greet(s: string): string = concat("hi ", s)
+        in print(chr(ord("0") + fact(3)));
+           print(greet("you"))
+        end"#,
+        "6hi you",
+    );
+    expect(
+        r#"
+        let function even(n: int): int = if n = 0 then 1 else odd(n - 1)
+            function odd(n: int): int = if n = 0 then 0 else even(n - 1)
+        in print(if even(10) then "even" else "odd");
+           print(if odd(7) then "odd" else "even")
+        end"#,
+        "evenodd",
+    );
+}
+
+#[test]
+fn records_through_functions() {
+    expect(
+        r#"
+        let type node = {v: int, next: node}
+            function cons(v: int, next: node): node =
+                node{v = v, next = next}
+            function sum(l: node): int =
+                if l = nil then 0 else l.v + sum(l.next)
+            function last(l: node): node =
+                if l = nil then nil
+                else if l.next = nil then l else last(l.next)
+            var l := last(cons(4, cons(5, nil)))
+        in print(chr(ord("0") + sum(cons(1, cons(2, cons(3, nil))))));
+           print(chr(ord("0") + l.v));
+           if last(nil) = nil then print("nil")
+        end"#,
+        "65nil",
+    );
+}
+
+/// An escaping variable lives in the frame record of its function, which
+/// nested functions reach through static links.
+#[test]
+fn nested_functions_share_variables() {
+    expect(
+        r#"
+        let var n := 0
+            function inc() = n := n + 1
+        in inc(); inc();
+           print(chr(ord("0") + n))
+        end"#,
+        "2",
+    );
+    // two levels out, read and written
+    expect(
+        r#"
+        let function f(x: int): int =
+                let function g(): int =
+                        let function h(): int = (x := x + 1; x)
+                        in h() + x end
+                in g() + x end
+        in print(chr(ord("0") + f(1)))
+        end"#,
+        "6",
+    );
+    // an escaping parameter
+    expect(
+        r#"
+        let function count(n: int): int =
+                let function down() = if n > 0 then (n := n - 1; down())
+                in down(); n end
+        in print(chr(ord("0") + count(5)))
+        end"#,
+        "0",
+    );
+    // an escaping loop variable
+    expect(
+        r#"
+        let var s := ""
+        in for i := 1 to 3 do
+               let function digit(): string = chr(ord("0") + i)
+               in s := concat(s, digit()) end;
+           print(s)
+        end"#,
+        "123",
+    );
+}
+
+/// Each call has a frame record of its own.
+#[test]
+fn each_activation_has_its_own_frame() {
+    expect(
+        r#"
+        let function f(n: int): int =
+                let function get(): int = n
+                in if n = 0 then 0 else get() + f(n - 1) end
+        in print(chr(ord("0") + f(3)))
+        end"#,
+        "6",
+    );
+}
+
+/// A call of a function declared further out passes the frame record of
+/// the function it was declared in, found along the static links.
+#[test]
+fn calls_pass_static_links() {
+    expect(
+        r#"
+        let var count := 0
+            function tick() = count := count + 1
+            function f(n: int) =
+                let function g(k: int) = (tick(); if k > 0 then g(k - 1))
+                in g(n) end
+        in f(3);
+           print(chr(ord("0") + count))
+        end"#,
+        "4",
+    );
+}
+
+/// Variables declared after the frame record is made hold placeholders
+/// until then: `nil` for a record, a pointer never assigned for a string
+/// or an array.
+#[test]
+fn escaping_variables_of_every_type() {
+    expect(
+        r#"
+        let type r = {a: int}
+            type arr = array of int
+            function one(): int = 1
+            var s := "s"
+            var x := r{a = one()}
+            var v := arr[1] of 2
+            function show(): string =
+                concat(s, chr(ord("0") + x.a + v[0]))
+        in print(show());
+           s := "t"; x.a := 4; v[0] := 5;
+           print(show())
+        end"#,
+        "s3t9",
+    );
+}
+
+/// Only escaping variables go in frame records: here `y`, not `x` or the
+/// parameter `n`, so main's record has one field and `f` makes none.  (The
+/// parser marks every variable as escaping until `find_escapes` runs.)
+#[test]
+fn only_escaping_variables_go_in_frames() {
+    let lowered = lowered(
+        r#"
+        let var x := 1
+            var y := 2
+            function f(n: int): int = y + n
+        in x + f(3)
+        end"#,
+    );
+    let shapes = &lowered.cert.shapes;
+    let [Shape::Record(main_frame)] = &shapes[..] else {
+        panic!("one shape, main's frame record: {shapes:?}");
+    };
+    assert!(matches!(main_frame[..], [Ty::Int]), "{shapes:?}");
+}
+
 // ----- checked programs -------------------------------------------------
 
-/// Every program of the SML fixtures that checks and declares no function
-/// lowers to IR that passes both checkers.
+/// Every program of the SML fixtures that checks lowers to IR that passes
+/// both checkers.
 #[test]
-fn checked_fixtures_without_functions_lower() {
+fn checked_fixtures_lower() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let mut count = 0;
     for suite in ["shared", "semant"] {
@@ -379,12 +549,12 @@ fn checked_fixtures_without_functions_lower() {
             }
             let errors = path.with_extension("errors");
             let source = fs::read_to_string(&path).unwrap();
-            if errors.is_file() || source.contains("function") {
+            if errors.is_file() {
                 continue;
             }
             lowered(&source);
             count += 1;
         }
     }
-    assert!(count > 0);
+    assert_eq!(count, 21);
 }

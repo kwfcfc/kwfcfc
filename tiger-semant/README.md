@@ -27,9 +27,9 @@ same pass to the IR of `tiger-opt`: a `Lowered` holding the `Prog` and its
 shape certificate `Cert`, when the check succeeds, beside the `CheckReport`.
 What each construct becomes is the table in `tiger-opt/src/tiger.rs`. The
 output is meant for `tiger-opt`'s verified checkers, `check_prog` and
-`check_shapes`; lowering itself is not verified. Programs that declare
-functions are not lowered yet (stage L2: lifted functions, static links, and
-frame records for escaping variables).
+`check_shapes`; lowering itself is not verified. Nested functions become
+functions of the program, and escaping variables live in heap frame records
+reached through static links, so the IR needs nothing for either.
 
 ## Implementation
 
@@ -58,7 +58,13 @@ frame records for escaping variables).
   checks its place before the statements of its value. Temporaries are
   numbered per function, integers and pointers apart, and a pointer
   temporary's type goes into the certificate with one shape per record or
-  array type.
+  array type. As in Appel, every function takes a static link as parameter 0:
+  the frame record of the function it is declared in. A function makes its
+  own record on entry if anything uses it: the static link in field 0 (main
+  has none), then its escaping parameters and variables, the variables
+  holding placeholders (`0`, `nil`, or a pointer never assigned) until they
+  are declared. Outer variables, and the static link a call passes, are
+  reached by loading field 0 along the chain.
 - `escape.rs`: escape analysis (Appel, section 6.2). It walks one scoped
   environment of variables tagged with their function depth. Each flag stays
   on a stack while its scope is open and is written back to the AST when the
@@ -84,7 +90,9 @@ sibling project or an SML runtime.
 The lowering tests (`tests/lower.rs`) pass every lowered program through both
 checkers and run it on the interpreter of the IR in the test-only crate
 `tiger-testkit`, comparing the output and how the program ends: faults,
-`exit`, and the order of effects.
+`exit`, and the order of effects. Every SML fixture that checks passes both
+checkers, and `tests/testcases.rs` runs each case of `testcases/cases.json`
+and compares its output.
 
 `check` does not mutate the AST, and the IR it builds is dropped;
 `find_escapes` changes only the escape flags.
