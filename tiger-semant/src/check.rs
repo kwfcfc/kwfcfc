@@ -30,8 +30,18 @@ impl CheckReport {
     }
 }
 
-/// Check an already parsed program. No parsing, output, or mutation of the
-/// AST is performed by this entry point, and the IR is not kept.
+/// Check a parsed program. It does not print or change the AST, and it does
+/// not keep the IR.
+///
+/// ```
+/// use tiger_ast::{lexer::Lexer, tiger::ExpParser};
+/// use tiger_semant::{check, types::TypeId};
+///
+/// let program = ExpParser::new().parse(Lexer::new("1 + 2")).unwrap();
+/// let report = check(&program);
+/// assert_eq!(report.result, Ok(TypeId::INT));
+/// assert!(report.warnings.is_empty());
+/// ```
 pub fn check(program: &Expr) -> CheckReport {
     run(program).0
 }

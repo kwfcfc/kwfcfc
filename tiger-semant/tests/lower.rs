@@ -1,6 +1,6 @@
-//! Lowering to the IR: each program passes the two checkers of `tiger-opt`
-//! and runs on an interpreter of the IR, against its expected output and
-//! end.
+//! Tests of lowering. Each program must pass the IR checkers and run as
+//! expected on the interpreter.
+
 mod support;
 
 use std::fs;

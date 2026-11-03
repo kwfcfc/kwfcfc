@@ -1,5 +1,5 @@
-//! The programs of `testcases/`, lowered and run on the interpreter of the
-//! IR, against the expected output of each case of `testcases/cases.json`.
+//! Lower and run each case of `testcases/cases.json`, and compare its output.
+
 mod support;
 
 use std::collections::HashMap;

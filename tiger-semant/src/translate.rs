@@ -1,36 +1,9 @@
 //! Translation to the IR of `tiger-opt` (Appel's Translate, chapter 7).
 //!
-//! The type checker calls one function here for each construct it has
-//! checked, with the fragments of its parts, so a program is lowered in
-//! the same pass that checks it.  What each construct becomes is the table
-//! at the top of `tiger_opt::tiger`.
-//!
-//! IR expressions are pure: calls, of Tiger functions and of the runtime,
-//! are statements.  So an expression becomes a fragment (`Frag`): the
-//! statements to run first, then a pure value.  Tiger evaluates left to
-//! right, and which fault comes first can be observed, so when a later
-//! operand has statements of its own, the values of the earlier ones are
-//! saved in temporaries before them, unless they are constants.  A value
-//! that is not used is still evaluated, if evaluating it may fault.
-//!
-//! Temporaries are numbered per function, integers and pointers apart, and
-//! never reused.  A pointer temporary has the type of what it holds, for
-//! the certificate (`tiger_opt::shape::Cert`), which this module builds
-//! beside the program: a shape for each record and array type, numbered in
-//! the order lowering meets them.
-//!
-//! Nested functions become functions of the program, and the IR knows
-//! nothing of nesting: following Appel, every function takes a static link
-//! as its parameter 0, a pointer to the frame record of the function it is
-//! declared in.  A function's frame record holds its static link in field
-//! 0 (main's has none), then its escaping parameters and variables, in the
-//! order they are declared.  The function makes it on entry, if anything
-//! uses it, with a placeholder for each variable not declared yet: `0`,
-//! `nil` for a record, and for a string or an array a pointer temporary
-//! that is never assigned, which holds null.  Scoping guarantees that a
-//! variable is written before it is read.  A variable of an enclosing
-//! function is a field of that function's frame record, reached by loads of
-//! field 0 along the static links, and so is the static link a call passes.
+//! The type checker calls this module after it checks each construct, in
+//! the same pass. The table at the top of `tiger_opt::tiger` shows the IR
+//! of each construct.
+
 use std::collections::HashMap;
 use std::mem;
 
@@ -60,6 +33,9 @@ pub(crate) enum Val {
 }
 
 /// A lowered expression: statements, then a pure value.
+///
+/// In the IR, a call is a statement, not an expression. The calls of an
+/// expression go into `pre`.
 #[derive(Debug)]
 pub(crate) struct Frag {
     pub pre: Vec<Stm>,
@@ -142,10 +118,15 @@ pub(crate) enum Operands {
     Ptr,
 }
 
-/// The static link: pointer temporary 0 of every function.
+/// The static link: pointer temporary 0 and parameter 0 of each function.
+/// It points to the frame record of the function that contains the
+/// declaration.
 const LINK: Temp = 0;
 
 /// A function being lowered, or main.
+///
+/// Its frame record holds the static link in field 0 (main has none). The
+/// escaping parameters and variables follow, in the order of declaration.
 #[derive(Default)]
 struct Level {
     ints: Temp,
@@ -165,6 +146,10 @@ struct Level {
     fields: Vec<(Ty, Option<Dst>)>,
 }
 
+/// The program and its certificate, as the translation makes them.
+///
+/// Each function numbers its integer and pointer temporaries separately,
+/// from 0. The certificate gives the type of each pointer temporary.
 #[derive(Default)]
 pub(crate) struct Translate {
     strs: Vec<Vec<u8>>,

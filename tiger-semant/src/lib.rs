@@ -1,20 +1,8 @@
-//! Semantic analysis for Tiger programs represented by [`tiger_ast::ast`].
+//! Semantic analysis of Tiger programs from [`tiger_ast::ast`].
 //!
-//! [`check`] returns a program's type or its first semantic error, together
-//! with earlier warnings and the type store needed to inspect the result.
-//! [`find_escapes`] marks the variables that nested functions use.
-//! [`lower`] also lowers a checked program to the IR of `tiger-opt`.
-//! Parsing is provided by `tiger-ast`.
-//!
-//! ```
-//! use tiger_ast::{lexer::Lexer, tiger::ExpParser};
-//! use tiger_semant::{check, types::TypeId};
-//!
-//! let program = ExpParser::new().parse(Lexer::new("1 + 2")).unwrap();
-//! let report = check(&program);
-//! assert_eq!(report.result, Ok(TypeId::INT));
-//! assert!(report.warnings.is_empty());
-//! ```
+//! - [`check`] gives the type of a program, or its first semantic error.
+//! - [`find_escapes`] marks the variables that nested functions use.
+//! - [`lower`] checks a program and translates it to the IR of `tiger-opt`.
 
 mod check;
 pub mod diagnostic;

@@ -1,12 +1,9 @@
-//! An interpreter of the IR, to run what lowering produces.
+//! An interpreter of the IR, for the tests of lowering.
 //!
-//! Copied from `tiger-opt/tests/codegen.rs`: its direct interpreter of the
-//! IR (`eval`, `peval`, `exec`, `run_ir`) and its runtime, written from
-//! `RUNTIME_SPEC.md`.  The LLVM side and the layout of memory in bytes are
-//! left out, and two things changed: the string literals are the program's,
-//! not a fixed table, at addresses apart from every block; and a loop runs
-//! in a Rust loop rather than by one recursive call per iteration, with the
-//! same use of fuel, so long loops do not overflow the test's stack.
+//! It is a copy of the IR interpreter and the runtime from
+//! `tiger-opt/tests/codegen.rs`. It does not include the byte layout of
+//! memory or the LLVM part.
+
 use std::collections::HashMap;
 
 use tiger_opt::ir::{
@@ -454,6 +451,8 @@ fn run_ir(s: &Stm, st: &mut State, fuel: u64, fs: &[Fun], m: Mode) -> IrEnd {
             Ok(_) => run_ir(a, st, fuel, fs, m),
             Err(f) => IrEnd::Fault(f),
         },
+        // A Rust loop, not one recursive call for each iteration. A long
+        // loop does not overflow the stack of the test.
         Stm::While(c, b) => {
             let mut fuel = fuel;
             loop {

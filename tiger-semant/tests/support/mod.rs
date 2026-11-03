@@ -1,9 +1,6 @@
-//! Lowering a program, checking its IR, and running it.
-//!
-//! Every program that lowering produces must pass the two verified
-//! checkers of `tiger-opt`: `check_prog` (well-formed: calls, `break`
-//! levels) and `check_shapes` (well-typed against its certificate).  Only
-//! then is it run, by the interpreter of `tiger-testkit`.
+//! Lower a program, check its IR with the checkers of `tiger-opt`, and run
+//! it on the interpreter.
+
 #![allow(dead_code)] // each test crate uses part of this
 
 use tiger_ast::ast::Expr;
