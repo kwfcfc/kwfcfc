@@ -1,4 +1,6 @@
-//! Parenthesized sequences, grouping, nesting, and expression boundaries.
+//! Tests of sequences in parentheses: grouping, nesting, and the end
+//! of an expression.
+
 mod common;
 use common::{assign, call, int, name, op, parse, read, seq};
 use tiger_ast::ast::{Expr, Opcode};

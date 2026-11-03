@@ -1,4 +1,6 @@
-//! Expressions accepted as operator operands by the SML Tiger grammar.
+//! Tests of the expressions that the SML grammar of Tiger accepts as
+//! operands.
+
 mod common;
 use common::{and, assign, call, if_expr, int, name, neg, op, or, parse, read};
 use tiger_ast::ast::{Expr, Opcode, Pos};

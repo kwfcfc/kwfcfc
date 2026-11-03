@@ -1,6 +1,6 @@
-//! Positions are byte offsets into the source, counted from 0. Whatever comes
-//! before a token counts toward its offset: whitespace, line breaks, and
-//! comments, including characters in them that take more than one byte.
+//! Tests of positions. A position is a byte offset into the source, from 0.
+//! All the bytes before a token count, also those of whitespace and comments.
+
 mod common;
 use common::{name, op, parse, read};
 use tiger_ast::ast::Opcode;

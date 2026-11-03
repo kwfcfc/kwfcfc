@@ -1,4 +1,5 @@
-//! Literals and the unary minus branch of Term.
+//! Tests of literals and of unary minus.
+
 mod common;
 use common::{int, name, neg, op, parse, read};
 use lalrpop_util::ParseError;

@@ -1,5 +1,6 @@
-//! Binary opcode mapping, precedence, associativity, and malformed operands.
-//! Every operation is placed on its operator.
+//! Tests of binary operators: the opcodes, precedence, associativity,
+//! bad operands, and positions.
+
 mod common;
 use common::{and, int, op, or, parse};
 use tiger_ast::ast::Opcode;

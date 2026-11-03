@@ -1,29 +1,8 @@
 //! Escape processing for Tiger string literals.
 //!
-//! The lexer reads a literal as *raw delimited content*: it only looks for
-//! the closing quote and hands the text in between to
-//! [`apply_string_escapes`]. Everything that gives a backslash meaning -- and
-//! every diagnostic about a malformed literal -- lives here.
-//!
-//! The escapes are the ones listed in the Tiger reference manual (A.3):
-//!
-//! | sequence  | meaning                                                  |
-//! |-----------|----------------------------------------------------------|
-//! | `\n`      | end-of-line                                              |
-//! | `\t`      | tab                                                      |
-//! | `\^c`     | the control character `c`                                |
-//! | `\ddd`    | the character with ASCII code `ddd` (three digits)       |
-//! | `\"`      | a double quote                                           |
-//! | `\\`      | a backslash                                              |
-//! | `\f···f\` | dropped, where `f···f` is a run of formatting characters |
-//!
-//! All other uses of `\` are illegal.
-//!
-//! A literal denotes a **byte string**, not text: `size`, `ord`, `chr` and
-//! `getchar` all work one byte at a time, so a Tiger character is a byte and
-//! the value of a literal is a [`Vec<u8>`]. Nothing here decodes or produces
-//! UTF-8. The bytes are also ASCII throughout -- see [`MAX_CODE`] -- so a
-//! literal is as long as it looks, and one character of it is one byte.
+//! The lexer only finds the closing quote of a literal. This module gives
+//! the backslashes their meaning and reports each bad literal. A literal is
+//! a string of ASCII bytes, not UTF-8 text.
 
 use std::fmt;
 use std::iter::Peekable;
@@ -57,6 +36,20 @@ fn is_formatting(c: char) -> bool {
 
 /// Turns the raw content of a string literal (the text between the quotes,
 /// escapes still uninterpreted) into the bytes it denotes.
+///
+/// The escapes are the ones listed in the Tiger reference manual (A.3):
+///
+/// | sequence  | meaning                                                  |
+/// |-----------|----------------------------------------------------------|
+/// | `\n`      | end-of-line                                              |
+/// | `\t`      | tab                                                      |
+/// | `\^c`     | the control character `c`                                |
+/// | `\ddd`    | the character with ASCII code `ddd` (three digits)       |
+/// | `\"`      | a double quote                                           |
+/// | `\\`      | a backslash                                              |
+/// | `\f···f\` | dropped, where `f···f` is a run of formatting characters |
+///
+/// All other uses of `\` are illegal.
 ///
 /// A literal may not contain a bare newline: the only way to spread one over
 /// several lines is the `\f···f\` escape, so the check belongs here rather

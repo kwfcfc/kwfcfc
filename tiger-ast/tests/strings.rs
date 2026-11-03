@@ -1,6 +1,5 @@
-//! End-to-end checks that the hand-written lexer drives the generated parser:
-//! comments disappear before the grammar sees them, and string literals arrive
-//! with their escapes already applied.
+//! Tests of the lexer and the parser together. Comments do not get to
+//! the grammar, and string literals arrive with their escapes applied.
 
 use lalrpop_util::ParseError;
 

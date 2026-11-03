@@ -1,4 +1,5 @@
-//! Whole programs: every `.tig` file under the repository's `testcases/`.
+//! Parse each `.tig` file in `testcases/` of the repository.
+
 mod common;
 use common::parse;
 use std::fs;
