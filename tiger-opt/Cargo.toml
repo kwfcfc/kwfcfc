@@ -1,0 +1,16 @@
+[package]
+name = "tiger-opt"
+version = "0.1.0"
+authors = ["Pusen Yi"]
+edition = "2024"
+description = "Verus-verified optimisation rule engine for the Tiger Tree IR"
+
+[dependencies]
+# Must match the Verus release in nix/flake.nix.
+vstd = "=0.0.0-2026-10-25-0158"
+
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }

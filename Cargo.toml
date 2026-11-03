@@ -1,3 +1,3 @@
 [workspace]
 resolver = "3"
-members = ["tiger-ast", "tiger-semant"]
+members = ["tiger-ast", "tiger-opt", "tiger-semant"]
