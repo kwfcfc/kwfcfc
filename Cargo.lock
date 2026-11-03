@@ -491,6 +491,15 @@ name = "tiger-semant"
 version = "0.1.0"
 dependencies = [
  "tiger-ast",
+ "tiger-opt",
+ "tiger-testkit",
+]
+
+[[package]]
+name = "tiger-testkit"
+version = "0.1.0"
+dependencies = [
+ "tiger-opt",
 ]
 
 [[package]]

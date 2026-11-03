@@ -3,7 +3,8 @@
 //! [`check`] returns a program's type or its first semantic error, together
 //! with earlier warnings and the type store needed to inspect the result.
 //! [`find_escapes`] marks the variables that nested functions use.
-//! Parsing is provided by `tiger-ast`; this crate does not produce IR yet.
+//! [`lower`] also lowers a checked program to the IR of `tiger-opt`.
+//! Parsing is provided by `tiger-ast`.
 //!
 //! ```
 //! use tiger_ast::{lexer::Lexer, tiger::ExpParser};
@@ -19,7 +20,8 @@ mod check;
 pub mod diagnostic;
 mod env;
 mod escape;
+mod translate;
 pub mod types;
 
-pub use check::{CheckReport, check};
+pub use check::{CheckReport, Lowered, check, lower};
 pub use escape::find_escapes;

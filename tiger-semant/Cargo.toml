@@ -7,3 +7,7 @@ description = "Semantic analysis for the Tiger language"
 
 [dependencies]
 tiger-ast = { path = "../tiger-ast" }
+tiger-opt = { path = "../tiger-opt" }
+
+[dev-dependencies]
+tiger-testkit = { path = "../tiger-testkit" }

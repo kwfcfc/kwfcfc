@@ -1,13 +1,23 @@
 //! Lexical scopes for the separate type and variable/function namespaces.
 
 use tiger_ast::ast::Symbol;
+use tiger_opt::ir::{Lib, Rt, Sys};
 
+use crate::translate::{Access, Callee};
 use crate::types::TypeId;
 
 #[derive(Debug, Clone)]
 pub(crate) enum ValueEntry {
-    Variable { ty: TypeId, assignable: bool },
-    Function { params: Vec<TypeId>, result: TypeId },
+    Variable {
+        ty: TypeId,
+        assignable: bool,
+        access: Access,
+    },
+    Function {
+        params: Vec<TypeId>,
+        result: TypeId,
+        callee: Callee,
+    },
 }
 
 /// The number of buckets, as in Appel's Program 5.2.
@@ -86,19 +96,35 @@ pub(crate) fn base_types() -> ScopedEnv<TypeId> {
 pub(crate) fn base_values() -> ScopedEnv<ValueEntry> {
     use TypeId as T;
     let mut env = ScopedEnv::new();
-    for (name, params, result) in [
-        ("print", vec![T::STRING], T::UNIT),
-        ("flush", vec![], T::UNIT),
-        ("getchar", vec![], T::STRING),
-        ("ord", vec![T::STRING], T::INT),
-        ("chr", vec![T::INT], T::STRING),
-        ("size", vec![T::STRING], T::INT),
-        ("substring", vec![T::STRING, T::INT, T::INT], T::STRING),
-        ("concat", vec![T::STRING, T::STRING], T::STRING),
-        ("not", vec![T::INT], T::INT),
-        ("exit", vec![T::INT], T::UNIT),
+    for (name, params, result, rt) in [
+        ("print", vec![T::STRING], T::UNIT, Rt::Sys(Sys::Print)),
+        ("flush", vec![], T::UNIT, Rt::Sys(Sys::Flush)),
+        ("getchar", vec![], T::STRING, Rt::Sys(Sys::Getchar)),
+        ("ord", vec![T::STRING], T::INT, Rt::Lib(Lib::Ord)),
+        ("chr", vec![T::INT], T::STRING, Rt::Lib(Lib::Chr)),
+        ("size", vec![T::STRING], T::INT, Rt::Lib(Lib::Size)),
+        (
+            "substring",
+            vec![T::STRING, T::INT, T::INT],
+            T::STRING,
+            Rt::Lib(Lib::Substring),
+        ),
+        (
+            "concat",
+            vec![T::STRING, T::STRING],
+            T::STRING,
+            Rt::Lib(Lib::Concat),
+        ),
+        ("not", vec![T::INT], T::INT, Rt::Lib(Lib::Not)),
+        ("exit", vec![T::INT], T::UNIT, Rt::Sys(Sys::Exit)),
     ] {
-        env.insert(name.into(), ValueEntry::Function { params, result });
+        let callee = Callee::Rt(rt);
+        let entry = ValueEntry::Function {
+            params,
+            result,
+            callee,
+        };
+        env.insert(name.into(), entry);
     }
     env
 }

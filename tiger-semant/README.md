@@ -1,7 +1,8 @@
 # tiger-semant
 
 Semantic analysis library for the Tiger compiler workspace. It depends on
-`tiger-ast` for the AST and shares the workspace's build and test commands.
+`tiger-ast` for the AST and on `tiger-opt` for the IR it lowers to, and shares
+the workspace's build and test commands.
 
 The `check(&Expr)` entry point checks a parsed program and returns a
 `CheckReport` containing:
@@ -21,6 +22,15 @@ its declaration uses it. A use in an inner `let` or loop of the same function
 does not count. Like Appel's `FindEscape`, it runs on the parsed program and
 does not need the type checker.
 
+`lower(&mut Expr)` finds the escapes, checks the program, and lowers it in the
+same pass to the IR of `tiger-opt`: a `Lowered` holding the `Prog` and its
+shape certificate `Cert`, when the check succeeds, beside the `CheckReport`.
+What each construct becomes is the table in `tiger-opt/src/tiger.rs`. The
+output is meant for `tiger-opt`'s verified checkers, `check_prog` and
+`check_shapes`; lowering itself is not verified. Programs that declare
+functions are not lowered yet (stage L2: lifted functions, static links, and
+frame records for escaping variables).
+
 ## Implementation
 
 - `types.rs`: type identities, alias resolution, compatibility, and joins.
@@ -37,7 +47,18 @@ does not need the type checker.
 - `check.rs`: expressions, lvalues, and declaration groups. Types and functions
   are registered in two passes to support mutual recursion, and pure alias
   cycles are rejected. Loop variables are read-only and break cannot cross a
-  function boundary.
+  function boundary. Like SML's `transExp`, each expression yields its type
+  and its IR, built by `translate.rs` once its checks pass, so the checks and
+  their order are unchanged.
+- `translate.rs`: the IR of each construct (Appel's Translate). IR expressions
+  are pure, so an expression becomes statements followed by a pure value.
+  When a later operand has statements, earlier values are saved in
+  temporaries first, keeping Tiger's left-to-right order and its first fault;
+  an unused value that may fault is still evaluated. An assignment finds and
+  checks its place before the statements of its value. Temporaries are
+  numbered per function, integers and pointers apart, and a pointer
+  temporary's type goes into the certificate with one shape per record or
+  array type.
 - `escape.rs`: escape analysis (Appel, section 6.2). It walks one scoped
   environment of variables tagged with their function depth. Each flag stays
   on a stack while its scope is open and is written back to the AST when the
@@ -60,8 +81,12 @@ programs. See [the fixture notes](tests/fixtures/sml/README.md) for provenance
 and the parser and cycle diagnostic differences. Tests do not require the
 sibling project or an SML runtime.
 
-Frame allocation, optimization, and LLVM IR generation remain later milestones.
-The checker does not mutate the AST or produce a placeholder IR expression;
+The lowering tests (`tests/lower.rs`) pass every lowered program through both
+checkers and run it on the interpreter of the IR in the test-only crate
+`tiger-testkit`, comparing the output and how the program ends: faults,
+`exit`, and the order of effects.
+
+`check` does not mutate the AST, and the IR it builds is dropped;
 `find_escapes` changes only the escape flags.
 
 ## Development
