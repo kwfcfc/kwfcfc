@@ -15,6 +15,12 @@ The `check(&Expr)` entry point checks a parsed program and returns a
 kinds also retain names, expected/actual types, operators, and other context for
 richer presentation.
 
+`find_escapes(&mut Expr)` sets the `escape` flag of every variable, parameter,
+and loop variable. A variable escapes only when a function nested deeper than
+its declaration uses it. A use in an inner `let` or loop of the same function
+does not count. Like Appel's `FindEscape`, it runs on the parsed program and
+does not need the type checker.
+
 ## Implementation
 
 - `types.rs`: type identities, alias resolution, compatibility, and joins.
@@ -32,6 +38,11 @@ richer presentation.
   are registered in two passes to support mutual recursion, and pure alias
   cycles are rejected. Loop variables are read-only and break cannot cross a
   function boundary.
+- `escape.rs`: escape analysis (Appel, section 6.2). It walks one scoped
+  environment of variables tagged with their function depth. Each flag stays
+  on a stack while its scope is open and is written back to the AST when the
+  scope closes, since the declaring node is still borrowed while its uses are
+  visited.
 - `diagnostic.rs`: structured errors and warnings with source presentation.
 
 The semantics follow the Tiger Language Reference Manual, A.2–A.4, and the SML
@@ -44,14 +55,14 @@ Their paired checks precede the final field-count check, preserving the SML
 order.
 
 The test suite includes 81 pinned SML programs (80 semantic cases and one syntax
-error), focused semantic tests, and the workspace's existing Tiger programs.
-See [the fixture notes](tests/fixtures/sml/README.md) for provenance and the parser
-and cycle diagnostic differences. Tests do not require the sibling project or an
-SML runtime.
+error), focused semantic and escape tests, and the workspace's existing Tiger
+programs. See [the fixture notes](tests/fixtures/sml/README.md) for provenance
+and the parser and cycle diagnostic differences. Tests do not require the
+sibling project or an SML runtime.
 
-Escape analysis, IR, frame allocation, translation, and canonicalization remain
-later milestones. The checker does not mutate the AST or produce a placeholder
-IR expression.
+Frame allocation, optimization, and LLVM IR generation remain later milestones.
+The checker does not mutate the AST or produce a placeholder IR expression;
+`find_escapes` changes only the escape flags.
 
 ## Development
 

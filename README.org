@@ -8,7 +8,7 @@ Implementation/, written in Rust.
 | Path             | Contents                                            |
 |------------------+-----------------------------------------------------|
 | =tiger-ast/=     | Lexer (logos), LALRPOP grammar, and AST              |
-| =tiger-semant/=  | Type checking and semantic diagnostics              |
+| =tiger-semant/=  | Type checking, diagnostics, and escape analysis     |
 | =testcases/=    | Whole Tiger programs with expected input and output; |
 |                  | see =testcases/README.md=                            |
 | =nix/=          | Nix flake providing the development shell            |
@@ -34,6 +34,8 @@ cargo test
 - [X] Lexer
 - [X] Parser
 - [X] Type checking
-- [ ] Escape analysis
-- [ ] LLVM IR generation (inkwell)
+- [X] Escape analysis
+- [ ] Frame analysis
+- [ ] Optimization rules, with rewrites verified in Verus
+- [ ] LLVM IR generation (inkwell, behind a wrapper)
 - [ ] Runtime library
