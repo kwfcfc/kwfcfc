@@ -1,59 +1,11 @@
-//! Verified translation from the IR to the LLVM model (`lir`).
+//! Verified translation from the IR to the LLVM model (`lir`): expressions,
+//! and straight-line statements to one basic block.
 //!
-//! This part covers expressions of both sorts, loads included, and
-//! straight-line statements (`Nop`, `Move`, `PMove`, `Store`, `Seq`, and
-//! `RtCall`), which become one basic block.  The proof shows that the
-//! block computes what the IR computes, faults or exits where the IR does,
-//! in the same world, and never reaches LLVM's undefined behaviour; or that
-//! it runs out of memory, with a prefix of the IR's events.  A call of a
-//! Tiger function ends a basic block, so it is in `cfg.rs`.
-//!
-//! A field or an element (`Addr`) is found by code that computes the
-//! pointer, then for an element the index, checks for `nil` and, for an
-//! element, the bounds against the array's length in word `0`, in the
-//! IR's order, and leaves the pointer and the byte offset of the word
-//! (`addr_code_ok`): `k * S` for field `k`, `(i + 1) * S` for element `i`,
-//! where `S = W / 8`.  A load or a store then uses that word, which holds
-//! what the IR's place holds (`layout.rs`).
-//!
-//! A runtime call (`RtCall`) is the code for its arguments, left to right
-//! (`args_code_ok`), then a `call` with their operands, whose result goes
-//! straight to the register of the IR's temporary.  The runtime does on
-//! the heap what it does on the IR's memory (`layout::lemma_lib_same`), so
-//! the states still agree after it, for the heap typing extended with the
-//! new string, if any.  An array is a `call` of `init_array` or
-//! `init_array_ptr`, which make it as the layout has it, length first.
-//!
-//! A record is expanded (decisions 23, 40, 42 of `OPT_HANDOFF.md`): the
-//! code for the fields, `alloc_record(n)` into a scratch register `p`, a
-//! store of each field, then `x := p`.  In between, the heap has a block
-//! the IR's memory has not yet; the proof follows it word by word
-//! (`lemma_init_stores`), for whatever `alloc_record` left in it.
-//!
-//! The IR's temporaries are the registers below `base`, integer temporary
-//! `t` in integer register `t` and pointer temporary `x` in pointer
-//! register `x`; an expression's intermediate values go to fresh scratch
-//! registers from `base` up, which every statement reuses.
-//!
-//! The proofs are Hoare-style.  Correctness of a piece of code is a triple
-//! (`computes`, `pcomputes`, `exp_code_ok`, `pexp_code_ok`,
-//! `stm_code_ok`); instructions are reasoned
-//! about with three rules (`rule_write`, `rule_write2`, `rule_guard`); and
-//! the operator proofs are proof outlines: one rule per instruction, with
-//! the assertion that holds after it in a comment.
-//!
-//! The triples for IR code start from a machine state that agrees with a
-//! well-typed state of the IR (`agree`, `layout.rs`), for every
-//! certificate `cert` under which the code is well-typed and every heap
-//! typing `ht`.  Expression code then computes the IR's value; statement
-//! code ends in a state that agrees with the IR's, for a heap typing that
-//! extends `ht` (`agree_grown`).
-//!
-//! The operator proofs keep `wrap` folded (`hide(wrap)`): its definition
-//! is a `%` by a modulus that depends on `W`, and unfolding it at every
-//! intermediate state makes them slow and sensitive to unrelated changes
-//! in the query.  What they need to know about `wrap` comes from lemmas
-//! such as `lemma_wrap_id` and `lemma_wrap_in_range`.
+//! `theorem_block_correct` shows that the block does what the IR does, or
+//! runs out of memory, and that it has no undefined behaviour.  The proofs are
+//! Hoare triples (`exp_code_ok`, `stm_code_ok`).  A call of a Tiger function
+//! ends a basic block, so `cfg.rs` compiles it.
+
 use crate::ir::*;
 #[allow(unused_imports)] // used only in specifications and proofs
 use crate::layout::*;
@@ -695,6 +647,11 @@ pub open spec fn op_code_ok(
 }
 
 // ===== operator code ====================================================
+
+// The operator proofs keep `wrap` folded (`hide(wrap)`).  Its definition is
+// a `%` by a modulus that depends on `W`.  A proof that unfolds it at each
+// state is slow, and unrelated changes in the query can break it.  Lemmas
+// such as `lemma_wrap_id` and `lemma_wrap_in_range` give the facts.
 
 /// Code for `+ - *`: an instruction without `nsw` when overflow wraps; the
 /// overflow intrinsic and a guard when it traps.

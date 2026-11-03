@@ -1,22 +1,7 @@
-//! Loop unrolling.
-//!
-//! An innermost loop whose condition and body together have at most
-//! `max_body` nodes is unrolled once:
-//!
-//! ```text
-//! while c do b   ==>   while c do (b; if c then b)
-//! ```
-//!
-//! This needs no trip-count analysis.  Only innermost loops are unrolled,
-//! so copies are never copied again and the code grows by at most a factor
-//! of two, and by at most `max_body + 1` nodes per loop.  Both copies of
-//! `b` are in the same `While`, so a `break` in either leaves the same loops
-//! as in the original.
-//!
-//! Unrolling is not lock-step (the unrolled loop finishes with less fuel),
-//! so it is proved by a simulation in both directions: the unrolled program
-//! finishes like the original with the same fuel, and the original finishes
-//! like the unrolled one with twice the fuel.
+//! Loop unrolling.  An innermost loop with at most `max_body` nodes becomes
+//! `while c do (b; if c then b)`.  The proof is a simulation in the two
+//! directions, because the unrolled loop needs less fuel.
+
 use crate::ir::*;
 #[allow(unused_imports)] // used only in specifications and proofs
 use crate::refine::*;

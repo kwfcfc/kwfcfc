@@ -1,77 +1,11 @@
 //! A model of the subset of LLVM IR that code generation emits
 //! (specification and data types).
 //!
-//! The machine state (`LState`) is a type of its own, apart from the IR's
-//! `Env`:
-//!
-//! - `ints` and `ptrs` are the `alloca` slots of type `iW` and `ptr`, as
-//!   in clang's `-O0` output; `mem2reg` turns them into SSA values.  Their
-//!   addresses never escape, so they are not part of the heap, as CompCert
-//!   treats local variables whose address is not taken.  An instruction
-//!   reads its operands from slots and writes its result to a slot, so the
-//!   emitter expands each instruction into loads, one LLVM instruction (or
-//!   a short fixed sequence, noted below), and a store.
-//! - `heap` holds the objects the runtime allocated and the string
-//!   literals (global constants).  A pointer is `null` or an object, its
-//!   provenance; the model leaves out numeric addresses.  An address is an
-//!   object and a byte offset into it.
-//! - `world` is the program's dealings with the outside world, as in the
-//!   IR.
-//! - `room` is how many more bytes the runtime's allocator gives.
-//!
-//! Every Tiger value takes one word of `W` bits: integers are `iW`, and
-//! pointers are `W` bits wide on every target planned.  (A target with
-//! narrower pointers, such as wasm32 with 64-bit integers, would need
-//! another heap model.)  An object of words has a word at each byte offset
-//! `k * W/8`; an access anywhere else is undefined, as a misaligned or
-//! out-of-bounds access is in LLVM.  How the IR's blocks are laid out in
-//! words is `layout.rs`'s concern.
-//!
-//! The semantics follows the LLVM Language Reference for the instructions
-//! used, including where they are undefined: `sdiv` by zero or of `MIN` by
-//! `-1` is immediate undefined behaviour.  Arithmetic carries no `nsw`, so
-//! it wraps.  Where LLVM is lenient the model is strict, so that the proofs
-//! show that code generation does not rely on it: loading an integer from a
-//! word that holds a pointer, or a pointer from one that holds an integer,
-//! is undefined here.
-//!
-//! A call of the runtime library (`Instr::Call`) follows the library's
-//! specification, which is trusted (`RUNTIME_SPEC.md`).  Strings are laid
-//! out the same way in the heap and in the IR's memory, as bytes, so for
-//! the `Sys` and `Lib` functions it is the IR's `rt_call` on the heap.  The
-//! allocation functions make blocks as the layout has them:
-//! `alloc_record(n)` a block of `n` words whose contents are left
-//! unspecified (`junk`), and `init_array(n, v)` the length and then `n`
-//! copies of `v`.  A call that allocates takes the new object's bytes
-//! (`obj_bytes`, at least a word for an object of words) from `room`; if
-//! there are not enough, the program ends with `OutOfMemory`, as the
-//! runtime's allocator ends it when its cap is reached.  The operands
-//! must have the sorts of the function's parameters, and the register for
-//! the result the sort of the result: otherwise the call would not match
-//! the function's declaration, and the model makes it undefined.
-//!
-//! A function (`LFun`) is a control-flow graph of basic blocks
-//! (`BasicBlock`), its parameters, its result and its scratch base.  A
-//! block is straight-line instructions, then a terminator: `br`, a
-//! conditional `br`, a call of a Tiger function, or `ret`.  `run_cfg` runs
-//! a graph, given the functions of the program.  A call (`Term::Call`) is
-//! a `call` and then a `br` to the block given.  It runs the callee in a
-//! new activation: its slots all read `0` or `null` but for the parameters
-//! (code generation clears them on entry), with the caller's heap, world
-//! and room.  When the callee returns, the caller has its own slots back,
-//! with the callee's heap, world and room, and the result in the slot
-//! given.  Saving registers across a call (caller- and callee-saved) is
-//! the backend's business, below this model: a slot is an `alloca` of its
-//! own activation.
-//!
-//! LLVM has no fuel; the model uses a unit of fuel per jump and per call,
-//! the callee's included, so that the fuel bounds them over the whole run,
-//! and a run that returns has what it did not use left (`CRes::Ret`) for
-//! the caller to go on with.  So a run that never ends, by a loop or by
-//! recursion, runs out of fuel for every fuel, as in the IR.  A run that
-//! runs out of fuel keeps the outside world, so the events of a run that
-//! never ends are observable too: they only grow, with the fuel and along
-//! the run (`lemma_run_cfg_events`, `lemma_run_cfg_events_mono`).
+//! The machine state (`LState`) has slots, a heap, the outside world, and the
+//! room left for the allocator.  A function (`LFun`) is a control-flow graph
+//! of basic blocks, and `run_cfg` runs it.  The section "Code generation" of
+//! `README.md` explains the model.
+
 use crate::ir::*;
 #[allow(unused_imports)] // used only in specifications and proofs
 use crate::prog::*;
@@ -85,11 +19,15 @@ verus! {
 /// A slot (`alloca`): of type `iW` among the integer registers, `ptr`
 /// among the pointer registers.  The IR's temporaries are the registers
 /// below the program's scratch base; code generation allocates scratch
-/// registers above it.
+/// registers above it.  The address of a slot never escapes, so the slots
+/// are not part of the heap, as CompCert treats local variables whose
+/// address is not taken.
 pub type Reg = u32;
 
 /// The heap: the IR's memory type, but each block laid out for the target
-/// (`layout.rs`), an array with its length first.
+/// (`layout.rs`), an array with its length first.  Each value takes one
+/// word of `W` bits, because pointers have `W` bits on each planned target.
+/// A target with narrower pointers, such as wasm32, needs another model.
 pub type Heap = Mem;
 
 /// Machine state: integer and pointer slots, the heap, the outside world,

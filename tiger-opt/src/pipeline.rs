@@ -1,9 +1,6 @@
-//! Running passes in sequence.
-//!
-//! `run_pipeline` returns the program after every pass, and proves that each
-//! step is equivalent to the previous one, that every intermediate program is
-//! equivalent to the input, and that code size stays within the product of the
-//! per-pass growth factors.
+//! Passes in sequence.  `run_pipeline` gives the program after each pass.  It
+//! proves that each step and each prefix is correct, and it bounds the size.
+
 use crate::fold::*;
 use crate::ir::*;
 #[allow(unused_imports)] // used only in specifications and proofs

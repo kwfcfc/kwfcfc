@@ -1,6 +1,7 @@
-//! Branch folding: resolve `If`/`While` on constant conditions and drop
-//! `Nop`s from sequences.  (A literal outside the target range is
-//! truncated, so `If` is only folded on literals that fit.)
+//! Branch folding.  An `If` on a constant becomes the branch that it takes, a
+//! `While` on `0` becomes `Nop`, and sequences lose their `Nop`s.  Only a
+//! constant that fits the width `W` folds.
+
 use crate::ir::*;
 #[allow(unused_imports)] // used only in specifications and proofs
 use crate::refine::*;

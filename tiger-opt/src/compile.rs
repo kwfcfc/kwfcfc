@@ -1,33 +1,11 @@
-//! Verified compilation of whole programs (decisions 56 to 58 of
-//! `OPT_HANDOFF.md`).
+//! Verified compilation of whole programs, and the compiler from the IR on:
+//! the optimiser, then code generation.
 //!
-//! `compile_prog` keeps the string literals, and compiles every function
-//! to a graph of its own (`cfg::compile_funs`) and the main statement to a
-//! graph (`cfg::compile_body`).  Tiger has no `main`: the main statement is
-//! the program's top-level expression, so its graph is a plain `Cfg`, and
-//! nothing calls it.  The compiled program runs the main graph from the
-//! start state, under the functions' graphs (`run_prog`); its `ret` is the
-//! program's normal end.  The runtime's entry calls the compiled main, then
-//! flushes the output and exits with code `0` (`RUNTIME_SPEC.md` §4); that
-//! wrapper is the runtime's, outside these theorems.
-//!
-//! `theorem_prog_correct` is `cfg::theorem_cfg_correct` from the start:
-//! a program that is well-typed under a certificate starts in states that
-//! agree (`layout::lemma_init_agree`), and its functions are well-typed.
-//! It adds that the main statement never ends by a `break`
-//! (`cfg::lemma_cfg_breaks`).
-//!
-//! `compile` is the whole pipeline from the IR: the optimiser, with a list
-//! of passes that may be empty, then `compile_prog`.  Every pass is proved
-//! (decision 58), so the optimised program is equivalent to the source
-//! (`prog_equiv`), and `theorem_compile_correct` relates a run of the
-//! compiled program to the source's.  The optimiser changes the fuel a run
-//! needs, so the two are related up to fuel, as `prog_equiv` relates
-//! programs: what the machine does with some fuel, the source does with
-//! some fuel (`machine_in_source`), and the other way round
-//! (`source_in_machine`); and they diverge together
-//! (`theorem_compile_diverges`).  Either way the machine may instead run
-//! out of memory, with a prefix of the source's events.
+//! `theorem_prog_correct` covers `compile_prog`, and `theorem_compile_correct`
+//! covers `compile`.  The entry of the runtime calls the main graph, then
+//! flushes the output and exits (`RUNTIME_SPEC.md` §4).  This part is outside
+//! the theorems.
+
 use crate::cfg::*;
 use crate::ir::*;
 #[allow(unused_imports)] // used only in specifications and proofs

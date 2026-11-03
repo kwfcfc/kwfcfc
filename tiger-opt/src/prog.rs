@@ -1,22 +1,9 @@
-//! Whole programs: a table of string literals, a table of functions and a
+//! Whole programs: a table of string literals, a table of functions, and a
 //! main statement.
 //!
-//! A program starts in `init_env`: no temporary set, string literal `k` in
-//! block `k`, no other block, no events, and the input given.
-//!
-//! The passes are proved for statements under every table of functions
-//! (`equiv` quantifies over it).  Optimising a program, though, changes the
-//! table too: `optimize_prog` optimises every function's body and result as
-//! well as the main statement.  `theorem_prog_equiv` covers that: replacing
-//! every function by an equivalent one and the main statement by an
-//! equivalent one gives an equivalent program.  `prog_equiv` quantifies
-//! over every start state, `init_env` among them, and `optimize_prog`
-//! keeps the string literals.
-//!
-//! The proof (`lemma_replace`) runs a statement under the new table instead
-//! of the old one, by induction on fuel.  At a call it switches to the new
-//! body, which may need a different amount of fuel (an unrolled loop needs
-//! less), so the lemma returns the fuel it needs rather than keeping it.
+//! `optimize_prog` optimises each function and the main statement, and
+//! `theorem_prog_equiv` shows that the result is equivalent.
+
 use crate::ir::*;
 use crate::pipeline::*;
 #[allow(unused_imports)] // used only in specifications and proofs

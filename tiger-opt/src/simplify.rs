@@ -1,15 +1,6 @@
-//! Expression simplification.
-//!
-//! Each rewrite rule is a separately verified function with the same
-//! contract (`rule_ok`): when it fires, the result evaluates exactly like the
-//! input expression (faults included), is no larger, and is well-typed
-//! wherever the input is (`shape::keeps_exp`).  `rewrite_binop`
-//! tries the rules in order on a node whose operands are already simplified;
-//! `simplify_exp` and `simplify_stm` apply it bottom-up everywhere.
-//!
-//! Since faults are observable, a rule may only drop an operand that cannot
-//! fault (`total`), and reassociation, which can remove an overflow, only
-//! fires when overflow wraps.
+//! Expression simplification.  Each rewrite rule has the contract `rule_ok`,
+//! and `simplify_stm` applies the rules bottom-up.
+
 use crate::ir::*;
 #[allow(unused_imports)] // used only in specifications and proofs
 use crate::refine::*;

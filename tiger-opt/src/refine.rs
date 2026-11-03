@@ -1,16 +1,9 @@
-//! Correctness criterion: equivalence.
+//! The correctness criterion `equiv`, and its soundness theorem
+//! `theorem_equiv_sound`.
 //!
-//! The IR has no undefined behaviour, so an optimisation must preserve
-//! behaviour exactly.  `equiv(p, q, mode)` says that, under every table of
-//! functions and from every state, every run of either statement is matched
-//! by a run of the other that gets at least as far (`approx`): a finished
-//! run (terminated, left by a `break`, faulted or exited) by one that
-//! finishes the same way, and a run that ran out of fuel by one with at
-//! least its events.  `theorem_equiv_sound` spells out what this means: the
-//! two terminate with the same states, break with the same states, fault
-//! and exit the same way after the same events, diverge together, and
-//! produce the same finite sequences of events, so a loop that prints
-//! forever is not equivalent to one that loops silently.
+//! From each state, two equivalent statements end in the same way after the
+//! same events, or both diverge with the same events.
+
 #[allow(unused_imports)] // used only in specifications and proofs
 use crate::ir::*;
 #[allow(unused_imports)] // used only in specifications and proofs

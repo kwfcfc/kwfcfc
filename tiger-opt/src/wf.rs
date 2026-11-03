@@ -1,26 +1,10 @@
-//! What the type checker guarantees of a checked program, stated on the IR.
+//! What the type checker guarantees of a program, stated on the IR
+//! (`wf_prog`), and the checker `check_prog`.
 //!
-//! The type checker rejects a call of a function that is not declared, a
-//! call with the wrong number or sorts of arguments, and a `break` outside
-//! a loop of its own function.  `exec` is a total function, so `sem.rs`
-//! still has to say what such programs do: a missing function never
-//! returns, arguments are bound to parameters by position, a value of the
-//! wrong sort assigns `0` or `nil`, and a `break` that leaves a function
-//! body ends the body.  `wf_prog` states that none of this happens, so for
-//! a well-formed program those choices are never used:
-//!
-//! - every call names a function of the table, passes one argument of the
-//!   right sort per parameter, and assigns the result to a temporary of
-//!   its sort, if to any (`calls_ok`); so the arguments give one value of
-//!   the right sort per parameter (`lemma_eval_args_sorts`);
-//! - no `break` leaves the main statement or a function body
-//!   (`break_depth` is `0`), so neither ends in `Break`
-//!   (`theorem_wf_no_break`).
-//!
-//! Lowering is not verified, so `check_prog` checks the program it produces
-//! and is proved to compute exactly `wf_prog`.  Every pass keeps these
-//! properties (`keeps_wf`), so `optimize_prog` turns a well-formed program
-//! into a well-formed one, and code generation can rely on them.
+//! In a well-formed program, each call fits the function that it calls, and
+//! no `break` leaves a function body.  Each pass keeps these properties
+//! (`keeps_wf`).
+
 use crate::ir::*;
 #[allow(unused_imports)] // used only in specifications and proofs
 use crate::sem::*;

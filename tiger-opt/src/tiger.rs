@@ -35,66 +35,21 @@
 //! | `Call` of a library function           | `RtCall` of `Sys` or `Lib`      |
 //! | `Let` with function declarations       | functions of the `Prog`         |
 //!
-//! A record's fields and an array's size and initial value are evaluated
-//! left to right before the `RtCall`, as the Tiger manual requires, so the
-//! new block holds its values from the start.  Records and arrays are both
-//! blocks of words in the IR; a record's field is a word at a fixed
-//! number, an array's element a word at a computed index, checked against
-//! the number of words (`sem::eval_addr`).  Both check for `nil`.
+//! Lowering evaluates the operands of an operator and the arguments of a
+//! call from left to right, before the operation.  The same applies to the
+//! fields of a record, and to the size and initial value of an array.
 //!
-//! The constructs without an IR node of their own are built here from IR
-//! nodes, with an `mk_*` function for lowering and a lemma that states what
-//! they mean in Tiger:
+//! In `Break(n)`, `n` is the number of IR loops between the `break` and the
+//! IR loop of its Tiger loop.  A `while` test with statements adds one IR
+//! loop.
 //!
-//! - `a > b` and `a >= b` are `(a <= b) == 0` and `(a < b) == 0`
-//!   (`lemma_gt`, `lemma_ge`).  The operands are not swapped: evaluation is
-//!   left to right, and swapping them could change which fault comes first.
-//! - `p <> q` on records and arrays is `PtrEq(p, q) == 0` (`lemma_ptr_ne`).
-//! - `while c do body`, when `c` needs statements `pre` before a pure
-//!   expression, is `while 1 do (pre; if c then body else Break(0))`
-//!   (`lemma_while_pre`).  Without `pre`, lowering uses `While(c, body)`,
-//!   which is equivalent (`lemma_while_no_pre`).
-//! - `for i := lo to hi do body` evaluates `lo` into `i` and `hi` into `h`,
-//!   then tests `i <= h` and runs `body; if i == h then Break(0) else
-//!   i := i + 1` in a `while 1` (`lemma_for`).  It compares before it
-//!   increments, so `hi = MAX` neither wraps around nor overflows.  The
-//!   lemma needs `body` not to assign `i` or `h`.  The type checker forbids
-//!   assigning the loop variable, and lowering takes `h` fresh.  An escaping
-//!   loop variable lives in the frame instead: lowering then counts in a
-//!   fresh `i` and stores it to the frame at the start of `body`.
+//! The program passes `wf::check_prog`.  It also passes `shape::check_shapes`
+//! against the certificate that lowering gives beside it.  Nested functions
+//! use frame records and static links, which are the job of lowering.
 //!
-//! In each lemma the reference semantics (`tiger_while`, `tiger_for`) runs
-//! the loop directly, one unit of fuel per iteration as `While` does, so the
-//! lemmas are equalities.
-//!
-//! The `n` of `Break(n)` counts the IR loops that lowering puts between a
-//! `break` and the IR loop of its Tiger loop.  It is `0` in a loop body.  A
-//! `for`'s bounds add nothing, since they are evaluated outside its loop.
-//! The statements of a `while` test add one: the type checker gives a
-//! `break` there to the enclosing loop, but the statements run inside the
-//! `while`'s own loop.
-//!
-//! The program that lowering produces passes `wf::check_prog`, as the type
-//! checker guarantees: every call names a function with one argument of
-//! the right sort per parameter and assigns its result to a temporary of
-//! its sort, and every `Break(n)` is inside `n + 1` loops of its function.
-//! Beside the program, lowering hands over the types it knows, as a
-//! certificate (`shape::Cert`): a shape for each record and array type,
-//! numbered as the type checker numbers its types, and the types of each
-//! function's parameters, pointer temporaries and result.  The program
-//! passes `shape::check_shapes` against it.
-//!
-//! A call's arguments may need statements of their own.  Lowering then
-//! saves each earlier argument in a temporary before the statements of a
-//! later one, which may change the earlier one's temporaries or fault.
-//!
-//! Variables of enclosing functions, and escaping variables, are
-//! lowering's job, and the IR needs nothing for them.  A nested function
-//! becomes a function of the `Prog`.  The escaping variables of a function
-//! live in a record, its frame, and a nested function takes a pointer to
-//! the frame of the function enclosing it as an extra parameter, its
-//! static link.  A variable of an enclosing function is a field of that
-//! function's frame, reached by loads along the static links.
+//! This module also builds the constructs that have no IR node (`mk_gt`,
+//! `mk_while_pre`, `mk_for`, and others).  A lemma gives the meaning of each.
+
 use crate::ir::*;
 #[allow(unused_imports)] // used only in specifications and proofs
 use crate::refine::*;
@@ -106,10 +61,13 @@ verus! {
 
 // ===== comparisons ======================================================
 
+/// `a > b`: `(a <= b) == 0`.  The operands keep their order, because a swap
+/// can change which fault comes first.
 pub open spec fn gt(a: Exp, b: Exp) -> Exp {
     mk_bin(BinOp::Eq, mk_bin(BinOp::Le, a, b), Exp::Const(0))
 }
 
+/// `a >= b`: `(a < b) == 0`.
 pub open spec fn ge(a: Exp, b: Exp) -> Exp {
     mk_bin(BinOp::Eq, mk_bin(BinOp::Lt, a, b), Exp::Const(0))
 }
@@ -215,6 +173,8 @@ pub open spec fn exit_loop(o: Outcome) -> Outcome {
 
 // ----- while with statements in the condition ---------------------------
 
+/// `while c do body`, when `c` needs the statements `pre`:
+/// `while 1 do (pre; if c then body else Break(0))`.
 pub open spec fn while_pre(pre: Stm, c: Exp, body: Stm) -> Stm {
     Stm::While(
         Exp::Const(1),
@@ -485,6 +445,10 @@ pub open spec fn for_while(i: Temp, h: Temp, body: Stm) -> Stm {
     Stm::While(Exp::Const(1), Box::new(for_step(i, h, body)))
 }
 
+/// `for i := lo to hi do body`, with a fresh `h`.  The loop compares before
+/// it increments, so `hi = MAX` does not overflow or wrap.  `lemma_for`
+/// needs that `body` does not assign `i` or `h`.  For an escaping loop
+/// variable, lowering stores `i` in the frame at the start of `body`.
 pub open spec fn for_loop(
     i: Temp,
     h: Temp,

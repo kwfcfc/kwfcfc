@@ -1,9 +1,6 @@
-//! Executable checks of the optimiser.
-//!
-//! The Verus proofs cover the engine against the specification in
-//! `src/sem.rs`.  These tests run the compiled code against an independent
-//! interpreter that mirrors that specification, to catch mismatches between
-//! the specification and what was meant (and to show the rules firing).
+//! Executable checks of the optimiser, against an independent interpreter
+//! that follows `src/sem.rs`.  They check the specification, not the proofs.
+
 use std::cell::Cell;
 use std::collections::HashMap;
 use tiger_opt::ir::{

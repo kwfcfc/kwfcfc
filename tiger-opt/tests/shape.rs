@@ -1,9 +1,6 @@
-//! Executable checks of the certificate checker (`src/shape.rs`).
-//!
-//! The Verus proofs show that `check_shapes` computes `shapes_ok`.  These
-//! tests show that `shapes_ok` says what the type checker says: they run
-//! the checker on what lowering would produce for Tiger code, and on
-//! programs that break one rule each.
+//! Executable checks of `check_shapes` against the rules of the type checker:
+//! programs as lowering gives them, and programs that break one rule each.
+
 use tiger_opt::ir::{
     args_of, Addr, Alloc, Arg, BinOp, Dst, Exp, Fun, Lib, PExp, Prog, Rt, Stm,
     Sys,

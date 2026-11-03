@@ -1,68 +1,10 @@
-//! Verified translation of structured statements to a control-flow graph
-//! of basic blocks (`lir::BasicBlock`).
+//! Verified translation of structured statements to control-flow graphs of
+//! basic blocks (`lir::BasicBlock`), one graph for each function.
 //!
-//! The code for a statement takes `nblocks(s)` consecutive blocks:
-//!
-//! - straight-line code is one block (`codegen::compile_stm`) that ends
-//!   by jumping on;
-//! - `If(c, a, b)` is a block that computes `c` and branches to the code
-//!   for `a` or for `b`, which follow it;
-//! - `While(c, b)` is a block that computes `c` and branches to the code
-//!   for `b`, which follows it and jumps back, or out of the loop;
-//! - `Break(n)` is a jump to the exit of the `n + 1`-th enclosing loop;
-//! - `Call(d, k, a)` is a block that computes the arguments and ends with
-//!   a call of function `k`, whose result goes to the register of `d`,
-//!   and which goes on at the next code.
-//!
-//! A function is a graph of its own (`fun_cfg_ok`, `compile_fun`): the
-//! code for its body from block `0`, then a block that computes the
-//! result and returns.  Each parameter is bound to the register of its
-//! temporary.
-//!
-//! As in CompCert, the proof has two steps.  `stm_cfg_ok(s, bs, e, next,
-//! brk)` says what the blocks hold: code for `s` from block `e` that jumps
-//! to `next` when `s` finishes and to `brk[n]` on `Break(n)`.
-//! `compile_cfg` builds blocks of which this holds (the structure), and
-//! `lemma_cfg` shows that such blocks run as `s` does (the meaning).
-//!
-//! The IR and the control-flow graph need different fuel.  `While` and a
-//! call use a unit, and the body gets what is left, so fuel bounds the
-//! iterations of each loop and the depth of calls; the graph uses a unit
-//! per jump and per call, callees' included, so fuel bounds them in
-//! total.  `theorem_cfg_correct` therefore relates them in
-//! both directions: the graph never has undefined behaviour; when it ends
-//! with some fuel, the IR ends the same way with that fuel; and when the
-//! IR ends, the graph ends the same way with enough fuel.  So the two also
-//! diverge together.
-//!
-//! The graph may also run out of memory, where the runtime has no room
-//! for an object.  It does so only at a point the IR's run gets to, so its
-//! events then are a prefix of the IR's (`ooms_after`); `lemma_cfg` says
-//! which of the two it proves.
-//!
-//! A run that never ends is observed through its events, so the timeouts
-//! keep them too (decision 41 of `OPT_HANDOFF.md`).  When the IR runs out
-//! of fuel `f`, the graph runs out of every fuel up to `f` with a prefix
-//! of the IR's events, and with enough fuel it gets past them
-//! (`times_out`, `passes`).  So the graph prints nothing the IR does not,
-//! and leaves out nothing the IR prints, unless it runs out of memory
-//! first: on every target and under every cap, what it prints is a prefix
-//! of what the IR prints.
-//!
-//! As in `codegen.rs`, the run starts from a machine state that agrees
-//! with a well-typed state of the IR, under a certificate and a heap
-//! typing; `lemma_cfg` carries the heap typing along and returns the one
-//! the end states agree for (`ends_agree`).
-//!
-//! A call is proved in `lemma_cfg_call`, which uses `lemma_cfg` for the
-//! callee's body with a unit of fuel less, as the IR's `exec` does; the
-//! two lemmas recurse on the fuel first.  The functions are well-typed
-//! (`funs_have`) and the graphs are code for them (`funs_cfg_ok`).  The
-//! callee starts in a state that agrees with the IR's whatever its scratch
-//! base, as no other register is set (`lemma_entry_agree`), and the caller
-//! gets its registers back, with the callee's heap and the result
-//! (`lemma_return_agree`).  A fault, an `exit`, a timeout or want of room
-//! in the callee ends the caller the same way, a unit of fuel later.
+//! `compile_cfg` builds the blocks, and `lemma_cfg` shows that they run as
+//! the statement does.  `theorem_cfg_correct` relates the IR and the graph in
+//! the two directions, because they use fuel differently.
+
 use crate::codegen::*;
 use crate::ir::*;
 #[allow(unused_imports)] // used only in specifications and proofs

@@ -1,52 +1,9 @@
-//! The types of a program as lowering knows them from the type checker: a
-//! certificate handed over beside the program, and its checker.
+//! The types of a program: the certificate (`Cert`) that lowering gives
+//! beside the program, and its checker `check_shapes`.
 //!
-//! The IR has no types.  Its two sorts are all its semantics needs, and in
-//! it records and arrays are alike blocks of words.  Code generation needs
-//! more: it lays out a record, an array and a string differently, and
-//! `sem.rs` gives a meaning to accesses that no typed program makes (a
-//! field past the end of its block, a word of the other sort, an element
-//! of a string, the characters of a block of words), which LLVM code does
-//! not reproduce.  So lowering hands over, beside the program, the types it
-//! knows (`Cert`):
-//!
-//! - a table of shapes, one per record or array type, numbered as the type
-//!   checker numbers its types (`TypeId`).  Records are told apart by
-//!   name, not by their fields, as in Tiger, and a type can refer to
-//!   itself;
-//! - for each function, the types of its parameters, of its pointer
-//!   temporaries and of its result, and for the main statement the types
-//!   of its pointer temporaries.  An integer temporary needs no type.
-//!
-//! `check_shapes` checks a program against its certificate, and is proved
-//! to compute exactly `shapes_ok`.  The rules are the type checker's, on
-//! the IR:
-//!
-//! - `nil` has the record types, and no other type;
-//! - `=` and `<>` compare pointers of one record or array type, or `nil`
-//!   and a record.  Strings are compared by their characters
-//!   (`Lib::StringEq`), never as pointers, so a program cannot tell a new
-//!   string from a shared one;
-//! - a field belongs to a record type and an element to an array type, and
-//!   each has the type its shape gives;
-//! - every pointer that a `Sys` or `Lib` function takes or returns is a
-//!   string;
-//! - the IR node of a record or array creation carries no type: the block
-//!   has the type of the temporary it is assigned to.  `Alloc::Record`
-//!   takes the values of that record type's fields, in order, and
-//!   `Alloc::Array` and `Alloc::ArrayPtr` a length and an initial value of
-//!   that array type's elements.
-//!
-//! The semantics of the IR does not depend on the certificate.
-//! `shape_sound.rs` proves what the certificate guarantees of a run.
-//!
-//! The passes keep a program well-typed, as `wf::keeps_wf` keeps it
-//! well-formed: `keeps_shapes(s, r)` says that `r` is well-typed wherever
-//! `s` is, under every certificate.  Expressions, addresses and arguments
-//! have such relations of their own (`keeps_exp`, ...), since `Simplify`
-//! rewrites them, and each relation has the congruence lemmas the passes
-//! use.  `lemma_keeps_shapes_prog` lifts them to programs, so the
-//! certificate of a program also holds for its optimised form.
+//! The IR has no types, but code generation needs them.  The section "Types"
+//! of `README.md` gives the rules.
+
 use crate::ir::*;
 use vstd::prelude::*;
 

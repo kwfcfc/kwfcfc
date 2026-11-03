@@ -1,45 +1,10 @@
-//! What a well-typed program guarantees of its runs: the soundness of the
-//! certificate of `shape.rs`.
+//! The soundness of the certificate: what a well-typed program guarantees of
+//! its runs.
 //!
-//! A heap typing (`HeapTys`) gives the blocks it covers a type each: `Str`
-//! for a string, `Ref(r)` for a record or an array of shape `r`.  A value
-//! has type `t` (`val_has`) when it is an integer and `t` is `Int`, or when
-//! `t` is a pointer type and the value is `nil` or a block of type `t`.  A
-//! state is well-typed (`state_has`) when
-//!
-//! - every block the heap typing covers was allocated and holds what its
-//!   type says: bytes for a string, as many words as the record has fields,
-//!   each of its field's type, or words of the type of the array's
-//!   elements (`mem_has`);
-//! - the string literals are blocks of type `Str` (`lits_have`);
-//! - every pointer temporary holds a value of its type (`temps_have`).
-//!
-//! `nil` has every pointer type here, not only the record types as in
-//! `shape.rs`: a pointer temporary that was never assigned reads as `nil`,
-//! and the checker does not show that lowered Tiger never reads one.  So a
-//! string may be `nil`, which the runtime reads as the empty string, as
-//! `str_of` does (`RUNTIME_SPEC.md`).
-//!
-//! In a well-typed state:
-//!
-//! - a well-typed address finds a word that exists and has the address's
-//!   type, in a block of the type of its pointer (`lemma_addr_has`).  A
-//!   load reads a word of its sort, a store writes one, a field is inside
-//!   its record, and an element inside an array: none of the choices that
-//!   `sem.rs` makes for ill-typed programs is used;
-//! - expressions and arguments evaluate to values of their types
-//!   (`lemma_pty_has`, `lemma_p_has`, `lemma_arg_has`, `lemma_args_has`),
-//!   and a string is `nil` or a block of bytes (`lemma_str_has`);
-//! - a well-typed statement that ends normally or by a `break` ends in a
-//!   well-typed state, for a heap typing that extends the first: the old
-//!   blocks keep their types, and the blocks it allocates get theirs
-//!   (`lemma_exec_has`).  This covers calls, whose bodies are typed by the
-//!   types of their functions, and the runtime library.
-//!
-//! A program starts in a well-typed state (`lemma_init_has`), so a
-//! well-typed program ends in one (`theorem_shapes_sound`).  Code
-//! generation will carry the heap typing along, and lay out each block by
-//! its type.
+//! In a well-typed state, each access fits its block, and a well-typed
+//! statement keeps the state well-typed (`lemma_exec_has`).  A program starts
+//! in a well-typed state, so it ends in one (`theorem_shapes_sound`).
+
 #[allow(unused_imports)] // used only in specifications and proofs
 use crate::ir::*;
 #[allow(unused_imports)] // used only in specifications and proofs
@@ -57,7 +22,10 @@ verus! {
 /// The types of the blocks a heap typing covers.
 pub type HeapTys = Map<Block, Ty>;
 
-/// Value `v` has type `t`.
+/// Value `v` has type `t`.  Here `nil` has every pointer type, not only the
+/// record types as in `shape.rs`, because a pointer temporary that was
+/// never assigned reads as `nil`.  The runtime reads a `nil` string as the
+/// empty string.
 pub open spec fn val_has(ht: HeapTys, v: Val, t: Ty) -> bool {
     match v {
         Val::Int(_) => t == Ty::Int,

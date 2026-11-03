@@ -1,30 +1,8 @@
-//! Executable checks of code generation: straight-line blocks, and
-//! control-flow graphs of structured statements, with integer and pointer
-//! temporaries, `nil`, string literals, loads and stores of records and
-//! arrays, calls of the runtime's `Sys` and `Lib` functions, and calls of
-//! Tiger functions, recursive ones too; and whole programs, through the
-//! optimiser and code generation, against the source.
-//!
-//! The proofs cover `codegen` and `cfg` against the LLVM model in
-//! `src/lir.rs`.  This test runs generated code on an independent
-//! interpreter written from the LLVM Language Reference (wrapping
-//! `add`/`sub`/`mul`, the `*.with.overflow` intrinsics, `sdiv` and its
-//! undefined cases, `icmp` on integers and on pointers, `select`,
-//! `getelementptr inbounds` with `load` and `store` on a memory of bytes,
-//! `call`, `br`, `ret`), and compares the result with a direct interpreter
-//! of the IR.  The heap of both starts from the same blocks, which this
-//! file lays out by the ABI itself: a record's fields in order, an array's
-//! length and then its elements, one word of `W` bits each, and a string's
-//! length and then its characters.
-//!
-//! Both interpreters call one runtime, written from `RUNTIME_SPEC.md`
-//! (`runtime`), which works on the characters of strings and on the
-//! outside world.  Each side reads the strings from its own memory and
-//! stores the new one there; on the LLVM side the allocator takes its
-//! bytes from a cap, and runs out of memory when it is reached.  Records
-//! and arrays are made by each side itself: the IR's `Alloc` makes the
-//! block whole, LLVM's `alloc_record` leaves junk in the new block for the
-//! stores that follow it, and `init_array` writes the length first.
+//! Executable checks of code generation.  The generated code runs on an
+//! interpreter written from the LLVM Language Reference, and the test
+//! compares the result with an interpreter of the IR.  The two use one
+//! runtime, written from `RUNTIME_SPEC.md`.
+
 use std::cell::Cell;
 use std::collections::HashMap;
 use tiger_opt::cfg::{compile_body, compile_funs};

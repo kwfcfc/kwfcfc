@@ -1,39 +1,10 @@
 //! How a machine state of the LLVM model represents a state of the IR
 //! (specification).
 //!
-//! The heap has the IR's blocks, under the same numbers.  Each block is
-//! laid out by its type in a heap typing (`shape_sound.rs`): a string as
-//! its bytes, a record as its fields, field `k` in word `k`, and an array
-//! as its length in word `0` and element `i` in word `i + 1` (`lay_out`).
-//! So the relation between the IR's memory and the heap (`mem_rel`) takes
-//! the certificate and a heap typing.  Every block of words fits in the
-//! address space as well: its size in bytes is at most `max_int(W)`, so
-//! that the byte offset of each of its words is an `iW`.  (The runtime
-//! caps the heap below that, `RUNTIME_SPEC.md` §6.)
-//!
-//! A machine state agrees with a state of the IR (`agree`) when the IR's
-//! state is well-typed (`state_has`), every register below the scratch
-//! base holds what the temporary of that number holds, integer and
-//! pointer alike, the heap lays out the IR's memory, and the outside world
-//! is the same.  The room left for the runtime is at most `max_int(W)`
-//! bytes (the cap is below `2^(W-1)`, `RUNTIME_SPEC.md` §6), so every new
-//! block of words fits in the address space too.  Code that allocates
-//! makes the heap typing grow; after it, the states agree for an extension
-//! of the heap typing (`agree_grown`).
-//!
-//! A program starts in states that agree (`lemma_init_agree`).
-//!
-//! Place `l` of the IR's memory is word `lay_loc(l)` of the heap: the same
-//! word of a record, the next one of an array.  In agreeing states that
-//! word holds what the place holds (`lemma_lay_read`), an array has its
-//! length in word `0` (`lemma_lay_len`), and writing a value of the
-//! place's type to both keeps them agreeing (`lemma_agree_write`).
-//!
-//! A string is laid out as itself, so in agreeing states a string has the
-//! same characters on both sides (`lemma_str_same`), and a `Sys` or `Lib`
-//! function does the same on the heap as on the IR's memory
-//! (`lemma_lib_same`).  A new block of either side, laid out, keeps them
-//! agreeing (`lemma_rel_alloc`, `lemma_agree_after`).
+//! Each block of the IR has the same number in the heap, laid out by its type
+//! (`lay_out`).  A machine state agrees with a state of the IR (`agree`) when
+//! the registers, the heap and the outside world match.
+
 #[allow(unused_imports)] // used only in specifications and proofs
 use crate::ir::*;
 #[allow(unused_imports)] // used only in specifications and proofs

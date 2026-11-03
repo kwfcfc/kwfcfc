@@ -1,53 +1,9 @@
-//! Reference semantics of the IR (specification only).
+//! The reference semantics of the IR (specification only).
 //!
-//! The IR has no undefined behaviour.  Integers are `W`-bit two's
-//! complement for a target width `W` (64, or 32 on MIPS32), and literals are
-//! truncated to `W` bits.  Signed overflow either wraps or is a runtime
-//! error (`Overflow`), and division by zero is always a runtime error.
-//!
-//! A pointer is `nil` or a block of memory.  A block holds words, the
-//! fields of a record or the elements of an array (the IR does not tell
-//! them apart: how a block is laid out is code generation's concern), or
-//! the bytes of a string, which never change.  The runtime library
-//! allocates blocks, numbered in order, and nothing frees them.  Reading
-//! or writing a field or element of `nil` is the runtime error `Nil`, and
-//! an index outside the words of a block the runtime error `Bounds`.
-//!
-//! Expressions evaluate left to right to a value or a fault.  Statements run
-//! under a fuel bound that each loop iteration and each call uses up, so an
-//! execution ends in `Done`, `Fault`, `Exit` (from `exit`), or `Timeout`
-//! (out of fuel; a diverging program times out for every fuel), or in
-//! `Break(n, ·)` when a `break` leaves the statement with `n` more loops to
-//! leave: each enclosing `While` ends with `Done` on `Break(0, ·)` and
-//! passes `Break(n + 1, ·)` on as `Break(n, ·)`.
-//!
-//! The state includes the outside world (`World`): the events so far and
-//! the input not yet read.  Every outcome keeps it, so the events before a
-//! fault, an `exit` or the end of the fuel are observable.  `approx` orders
-//! outcomes by how far a run got; `lemma_exec_mono` shows that more fuel
-//! never loses progress.
-//!
-//! The runtime library (`rt_call`) is a function of its arguments, the
-//! memory and the world.  It allocates blocks and reads strings, but
-//! changes no block it did not allocate (`lemma_rt_frame`), adds at most
-//! one event (`lemma_rt_events`), and uses no fuel.  Only its `Sys`
-//! functions touch the outside world (`lemma_rt_quiet`).
-//!
-//! Statements run against a table of functions, `fs`.  A call evaluates its
-//! arguments left to right and runs the function's body from a state of its
-//! own: the parameters are bound to the arguments, no other temporary is
-//! set, and memory is shared with the caller.  The caller then gets the
-//! result in its destination and the callee's memory; its other temporaries
-//! are as before.
-//!
-//! The type checker rejects calls of undeclared functions, calls with the
-//! wrong number or sorts of arguments, a `break` outside a loop of its own
-//! function, and accesses that do not fit the record or array.  `exec`
-//! still says what such programs do, as it must be total: a value of the
-//! wrong sort reads as `0` or `nil`, a field past the end of its block
-//! reads as `0` or `nil` and is not written, and an element of a string
-//! is out of bounds.  `wf.rs` shows that a well-formed
-//! program makes no such call and has no such `break`.
+//! The IR has no undefined behaviour.  `exec` runs a statement with fuel, and
+//! each loop iteration and each call uses one unit.  The section "The
+//! specification" of `README.md` explains the model.
+
 use crate::ir::*;
 use vstd::prelude::*;
 

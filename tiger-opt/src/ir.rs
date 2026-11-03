@@ -1,21 +1,10 @@
-//! The Tree IR fragment the optimiser works on.
+//! The IR of the optimiser and of code generation: Appel's Tree IR, with
+//! simplifications for verification.
 //!
-//! This is Appel's Tree IR with simplifications that make the semantics
-//! tractable for verification:
-//!
-//! * control flow is structured (`If`/`While`/`Break`) instead of
-//!   `JUMP`/`CJUMP` and labels, and relational operators are ordinary
-//!   binary operators producing `0`/`1`;
-//! * expressions are pure (no `ESEQ`, no `CALL`), as they are after
-//!   canonicalisation: a call is a statement, `Call(d, f, args)`, like
-//!   `MOVE(TEMP d, CALL(f, args))`;
-//! * expressions come in two sorts, integers (`Exp`) and pointers
-//!   (`PExp`), and neither converts to the other.  Memory is addressed by
-//!   a pointer to a record or an array and a field or element number
-//!   (`Addr`), not by an integer, so there is no pointer arithmetic.
-//!
-//! A program (`Prog`) is a table of string literals, a table of functions
-//! and a main statement.
+//! Control flow is structured (`If`, `While`, `Break`).  Expressions are pure,
+//! and a call is a statement.  Integers (`Exp`) and pointers (`PExp`) are two
+//! sorts, and there is no pointer arithmetic.
+
 use vstd::prelude::*;
 
 verus! {
