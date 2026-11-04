@@ -1,0 +1,8 @@
+/* a declaration between two types ends their group */
+let
+  type expr = {name : string, args : exprs}
+  var depth := 0
+  type exprs = {first : expr, others : exprs}
+in
+  depth
+end

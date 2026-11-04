@@ -1,0 +1,2 @@
+/* an int and a string do not compare */
+"abc" <= 10

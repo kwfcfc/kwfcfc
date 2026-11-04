@@ -1,0 +1,20 @@
+/* arrays of records, records holding arrays, and their accesses */
+let
+  type scores = array of int
+  type player = {name : string, team : string, rank : int}
+  type roster = array of player
+  type game = {venue : string, results : scores}
+  type names = array of string
+  var points := scores [5] of 0
+  var players := roster [2] of player {name = "", team = "", rank = 0}
+  var labels : names := names [3] of "none"
+  var champion := player {name = "Ada", team = "Blue", rank = 1}
+  var final := game {venue = "Hall", results = scores [2] of 0}
+in
+  points[1] := 10;
+  players[0] := champion;
+  players[1].rank := points[1];
+  labels[2] := champion.team;
+  final.results[0] := players[1].rank;
+  final.venue := labels[2]
+end

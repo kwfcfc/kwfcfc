@@ -1,5 +1,6 @@
-//! Record construction uses comma-separated field initializers (name = Exp).
-//! A record is placed on its type name, and each initializer on its field name.
+//! Tests of record creation: the field initializers (`name = exp`) and
+//! their positions.
+
 mod common;
 use common::{assign, call, int, name, op, parse, read, seq};
 use tiger_ast::ast::{Entry, Expr, Opcode, Pos};

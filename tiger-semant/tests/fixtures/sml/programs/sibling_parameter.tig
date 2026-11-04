@@ -1,0 +1,7 @@
+/* a function does not see the parameters of another */
+let
+  function width(w : int) : int = w + 1
+  function area(h : int) : int = w * h
+in
+  area(2)
+end

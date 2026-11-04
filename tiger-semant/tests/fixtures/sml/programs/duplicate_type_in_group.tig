@@ -1,0 +1,7 @@
+/* one group cannot declare a type twice */
+let
+  type key = string
+  type key = int
+in
+  0
+end

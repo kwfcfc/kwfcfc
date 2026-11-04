@@ -1,0 +1,7 @@
+/* a later variable of the same name hides the earlier one */
+let
+  var v := "text"
+  var v := 42
+in
+  v + 1
+end

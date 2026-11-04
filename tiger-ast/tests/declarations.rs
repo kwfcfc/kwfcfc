@@ -1,7 +1,6 @@
-//! `let` expressions: the three kinds of declaration, and how adjacent
-//! function or type declarations form a group. A declaration is placed on its
-//! keyword, a parameter or record field on its name, and a type annotation on
-//! the type name.
+//! Tests of `let`: the three kinds of declaration, the groups of
+//! function or type declarations, and their positions.
+
 mod common;
 use common::{call, int, name, parse, read, seq};
 use tiger_ast::ast::{

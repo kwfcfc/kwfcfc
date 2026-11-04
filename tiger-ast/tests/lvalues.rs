@@ -1,5 +1,6 @@
-//! Variables, chained field/subscript access, assignment targets, and the
-//! array creation that shares a subscript's prefix.
+//! Tests of variables, chains of fields and subscripts, assignment
+//! targets, and array creation, which starts like a subscript.
+
 mod common;
 use common::{
     assign, call, field, if_expr, int, name, op, or, parse, read, seq,

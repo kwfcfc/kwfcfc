@@ -1,0 +1,6 @@
+/* error : assigned value differs from the variable type */
+let
+  var a := 1
+in
+  a := "s"
+end

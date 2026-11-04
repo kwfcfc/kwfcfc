@@ -1,0 +1,22 @@
+/* print every ordering of the first N letters */
+let
+  var N := 3
+  type flags = array of int
+  type letters = array of string
+  var used := flags [N] of 0
+  var chosen := letters [N] of ""
+
+  function show() =
+    (for i := 0 to N - 1 do print(chosen[i]); print("\n"))
+
+  function place(k : int) =
+    if k = N then show()
+    else for c := 0 to N - 1 do
+      if used[c] = 0 then
+        (used[c] := 1;
+         chosen[k] := chr(ord("a") + c);
+         place(k + 1);
+         used[c] := 0)
+in
+  place(0)
+end

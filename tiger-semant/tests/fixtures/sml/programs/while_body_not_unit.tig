@@ -1,0 +1,6 @@
+/* the body of a while gives no value */
+let
+  var n := 3
+in
+  while n > 0 do n - 1
+end

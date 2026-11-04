@@ -1,0 +1,8 @@
+/* two array types of one element type are different types */
+let
+  type grams = array of int
+  type ounces = array of int
+  var w : grams := ounces [2] of 0
+in
+  w
+end

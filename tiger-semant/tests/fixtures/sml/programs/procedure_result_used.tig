@@ -1,0 +1,6 @@
+/* a procedure gives no value to an operator */
+let
+  function log(msg : string) = print(msg)
+in
+  1 + log("hi")
+end

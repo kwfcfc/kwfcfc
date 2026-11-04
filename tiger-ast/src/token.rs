@@ -1,9 +1,5 @@
-//! The tokens of Tiger: what the [lexer](crate::lexer) produces, and what the
-//! grammar in `tiger.lalrpop` names as its terminals.
-//!
-//! Each variant carries its own lexing rule as a Logos attribute. The rules
-//! too irregular for an attribute -- comments and string literals -- are
-//! callbacks in [`lexer`](crate::lexer), along with the error they report.
+//! The tokens of Tiger: the output of the [lexer](crate::lexer), and the
+//! terminals of `tiger.lalrpop`. Each variant has its Logos rule.
 
 use std::fmt;
 

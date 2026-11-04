@@ -1,5 +1,6 @@
-//! `while` and `for` loops: their parts, how far a body reaches, and how an
-//! open or closed body settles a dangling `else`.
+//! Tests of `while` and `for`: the parts, the end of a body, and a
+//! dangling `else` after a body.
+
 mod common;
 use common::{assign, call, if_expr, int, name, op, parse, read, seq};
 use tiger_ast::ast::{Expr, Opcode, Pos};

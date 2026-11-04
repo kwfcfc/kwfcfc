@@ -1,0 +1,6 @@
+/* a record expression names a declared type */
+let
+  var r := shape {sides = 4}
+in
+  0
+end

@@ -1,0 +1,9 @@
+/* an array whose element type is an alias of int */
+let
+  type count = int
+  type counts = array of count
+  var tally : counts := counts [4] of 0
+in
+  tally[1] := tally[0] + 2;
+  tally
+end

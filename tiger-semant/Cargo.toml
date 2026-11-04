@@ -1,0 +1,13 @@
+[package]
+name = "tiger-semant"
+version = "0.1.0"
+authors = ["Pusen Yi"]
+edition = "2024"
+description = "Semantic analysis for the Tiger language"
+
+[dependencies]
+tiger-ast = { path = "../tiger-ast" }
+tiger-opt = { path = "../tiger-opt" }
+
+[dev-dependencies]
+tiger-testkit = { path = "../tiger-testkit" }

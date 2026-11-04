@@ -1,0 +1,5 @@
+/* error : unknown type in a variable annotation */
+let
+  var a : foo := 1
+in
+end

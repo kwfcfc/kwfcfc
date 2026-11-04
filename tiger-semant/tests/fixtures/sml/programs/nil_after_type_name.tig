@@ -1,0 +1,7 @@
+/* a type name cannot come before nil */
+let
+  type pair = {a : int, b : int}
+  var p := pair nil
+in
+  p
+end

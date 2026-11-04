@@ -1,0 +1,8 @@
+/* error : a break in a function cannot terminate a loop around its
+   declaration */
+while 1 do
+  let
+    function f() = break
+  in
+    f()
+  end

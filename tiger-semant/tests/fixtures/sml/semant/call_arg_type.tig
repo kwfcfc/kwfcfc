@@ -1,0 +1,2 @@
+/* error : print takes a string */
+print(1)

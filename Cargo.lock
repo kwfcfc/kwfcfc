@@ -487,6 +487,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tiger-semant"
+version = "0.1.0"
+dependencies = [
+ "tiger-ast",
+ "tiger-opt",
+ "tiger-testkit",
+]
+
+[[package]]
+name = "tiger-testkit"
+version = "0.1.0"
+dependencies = [
+ "tiger-opt",
+]
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

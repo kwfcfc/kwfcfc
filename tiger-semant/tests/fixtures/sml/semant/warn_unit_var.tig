@@ -1,0 +1,5 @@
+/* a variable without annotation initialized with unit */
+let
+  var a := ()
+in
+end

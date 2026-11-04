@@ -1,0 +1,2 @@
+/* error : the test of a while is outside of the loop it controls */
+while break do ()

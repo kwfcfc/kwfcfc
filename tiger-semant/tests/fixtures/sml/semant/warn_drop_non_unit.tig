@@ -1,0 +1,2 @@
+/* a non unit expression before the last one of a sequence is dropped */
+(1 + 2; ())

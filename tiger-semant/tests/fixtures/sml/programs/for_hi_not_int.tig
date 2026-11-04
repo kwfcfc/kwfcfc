@@ -1,0 +1,2 @@
+/* the upper bound of a for is an int */
+for j := 0 to "ten" do ()

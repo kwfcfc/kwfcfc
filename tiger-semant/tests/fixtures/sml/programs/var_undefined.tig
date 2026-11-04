@@ -1,0 +1,6 @@
+/* a variable must be declared before it is used */
+let
+  var known := 1
+in
+  known + unknown
+end

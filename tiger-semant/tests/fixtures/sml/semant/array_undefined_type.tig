@@ -1,0 +1,2 @@
+/* error : array creation with an undeclared type */
+intArray [3] of 0

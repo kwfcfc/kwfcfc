@@ -1,0 +1,9 @@
+/* a variable between two types of one name puts them in two groups */
+let
+  type t = string
+  var x := 1
+  type t = int
+  var y : t := x
+in
+  y
+end

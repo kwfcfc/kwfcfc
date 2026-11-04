@@ -1,0 +1,8 @@
+/* a declaration between two functions ends their group */
+let
+  function ping(n : int) : int = pong(n)
+  var limit := 10
+  function pong(n : int) : int = ping(n)
+in
+  ping(limit)
+end

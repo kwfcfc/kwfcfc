@@ -1,5 +1,6 @@
-//! `if-then` and `if-then-else`: their parts, how far a branch reaches, and
-//! which `if` a dangling `else` belongs to.
+//! Tests of `if-then` and `if-then-else`: the parts, the end of a
+//! branch, and the `if` of a dangling `else`.
+
 mod common;
 use common::{and, assign, call, if_expr, int, name, op, parse, read, seq};
 use tiger_ast::ast::Opcode;

@@ -1,0 +1,7 @@
+/* a record has only the fields of its type */
+let
+  type account = {owner : string, balance : int}
+  var acc := account {owner = "Bo", balance = 0}
+in
+  acc.blance := 5
+end

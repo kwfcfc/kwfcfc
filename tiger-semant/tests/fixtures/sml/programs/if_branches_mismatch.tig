@@ -1,0 +1,2 @@
+/* the branches of an if must have one type */
+if 1 < 2 then "yes" else 0

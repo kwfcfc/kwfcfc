@@ -1,0 +1,9 @@
+/* aliases that loop without a record or an array between them */
+let
+  type w = x
+  type x = y
+  type y = z
+  type z = x
+in
+  0
+end

@@ -1,0 +1,6 @@
+/* only an array has elements */
+let
+  var s := "string"
+in
+  s[0]
+end

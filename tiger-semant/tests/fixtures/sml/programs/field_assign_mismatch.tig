@@ -1,0 +1,7 @@
+/* a field takes values of its own type */
+let
+  type account = {owner : string, balance : int}
+  var acc := account {owner = "Bo", balance = 0}
+in
+  acc.balance := "lots"
+end

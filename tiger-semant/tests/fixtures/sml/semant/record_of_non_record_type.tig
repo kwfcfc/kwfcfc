@@ -1,0 +1,2 @@
+/* error : record creation with a type that is not a record */
+int {}

@@ -1,0 +1,7 @@
+/* one group cannot declare a function twice */
+let
+  function id(x : int) : int = x
+  function id(s : string) : string = s
+in
+  0
+end

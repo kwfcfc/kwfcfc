@@ -1,0 +1,10 @@
+[package]
+name = "tiger-testkit"
+version = "0.1.0"
+authors = ["Pusen Yi"]
+edition = "2024"
+description = "Test-only support for the Tiger compiler's crates"
+publish = false
+
+[dependencies]
+tiger-opt = { path = "../tiger-opt" }

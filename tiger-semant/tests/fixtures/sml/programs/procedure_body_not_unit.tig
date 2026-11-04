@@ -1,0 +1,6 @@
+/* a function without a result type gives no value */
+let
+  function square(x : int) = x * x
+in
+  square(4)
+end

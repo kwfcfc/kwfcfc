@@ -1,0 +1,2 @@
+/* error : more actuals than formals */
+print("a", "b")

@@ -1,0 +1,6 @@
+/* only a record has fields */
+let
+  var count := 3
+in
+  count.size
+end

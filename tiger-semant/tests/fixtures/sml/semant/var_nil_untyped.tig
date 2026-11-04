@@ -1,0 +1,5 @@
+/* error : nil without a record type annotation */
+let
+  var a := nil
+in
+end

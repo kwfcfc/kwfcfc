@@ -1,0 +1,12 @@
+/* a type in an inner let hides the outer one */
+let
+  type id = string
+  var name : id := "outer"
+in
+  let
+    type id = int
+    var key : id := 5
+  in
+    key
+  end
+end

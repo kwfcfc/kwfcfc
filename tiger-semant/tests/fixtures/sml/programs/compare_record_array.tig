@@ -1,0 +1,9 @@
+/* a record and an array do not compare */
+let
+  type pair = {left : int, right : int}
+  type vec = array of int
+  var p := pair {left = 1, right = 2}
+  var v := vec [2] of 0
+in
+  p = v
+end
