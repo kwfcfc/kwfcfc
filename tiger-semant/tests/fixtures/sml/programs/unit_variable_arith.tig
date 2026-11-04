@@ -1,0 +1,6 @@
+/* a unit variable is not an int */
+let
+  var nothing := print("")
+in
+  nothing * 2
+end

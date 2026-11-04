@@ -222,21 +222,18 @@ fn undefined_names_are_ignored() {
 }
 
 #[test]
-fn queens_captures_its_board_but_not_its_loop_variables() {
+fn permutations_capture_their_arrays_but_not_their_loop_variables() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let path = fixtures.join("sml/shared/queens.tig");
+    let path = fixtures.join("sml/programs/permutations.tig");
     expect(
         &fs::read_to_string(path).unwrap(),
         &[
             ("N", true),
-            ("row", true),
-            ("col", true),
-            ("diag1", true),
-            ("diag2", true),
+            ("used", true),
+            ("chosen", true),
             ("i", false),
-            ("j", false),
+            ("k", false),
             ("c", false),
-            ("r", false),
         ],
     );
 }
@@ -273,5 +270,5 @@ fn analysis_depends_only_on_the_program_and_not_on_earlier_flags() {
         assert_eq!(program, once, "{}", path.display());
         analyzed += 1;
     }
-    assert_eq!(analyzed, 12 + 80);
+    assert_eq!(analyzed, 12 + 74);
 }

@@ -1,0 +1,6 @@
+/* an if without else gives no value */
+let
+  var flag := 1
+in
+  if flag then "set"
+end

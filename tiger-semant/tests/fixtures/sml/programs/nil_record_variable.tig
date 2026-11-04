@@ -1,0 +1,8 @@
+/* nil initializes and is assigned to a variable of record type */
+let
+  type cell = {item : int, next : cell}
+  var c : cell := nil
+in
+  c := cell {item = 1, next = nil};
+  c := nil
+end

@@ -1,0 +1,8 @@
+/* an alias of an array type names the same type */
+let
+  type row = array of int
+  type line = row
+  var r : row := line [3] of 7
+in
+  r[0]
+end

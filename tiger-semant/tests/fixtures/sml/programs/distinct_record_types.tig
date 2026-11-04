@@ -1,0 +1,8 @@
+/* two record types with the same fields are different types */
+let
+  type celsius = {degrees : int}
+  type fahrenheit = {degrees : int}
+  var t : celsius := fahrenheit {degrees = 451}
+in
+  t
+end

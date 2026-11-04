@@ -1,0 +1,6 @@
+/* the initial value of a variable has its declared type */
+let
+  var title : string := 99
+in
+  title
+end

@@ -1,0 +1,7 @@
+/* the initial value of an array has its element type */
+let
+  type words = array of string
+  var w := words [3] of 0
+in
+  w
+end

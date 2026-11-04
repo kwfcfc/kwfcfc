@@ -1,0 +1,8 @@
+/* a record compares with nil; the dropped result warns */
+let
+  type cell = {item : int, next : cell}
+  var c : cell := nil
+in
+  c <> nil;
+  nil = c
+end

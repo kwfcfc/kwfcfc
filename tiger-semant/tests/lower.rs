@@ -541,7 +541,7 @@ fn only_escaping_variables_go_in_frames() {
 fn checked_fixtures_lower() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let mut count = 0;
-    for suite in ["shared", "semant"] {
+    for suite in ["programs", "semant"] {
         for entry in fs::read_dir(root.join("sml").join(suite)).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().is_none_or(|ext| ext != "tig") {
@@ -556,5 +556,15 @@ fn checked_fixtures_lower() {
             count += 1;
         }
     }
-    assert_eq!(count, 21);
+    assert_eq!(count, 20);
+}
+
+/// The two larger programs of the fixtures print what they compute.
+#[test]
+fn fixture_programs_run() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/sml/programs");
+    let read = |name: &str| fs::read_to_string(root.join(name)).unwrap();
+    expect(&read("merge_lists.tig"), "1 2 3 4 5 6 7 \n");
+    expect(&read("permutations.tig"), "abc\nacb\nbac\nbca\ncab\ncba\n");
 }

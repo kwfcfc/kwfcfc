@@ -1,0 +1,11 @@
+/* types in one group may refer to themselves and to each other */
+let
+  type queue = {first : int, rest : queue}
+  type node = {value : string, kids : forest}
+  type forest = {head : node, more : forest}
+  var q : queue := queue {first = 3, rest = nil}
+  var leaf := node {value = "leaf", kids = nil}
+  var woods := forest {head = leaf, more = nil}
+in
+  q
+end

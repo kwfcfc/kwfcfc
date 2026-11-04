@@ -76,16 +76,17 @@ The semantics follow the Tiger Language Reference Manual, A.2–A.4, and the SML
 `3-type-checker` implementation at commit
 `82ad3fcd1f3acaba85c2b188e8211812a91c4e82`. The reference's BREAK bottom type,
 ERROR top type, warning policy, and first-error order are preserved. Record
-initializers must supply fields in declaration order, as specified by the manual.
-Their paired checks precede the final field-count check, preserving the SML
-[`ListPair.allEq`](https://smlfamily.github.io/Basis/list-pair.html) evaluation
-order.
+initializers must supply fields in declaration order, as specified by the
+manual. Their paired checks precede the final field-count check, preserving the
+SML [`ListPair.allEq`](https://smlfamily.github.io/Basis/list-pair.html)
+evaluation order.
 
-The test suite includes 81 pinned SML programs (80 semantic cases and one syntax
-error), focused semantic and escape tests, and the workspace's existing Tiger
-programs. See [the fixture notes](tests/fixtures/sml/README.md) for provenance
-and the parser and cycle diagnostic differences. Tests do not require the
-sibling project or an SML runtime.
+The test suite includes 75 programs whose expected diagnostics come from the
+pinned SML type checker (74 semantic cases and one syntax error), focused
+semantic and escape tests, and the workspace's existing Tiger programs. See
+[the fixture notes](tests/fixtures/sml/README.md) for provenance and the parser
+and cycle diagnostic differences. Tests do not require the sibling project or
+an SML runtime.
 
 The lowering tests (`tests/lower.rs`) pass every lowered program through both
 checkers and run it on the interpreter of the IR in the test-only crate

@@ -1,0 +1,8 @@
+/* a type between two functions of one name puts them in two groups */
+let
+  function f() : int = 1
+  type unused = string
+  function f() : string = "two"
+in
+  f()
+end

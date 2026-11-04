@@ -1,0 +1,9 @@
+/* the fields of a record can be read and assigned */
+let
+  type point = {x : int, y : int, label : string}
+  var p : point := point {x = 1, y = 2, label = "origin"}
+in
+  p.label := "moved";
+  p.x := p.y + 1;
+  p
+end

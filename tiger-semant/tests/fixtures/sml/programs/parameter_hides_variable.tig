@@ -1,0 +1,7 @@
+/* a parameter hides a variable of the same name */
+let
+  var n := "outer"
+  function twice(n : int) : int = n * 2
+in
+  twice(21)
+end

@@ -1,0 +1,7 @@
+/* a for loop updates a variable of the enclosing let */
+let
+  var total := 0
+in
+  for k := 1 to 10 do total := total + k;
+  total
+end

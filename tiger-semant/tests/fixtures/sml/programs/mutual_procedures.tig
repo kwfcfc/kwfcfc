@@ -1,0 +1,9 @@
+/* procedures in one group may call each other */
+let
+  function tick(n : int) =
+    if n > 0 then tock(n - 1, "tick")
+  function tock(n : int, sound : string) =
+    (print(sound); tick(n))
+in
+  tick(3)
+end

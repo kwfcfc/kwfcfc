@@ -69,8 +69,8 @@ fn run_suite(name: &str, expected_count: usize) {
 }
 
 #[test]
-fn shared_programs_match_sml_diagnostics() {
-    run_suite("shared", 51);
+fn own_programs_match_sml_diagnostics() {
+    run_suite("programs", 45);
 }
 
 #[test]

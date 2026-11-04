@@ -1,0 +1,2 @@
+/* both branches of an if give an int */
+if 3 >= 7 then 1 else 2

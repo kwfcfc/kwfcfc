@@ -1,0 +1,11 @@
+/* functions in one group may call each other; a dropped result warns */
+let
+  function even(n : int) : int =
+    if n = 0 then 1 else odd(n - 1)
+  function odd(n : int) : int =
+    if n = 0 then 0 else even(n - 1)
+  function name(n : int) : string =
+    (even(n); "checked")
+in
+  even(4)
+end
